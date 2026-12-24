@@ -1,0 +1,360 @@
+use crate::decoder::DecodedFrame;
+use anyhow::Result;
+use rcs_protocol::{win_vk_to_hid, InputEvent, MouseButton};
+use std::ffi::OsStr;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::mpsc::UnboundedSender;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, SetStretchBltMode, StretchDIBits,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowTextW, ShowCursor, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+};
+
+struct WindowState {
+    latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
+    input_tx: UnboundedSender<InputEvent>,
+    gaming_lock: bool,
+}
+
+static STATE: OnceLock<Mutex<WindowState>> = OnceLock::new();
+
+pub struct ClientWindowHandle {
+    hwnd_raw: isize,
+    latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
+}
+
+impl ClientWindowHandle {
+    pub fn present_frame(&self, frame: DecodedFrame) {
+        if let Ok(mut guard) = self.latest_frame.lock() {
+            *guard = Some(frame);
+        }
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    pub fn set_title(&self, title: &str) {
+        let wide = to_wide(title);
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
+pub fn run_window_loop(
+    title: &str,
+    init_w: u32,
+    init_h: u32,
+    input_tx: UnboundedSender<InputEvent>,
+    on_ready: impl FnOnce(ClientWindowHandle) + Send + 'static,
+) -> Result<()> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None)?;
+        let class_name = to_wide("RcsClientWindowClass");
+        let title_w = to_wide(title);
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let latest_frame = Arc::new(Mutex::new(None));
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            init_w.clamp(640, 1600) as i32,
+            init_h.clamp(360, 960) as i32,
+            None,
+            None,
+            hinstance,
+            None,
+        )?;
+
+        let hwnd_raw = hwnd.0 as isize;
+        let _ = STATE.set(Mutex::new(WindowState {
+            latest_frame: latest_frame.clone(),
+            input_tx,
+            gaming_lock: false,
+        }));
+
+        // Register Raw Input mouse for gaming pointer-lock mode
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        let _ = RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32);
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+
+        on_ready(ClientWindowHandle {
+            hwnd_raw,
+            latest_frame,
+        });
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(state_lock) = STATE.get() {
+                if let Ok(state) = state_lock.lock() {
+                    if let Ok(frame_guard) = state.latest_frame.lock() {
+                        if let Some(frame) = frame_guard.as_ref() {
+                            let mut rect = RECT::default();
+                            let _ = GetClientRect(hwnd, &mut rect);
+                            let dst_w = (rect.right - rect.left).max(1);
+                            let dst_h = (rect.bottom - rect.top).max(1);
+
+                            let bmi = BITMAPINFO {
+                                bmiHeader: BITMAPINFOHEADER {
+                                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                                    biWidth: frame.width as i32,
+                                    biHeight: -(frame.height as i32), // top-down DIB
+                                    biPlanes: 1,
+                                    biBitCount: 32,
+                                    biCompression: BI_RGB.0,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            };
+                            let _ = SetStretchBltMode(hdc, HALFTONE);
+                            StretchDIBits(
+                                hdc,
+                                0,
+                                0,
+                                dst_w,
+                                dst_h,
+                                0,
+                                0,
+                                frame.width as i32,
+                                frame.height as i32,
+                                Some(frame.bgra.as_ptr() as *const _),
+                                &bmi,
+                                DIB_RGB_COLORS,
+                                SRCCOPY,
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            if let Some(state_lock) = STATE.get() {
+                if let Ok(state) = state_lock.lock() {
+                    if !state.gaming_lock {
+                        let mut rect = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rect);
+                        let w = (rect.right - rect.left).max(1) as f32;
+                        let h = (rect.bottom - rect.top).max(1) as f32;
+                        let x = ((lparam.0 & 0xFFFF) as i16 as f32 / w).clamp(0.0, 1.0);
+                        let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / h).clamp(0.0, 1.0);
+                        let _ = state.input_tx.send(InputEvent::MouseMoveAbsolute { x, y });
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_INPUT => {
+            if let Some(state_lock) = STATE.get() {
+                if let Ok(state) = state_lock.lock() {
+                    if state.gaming_lock {
+                        let mut size = 0u32;
+                        let hraw = HRAWINPUT(lparam.0 as *mut _);
+                        GetRawInputData(
+                            hraw,
+                            RID_INPUT,
+                            None,
+                            &mut size,
+                            size_of::<RAWINPUTHEADER>() as u32,
+                        );
+                        if size as usize >= size_of::<RAWINPUTHEADER>() {
+                            let mut buf = vec![0u8; size as usize];
+                            let read = GetRawInputData(
+                                hraw,
+                                RID_INPUT,
+                                Some(buf.as_mut_ptr() as *mut _),
+                                &mut size,
+                                size_of::<RAWINPUTHEADER>() as u32,
+                            );
+                            if read != u32::MAX {
+                                let raw = &*(buf.as_ptr() as *const RAWINPUT);
+                                if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                                    let dx = raw.data.mouse.lLastX;
+                                    let dy = raw.data.mouse.lLastY;
+                                    if dx != 0 || dy != 0 {
+                                        let _ = state
+                                            .input_tx
+                                            .send(InputEvent::MouseMoveRelative { dx, dy });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => send_btn(MouseButton::Left, true),
+        WM_LBUTTONUP => send_btn(MouseButton::Left, false),
+        WM_RBUTTONDOWN => send_btn(MouseButton::Right, true),
+        WM_RBUTTONUP => send_btn(MouseButton::Right, false),
+        WM_MBUTTONDOWN => send_btn(MouseButton::Middle, true),
+        WM_MBUTTONUP => send_btn(MouseButton::Middle, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let btn = if xbtn == 1 {
+                MouseButton::Back
+            } else {
+                MouseButton::Forward
+            };
+            send_btn(btn, msg == WM_XBUTTONDOWN);
+            return LRESULT(1);
+        }
+        WM_MOUSEWHEEL => {
+            let dy = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            send_ev(InputEvent::MouseWheel { dx: 0, dy });
+            return LRESULT(0);
+        }
+        WM_MOUSEHWHEEL => {
+            let dx = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            send_ev(InputEvent::MouseWheel { dx, dy: 0 });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            // F9 toggles gaming pointer lock vs office absolute mouse
+            if vk == 0x78 {
+                toggle_gaming_lock(hwnd);
+                return LRESULT(0);
+            }
+            if let Some(hid) = win_vk_to_hid(vk) {
+                send_ev(InputEvent::Key {
+                    hid_usage: hid,
+                    pressed: true,
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            if vk == 0x78 {
+                return LRESULT(0);
+            }
+            if let Some(hid) = win_vk_to_hid(vk) {
+                send_ev(InputEvent::Key {
+                    hid_usage: hid,
+                    pressed: false,
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            let _ = ClipCursor(None);
+            ShowCursor(true);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn toggle_gaming_lock(hwnd: HWND) {
+    if let Some(state_lock) = STATE.get() {
+        if let Ok(mut state) = state_lock.lock() {
+            state.gaming_lock = !state.gaming_lock;
+            if state.gaming_lock {
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                let mut tl = POINT {
+                    x: rect.left,
+                    y: rect.top,
+                };
+                let mut br = POINT {
+                    x: rect.right,
+                    y: rect.bottom,
+                };
+                let _ = ClientToScreen(hwnd, &mut tl);
+                let _ = ClientToScreen(hwnd, &mut br);
+                let clip = RECT {
+                    left: tl.x,
+                    top: tl.y,
+                    right: br.x,
+                    bottom: br.y,
+                };
+                let _ = ClipCursor(Some(&clip));
+                ShowCursor(false);
+            } else {
+                let _ = ClipCursor(None);
+                ShowCursor(true);
+            }
+        }
+    }
+}
+
+fn send_btn(button: MouseButton, pressed: bool) {
+    send_ev(InputEvent::MouseButton { button, pressed });
+}
+
+fn send_ev(event: InputEvent) {
+    if let Some(state_lock) = STATE.get() {
+        if let Ok(state) = state_lock.lock() {
+            let _ = state.input_tx.send(event);
+        }
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}

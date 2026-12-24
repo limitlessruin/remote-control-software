@@ -1,0 +1,11 @@
+[package]
+name = "rcs-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "rcs-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rcs-protocol = { path = "../rcs-protocol" }
+rustls.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

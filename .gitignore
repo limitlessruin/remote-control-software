@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+apple/.build/
+apple/DerivedData/
+apple/build/
+apple/Frameworks/*.xcframework/
+*.ipa
+*.app
+*.dSYM
+*.log
