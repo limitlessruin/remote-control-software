@@ -25,8 +25,16 @@ impl From<SavedProfile> for StreamProfile {
 pub struct SavedDevice {
     pub name: String,
     pub address: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub token: String,
     pub profile: SavedProfile,
+}
+
+fn default_platform() -> String {
+    "windows".into()
 }
 
 fn default_device_id() -> String {
@@ -80,14 +88,18 @@ impl Default for AppConfig {
             client_audio: true,
             devices: vec![
                 SavedDevice {
-                    name: "macOS (局域网/Tailscale直连)".into(),
+                    name: "rui的MacBook Air".into(),
                     address: "100.99.47.98:29500".into(),
+                    device_id: None,
+                    platform: "macos".into(),
                     token: "dev-secret".into(),
                     profile: SavedProfile::Balanced,
                 },
                 SavedDevice {
                     name: "本机回环测试".into(),
                     address: "127.0.0.1:29500".into(),
+                    device_id: None,
+                    platform: "windows".into(),
                     token: "dev-secret".into(),
                     profile: SavedProfile::Gaming,
                 },
