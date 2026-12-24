@@ -33,11 +33,15 @@ pub struct RcsApp {
 
 impl RcsApp {
     pub fn run(logs: LogStore) -> anyhow::Result<()> {
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_inner_size([860.0, 560.0])
+            .with_min_inner_size([720.0, 480.0])
+            .with_title("RCS 远程控制");
+        if let Some(icon) = load_app_icon() {
+            viewport = viewport.with_icon(Arc::new(icon));
+        }
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([860.0, 560.0])
-                .with_min_inner_size([720.0, 480.0])
-                .with_title("RCS 远程控制"),
+            viewport,
             ..Default::default()
         };
 
@@ -771,6 +775,17 @@ fn profile_label(p: SavedProfile) -> &'static str {
         SavedProfile::Balanced => "均衡",
         SavedProfile::Gaming => "游戏高刷",
     }
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let png_bytes = include_bytes!("../../../../assets/icon_64.png");
+    let img = image::load_from_memory(png_bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 fn configure_theme(ctx: &egui::Context) {
