@@ -6,7 +6,7 @@ import SwiftUI
 struct MacHostView: View {
     @ObservedObject var host: RcsHostController
 
-    @AppStorage("rcs.relayAddr") private var relayAddr: String = ""
+    @AppStorage("rcs.relayAddr") private var relayAddr: String = "1.13.141.84:29600"
     @AppStorage("rcs.host.bindAddr") private var bindAddr: String = "0.0.0.0:29500"
     @AppStorage("rcs.host.token") private var token: String = "dev-secret"
     @AppStorage("rcs.host.name") private var hostName: String = Host.current().localizedName ?? "macOS Host"
@@ -127,7 +127,7 @@ struct MacHostView: View {
                     Text("Relay Server")
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
-                        TextField("Public IP:29600 (optional)", text: $relayAddr)
+                        TextField("1.13.141.84:29600 (optional)", text: $relayAddr)
                             .textFieldStyle(.roundedBorder)
                             .disabled(host.isRunning)
                         Text("Automatically registers this Mac online for P2P / encrypted relay discovery.")

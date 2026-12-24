@@ -9,7 +9,7 @@ import UIKit
 struct ConnectionView: View {
     @ObservedObject var client: RcsClientController
 
-    @AppStorage("rcs.relayAddr") private var relayAddr: String = ""
+    @AppStorage("rcs.relayAddr") private var relayAddr: String = "1.13.141.84:29600"
     @AppStorage("rcs.targetDeviceId") private var targetDeviceId: String = ""
     @AppStorage("rcs.forceRelay") private var forceRelay: Bool = false
     @AppStorage("rcs.hostAddr") private var hostAddr: String = "100.112.200.79:29500"
@@ -116,7 +116,7 @@ struct ConnectionView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    TextField("e.g. 1.2.3.4:29600", text: $relayAddr)
+                    TextField("1.13.141.84:29600", text: $relayAddr)
                         .textFieldStyle(.roundedBorder)
                         #if os(iOS)
                         .keyboardType(.URL)
