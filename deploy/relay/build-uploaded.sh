@@ -30,9 +30,9 @@ echo "==> [3/4] Configuring crates.io mirror & building rcs-relay..."
 mkdir -p "$HOME/.cargo"
 cat > "$HOME/.cargo/config.toml" <<'EOF'
 [source.crates-io]
-replace-with = 'rsproxy-sparse'
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
+replace-with = 'ustc-sparse'
+[source.ustc-sparse]
+registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
 EOF
 
 cd /opt/rcs-src
