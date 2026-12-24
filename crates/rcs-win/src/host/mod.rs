@@ -20,6 +20,8 @@ pub struct HostStartParams {
     pub bitrate_kbps: u32,
     pub monitor: u32,
     pub audio_enabled: bool,
+    pub relay_addr: Option<String>,
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,6 +149,10 @@ async fn run_host_async(
     logs: LogStore,
 ) -> Result<()> {
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Host".into());
+    let relay_addr = params
+        .relay_addr
+        .clone()
+        .filter(|s| !s.trim().is_empty());
     let mut server = HostServer::bind(HostServerConfig {
         bind_addr: params.bind_addr,
         token: params.token.clone(),
@@ -160,7 +166,17 @@ async fn run_host_async(
         } else {
             None
         },
+        relay_addr: relay_addr.clone(),
+        device_id: Some(params.device_id.clone()),
+        platform: Some("windows".into()),
     })?;
+
+    if let Some(ref r) = relay_addr {
+        logs.info(format!(
+            "已启用公网信令/中继注册: {r} (设备号: {})",
+            params.device_id
+        ));
+    }
 
     logs.info(format!(
         "Windows 被控端已启动: {} ({}x{} @ {}fps, {}kbps)",

@@ -12,8 +12,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
+pub enum ClientTarget {
+    Direct(String),
+    RelayDevice {
+        relay_addr: String,
+        device_id: String,
+        force_relay: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ClientConnectParams {
-    pub target: String,
+    pub target: ClientTarget,
     pub token: String,
     pub profile: StreamProfile,
     pub audio_enabled: bool,
@@ -24,6 +34,7 @@ pub struct ClientLiveStatus {
     pub connecting: bool,
     pub connected: bool,
     pub host_name: String,
+    pub route_label: String,
     pub last_error: Option<String>,
 }
 
@@ -71,32 +82,52 @@ pub fn run_blocking_session(
     status: Arc<Mutex<ClientLiveStatus>>,
     logs: LogStore,
 ) -> Result<()> {
-    let addr: SocketAddr = params
-        .target
-        .parse()
-        .with_context(|| format!("无效的地址格式 '{}'（应为 IP:端口，如 100.99.47.98:29500）", params.target))?;
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
         .build()?;
 
     let client_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Client".into());
-    logs.info(format!("正在连接远程主机 {addr} ..."));
 
-    let mut session = rt.block_on(ClientSession::connect(
-        addr,
-        params.token,
-        client_name,
-        params.profile,
-    ))?;
+    let mut session = match params.target {
+        ClientTarget::Direct(addr_str) => {
+            let addr: SocketAddr = addr_str.parse().with_context(|| {
+                format!("无效的地址格式 '{addr_str}'（应为 IP:端口，如 192.168.1.10:29500）")
+            })?;
+            logs.info(format!("正在直连远程主机 {addr} ..."));
+            rt.block_on(ClientSession::connect(
+                addr,
+                params.token,
+                client_name,
+                params.profile,
+            ))?
+        }
+        ClientTarget::RelayDevice {
+            relay_addr,
+            device_id,
+            force_relay,
+        } => {
+            logs.info(format!(
+                "正在通过公网服务器 {relay_addr} 连接设备 [{device_id}]（P2P 打洞优先，自动中继兜底）..."
+            ));
+            rt.block_on(ClientSession::connect_via_relay(
+                &relay_addr,
+                device_id,
+                params.token,
+                client_name,
+                params.profile,
+                force_relay,
+            ))?
+        }
+    };
 
     let host_name = session.ack.host_name.clone();
+    let route_label = session.route.label().to_string();
     let width = session.ack.width;
     let height = session.ack.height;
 
     logs.info(format!(
-        "已连接到 '{host_name}' ({width}x{height} @ {}fps)",
+        "已连接到 '{host_name}' [{route_label}] ({width}x{height} @ {}fps)",
         session.ack.fps
     ));
 
@@ -104,6 +135,7 @@ pub fn run_blocking_session(
         st.connecting = false;
         st.connected = true;
         st.host_name = host_name.clone();
+        st.route_label = route_label.clone();
         st.last_error = None;
     }
 
@@ -113,8 +145,10 @@ pub fn run_blocking_session(
     let logs_worker = logs.clone();
     let audio_enabled = params.audio_enabled;
 
-    let init_title = format!("RCS - {host_name} ({width}x{height}) [F9: 切换游戏鼠标锁定]");
+    let init_title =
+        format!("RCS - {host_name} [{route_label}] ({width}x{height}) [F9: 游戏指针锁定]");
     let host_name_worker = host_name.clone();
+    let route_worker = route_label.clone();
     let window_res = window::run_window_loop(&init_title, width, height, input_tx, move |win_handle| {
         std::thread::spawn(move || {
             let host_name = host_name_worker;
@@ -183,7 +217,7 @@ pub fn run_blocking_session(
                         let s = session.stats();
                         let rtt_ms = s.rtt_us as f64 / 1000.0;
                         let title = format!(
-                            "RCS - {host_name} | {frames_in_sec} FPS | RTT {rtt_ms:.1} ms | 丢帧 {} | [F9: 游戏指针锁定]",
+                            "RCS - {host_name} [{route_worker}] | {frames_in_sec} FPS | RTT {rtt_ms:.1} ms | 丢帧 {} | [F9: 游戏指针锁定]",
                             s.video_frames_dropped
                         );
                         win_handle.set_title(&title);

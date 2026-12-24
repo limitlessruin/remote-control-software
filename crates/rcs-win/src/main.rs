@@ -32,9 +32,17 @@ fn main() -> anyhow::Result<()> {
         /// Run directly in headless host mode without opening the GUI window
         #[arg(long)]
         headless_host: bool,
-        /// Connect directly to a remote host without opening the launcher GUI
+        /// Connect directly to a remote host IP:port without opening the launcher GUI
         #[arg(long)]
         connect: Option<String>,
+        /// Connect to a device ID via public relay server
+        #[arg(long)]
+        connect_device: Option<String>,
+        /// Public signaling/relay server address (e.g. 1.2.3.4:29600)
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long)]
+        force_relay: bool,
         #[arg(long, default_value = "0.0.0.0:29500")]
         bind: SocketAddr,
         #[arg(long, default_value = "dev-secret")]
@@ -59,6 +67,7 @@ fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let logs = log_store::LogStore::new();
+    let saved = config::AppConfig::load();
 
     if args.headless_host {
         let controller = host::HostController::new();
@@ -70,6 +79,15 @@ fn main() -> anyhow::Result<()> {
                 bitrate_kbps: args.bitrate_kbps,
                 monitor: args.monitor,
                 audio_enabled: !args.no_audio,
+                relay_addr: args.relay.or_else(|| {
+                    let s = saved.relay_addr.trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                }),
+                device_id: saved.device_id,
             },
             logs,
         )?;
@@ -83,15 +101,36 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(target) = args.connect {
-        let profile = match args.profile.to_lowercase().as_str() {
-            "office" => StreamProfile::Office,
-            "gaming" => StreamProfile::Gaming,
-            _ => StreamProfile::Balanced,
-        };
+    let profile = match args.profile.to_lowercase().as_str() {
+        "office" => StreamProfile::Office,
+        "gaming" => StreamProfile::Gaming,
+        _ => StreamProfile::Balanced,
+    };
+
+    if let Some(device_id) = args.connect_device {
+        let relay_addr = args
+            .relay
+            .unwrap_or_else(|| saved.relay_addr.clone());
         return client::run_blocking_session(
             client::ClientConnectParams {
-                target,
+                target: client::ClientTarget::RelayDevice {
+                    relay_addr,
+                    device_id,
+                    force_relay: args.force_relay,
+                },
+                token: args.token,
+                profile,
+                audio_enabled: !args.no_audio,
+            },
+            Arc::new(Mutex::new(client::ClientLiveStatus::default())),
+            logs,
+        );
+    }
+
+    if let Some(target) = args.connect {
+        return client::run_blocking_session(
+            client::ClientConnectParams {
+                target: client::ClientTarget::Direct(target),
                 token: args.token,
                 profile,
                 audio_enabled: !args.no_audio,

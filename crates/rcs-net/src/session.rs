@@ -1,20 +1,43 @@
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
+use crate::relay_client::{
+    detect_lan_addrs, read_relay_msg, resolve_socket_addr, spawn_host_relay_agent, write_relay_msg,
+    HostRelayRegistration,
+};
+use crate::relay_socket::{make_client_socket, make_host_socket, RcsUdpSocket};
 use crate::tls::{make_client_config, make_server_config};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
 use rcs_protocol::{
-    ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, StreamProfile,
-    PROTOCOL_VERSION,
+    ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
+    StreamProfile, PROTOCOL_VERSION,
 };
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionRoute {
+    Direct,
+    P2pHolePunched,
+    PublicRelay,
+}
+
+impl ConnectionRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "直连",
+            Self::P2pHolePunched => "公网P2P",
+            Self::PublicRelay => "公网中继",
+        }
+    }
+}
 
 pub fn now_micros() -> u64 {
     SystemTime::now()
@@ -53,6 +76,11 @@ pub struct HostServerConfig {
     pub fps: u32,
     pub video_codec: MediaCodec,
     pub audio_codec: Option<MediaCodec>,
+    /// Optional public relay TCP address (e.g. "1.2.3.4:29600") for device discovery, P2P punch & relay fallback.
+    pub relay_addr: Option<String>,
+    /// Stable device ID reported to the relay server (e.g. "WIN-842915").
+    pub device_id: Option<String>,
+    pub platform: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,13 +180,58 @@ pub struct HostServer {
     endpoint: Endpoint,
     media_sender: HostMediaSender,
     events_rx: mpsc::Receiver<HostEvent>,
+    relay_stop_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl HostServer {
     pub fn bind(config: HostServerConfig) -> Result<Self> {
         let server_config = make_server_config()?;
-        let endpoint = Endpoint::server(server_config, config.bind_addr)
-            .with_context(|| format!("bind QUIC host on {}", config.bind_addr))?;
+        let udp_sock: Arc<RcsUdpSocket> = make_host_socket(config.bind_addr)
+            .with_context(|| format!("bind UDP host socket on {}", config.bind_addr))?;
+        let actual_port = udp_sock.local_addr_direct()?.port();
+
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_config),
+            udp_sock.clone(),
+            Arc::new(TokioRuntime),
+        )
+        .context("create Quinn host endpoint on RcsUdpSocket")?;
+
+        let relay_stop_tx = if let Some(relay_addr) = config
+            .relay_addr
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let device_id = config
+                .device_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| config.host_name.clone());
+            let platform = config
+                .platform
+                .clone()
+                .unwrap_or_else(|| std::env::consts::OS.to_string());
+            let lan_addrs = detect_lan_addrs(actual_port);
+            spawn_host_relay_agent(
+                HostRelayRegistration {
+                    relay_addr: relay_addr.to_string(),
+                    token: config.token.clone(),
+                    device_id,
+                    host_name: config.host_name.clone(),
+                    platform,
+                    lan_addrs,
+                    quic_port: actual_port,
+                },
+                udp_sock,
+                stop_rx,
+            );
+            Some(stop_tx)
+        } else {
+            None
+        };
 
         let clients: Arc<RwLock<Vec<ActiveClient>>> = Arc::new(RwLock::new(Vec::new()));
         let (events_tx, events_rx) = mpsc::channel(512);
@@ -188,6 +261,7 @@ impl HostServer {
             endpoint,
             media_sender,
             events_rx,
+            relay_stop_tx: std::sync::Mutex::new(relay_stop_tx),
         })
     }
 
@@ -204,6 +278,11 @@ impl HostServer {
     }
 
     pub fn close(&self) {
+        if let Ok(mut guard) = self.relay_stop_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
         self.endpoint.close(0u32.into(), b"host shutdown");
     }
 }
@@ -348,6 +427,7 @@ pub struct ClientSession {
     conn: Connection,
     control_tx: Arc<Mutex<SendStream>>,
     pub ack: HelloAck,
+    pub route: ConnectionRoute,
     rtt_us: Arc<AtomicU64>,
     video_rx_count: Arc<AtomicU64>,
     video_drop_count: Arc<AtomicU64>,
@@ -356,13 +436,20 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    /// Connects directly to a known host `SocketAddr` (LAN / Tailscale / Port-forwarded public IP).
     pub async fn connect(
         server_addr: SocketAddr,
         token: String,
         client_name: String,
         profile: StreamProfile,
     ) -> Result<Self> {
-        let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())?;
+        let udp_sock = make_client_socket()?;
+        let mut endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            udp_sock,
+            Arc::new(TokioRuntime),
+        )?;
         endpoint.set_default_client_config(make_client_config()?);
 
         let conn = endpoint
@@ -371,6 +458,178 @@ impl ClientSession {
             .await
             .with_context(|| format!("connect to host {server_addr}"))?;
 
+        Self::finish_handshake(
+            endpoint,
+            conn,
+            ConnectionRoute::Direct,
+            token,
+            client_name,
+            profile,
+        )
+        .await
+    }
+
+    /// Connects to a remote host by `target_device_id` via a public `rcs-relay` server:
+    /// 1. Probes our external NAT UDP port via STUN
+    /// 2. Coordinates NAT hole-punching + LAN direct candidates first (zero relay traffic, lowest latency)
+    /// 3. Automatically falls back to encrypted QUIC-over-UDP relay forwarding if P2P cannot penetrate NAT
+    pub async fn connect_via_relay(
+        relay_addr: &str,
+        target_device_id: String,
+        token: String,
+        client_name: String,
+        profile: StreamProfile,
+        force_relay: bool,
+    ) -> Result<Self> {
+        let tcp_addr = resolve_socket_addr(relay_addr).await?;
+        let udp_sock = make_client_socket()?;
+        let local_port = udp_sock.local_addr_direct()?.port();
+        let client_lan_addrs = detect_lan_addrs(local_port);
+
+        let mut endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            udp_sock.clone(),
+            Arc::new(TokioRuntime),
+        )?;
+        endpoint.set_default_client_config(make_client_config()?);
+
+        // Step 1: Connect signaling TCP and ask for ConnectOffer
+        let mut stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(tcp_addr))
+            .await
+            .context("connect to public relay server timed out")??;
+        let _ = stream.set_nodelay(true);
+
+        // Quick STUN probe using default UDP port (tcp_port + 1) best-effort before requesting offer
+        let guessed_udp = SocketAddr::new(tcp_addr.ip(), tcp_addr.port().saturating_add(1));
+        let client_public_addr = udp_sock
+            .probe_public_addr(guessed_udp)
+            .await
+            .ok()
+            .map(|a| a.to_string());
+
+        write_relay_msg(
+            &mut stream,
+            &RelayMessage::RequestConnect {
+                token: token.clone(),
+                target_device_id: target_device_id.clone(),
+                client_public_addr,
+                client_lan_addrs,
+            },
+        )
+        .await?;
+
+        let offer = tokio::time::timeout(Duration::from_secs(6), read_relay_msg(&mut stream))
+            .await
+            .context("timed out waiting for relay ConnectOffer")??;
+
+        let (session_id, host_public_addr, host_lan_addrs, relay_udp_port) = match offer {
+            RelayMessage::ConnectOffer {
+                accepted: true,
+                session_id,
+                host_public_addr,
+                host_lan_addrs,
+                relay_udp_port,
+                ..
+            } => (session_id, host_public_addr, host_lan_addrs, relay_udp_port),
+            RelayMessage::ConnectOffer {
+                accepted: false,
+                reason,
+                ..
+            } => {
+                return Err(anyhow!(
+                    "relay rejected connection to '{target_device_id}': {}",
+                    reason.unwrap_or_else(|| "unknown".into())
+                ));
+            }
+            other => return Err(anyhow!("unexpected relay response: {other:?}")),
+        };
+        drop(stream);
+
+        let relay_udp_addr = SocketAddr::new(tcp_addr.ip(), relay_udp_port);
+
+        // Step 2: Try direct LAN + P2P hole-punching first (unless force_relay is set)
+        if !force_relay {
+            let mut candidates: Vec<(SocketAddr, ConnectionRoute)> = Vec::new();
+            for s in &host_lan_addrs {
+                if let Ok(sa) = s.parse::<SocketAddr>() {
+                    candidates.push((sa, ConnectionRoute::Direct));
+                }
+            }
+            if let Some(pub_s) = &host_public_addr {
+                if let Ok(sa) = pub_s.parse::<SocketAddr>() {
+                    if !candidates.iter().any(|(a, _)| *a == sa) {
+                        candidates.push((sa, ConnectionRoute::P2pHolePunched));
+                    }
+                }
+            }
+
+            if !candidates.is_empty() {
+                let raw_addrs: Vec<SocketAddr> = candidates.iter().map(|(a, _)| *a).collect();
+                info!(
+                    "Session {session_id}: attempting P2P/LAN hole punch to {:?}",
+                    raw_addrs
+                );
+                let punch_sock = udp_sock.clone();
+                let punch_targets = raw_addrs.clone();
+                tokio::spawn(async move {
+                    punch_sock.send_punch_burst(&punch_targets, session_id).await;
+                });
+
+                // Give host 150ms to fire its own hole-punch burst, then race direct QUIC connects
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Some((conn, route)) = race_direct_connect(&endpoint, &candidates).await {
+                    info!("Session {session_id}: connected directly via {}", route.label());
+                    return Self::finish_handshake(
+                        endpoint,
+                        conn,
+                        route,
+                        token,
+                        client_name,
+                        profile,
+                    )
+                    .await;
+                }
+                warn!(
+                    "Session {session_id}: direct/P2P timed out, falling back to public UDP relay {relay_udp_addr}"
+                );
+            }
+        }
+
+        // Step 3: Encrypted QUIC-over-UDP relay fallback (100% NAT-proof)
+        let vaddr = udp_sock.register_relay_route(session_id, relay_udp_addr);
+        udp_sock.send_relay_reg(session_id, relay_udp_addr).await;
+
+        let conn = tokio::time::timeout(
+            Duration::from_secs(8),
+            endpoint.connect(vaddr, "rcs.local").context("start relayed QUIC connect")?,
+        )
+        .await
+        .context("relayed QUIC connection timed out")?
+        .context("relayed QUIC handshake failed")?;
+
+        info!(
+            "Session {session_id}: connected via public UDP relay ({relay_udp_addr})"
+        );
+        Self::finish_handshake(
+            endpoint,
+            conn,
+            ConnectionRoute::PublicRelay,
+            token,
+            client_name,
+            profile,
+        )
+        .await
+    }
+
+    async fn finish_handshake(
+        endpoint: Endpoint,
+        conn: Connection,
+        route: ConnectionRoute,
+        token: String,
+        client_name: String,
+        profile: StreamProfile,
+    ) -> Result<Self> {
         let (mut send, mut recv) = conn.open_bi().await.context("open control stream")?;
 
         let hello = Hello {
@@ -462,7 +721,9 @@ impl ClientSession {
                                     if consecutive_drops >= 3 {
                                         consecutive_drops = 0;
                                         let mut tx = dg_ctrl.lock().await;
-                                        let _ = write_control(&mut tx, &ControlMessage::RequestKeyFrame).await;
+                                        let _ =
+                                            write_control(&mut tx, &ControlMessage::RequestKeyFrame)
+                                                .await;
                                     }
                                 }
                                 if let Some(frame) = res.frame {
@@ -518,6 +779,7 @@ impl ClientSession {
             conn,
             control_tx,
             ack,
+            route,
             rtt_us,
             video_rx_count,
             video_drop_count,
@@ -578,9 +840,46 @@ impl ClientSession {
     }
 }
 
+async fn race_direct_connect(
+    endpoint: &Endpoint,
+    candidates: &[(SocketAddr, ConnectionRoute)],
+) -> Option<(Connection, ConnectionRoute)> {
+    let (tx, mut rx) = mpsc::channel(candidates.len().max(1));
+    let mut handles = Vec::new();
+
+    for &(addr, route) in candidates {
+        let ep = endpoint.clone();
+        let tx_c = tx.clone();
+        handles.push(tokio::spawn(async move {
+            if let Ok(connecting) = ep.connect(addr, "rcs.local") {
+                if let Ok(conn) = connecting.await {
+                    let _ = tx_c.send((conn, route)).await;
+                }
+            }
+        }));
+    }
+    drop(tx);
+
+    let winner = tokio::time::timeout(Duration::from_millis(1800), rx.recv())
+        .await
+        .ok()
+        .flatten();
+
+    for h in handles {
+        h.abort();
+    }
+    winner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcs_protocol::{
+        decode_probe, decode_relay_data, decode_relay_reg, encode_probe_ack, PeerInfo,
+        RELAY_ROLE_HOST,
+    };
+    use std::collections::HashMap;
+    use tokio::net::{TcpListener, UdpSocket};
 
     #[tokio::test]
     async fn loopback_quic_session_media_and_input() {
@@ -593,6 +892,9 @@ mod tests {
             fps: 60,
             video_codec: MediaCodec::H264AnnexB,
             audio_codec: Some(MediaCodec::PcmS16Le48kStereo),
+            relay_addr: None,
+            device_id: None,
+            platform: None,
         })
         .unwrap();
         let addr = server.local_addr().unwrap();
@@ -607,10 +909,10 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(client.route, ConnectionRoute::Direct);
         assert_eq!(client.ack.width, 1920);
         assert_eq!(client.ack.height, 1080);
 
-        // Client -> Host input
         client
             .send_input(InputEvent::MouseMoveRelative { dx: 12, dy: -7 })
             .await
@@ -630,7 +932,6 @@ mod tests {
         }
         assert!(got_input);
 
-        // Host -> Client fragmented video frame (multi-datagram)
         let fake_h264 = vec![0x67u8; 4500];
         media_tx
             .send_video_frame(MediaCodec::H264AnnexB, true, 99999, &fake_h264)
@@ -650,5 +951,180 @@ mod tests {
 
         client.close();
         server.close();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_encrypted_quic_over_udp_relay() {
+        // Spin up an in-process mini rcs-relay (TCP signaling + UDP STUN/relay)
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_tcp_addr = tcp_listener.local_addr().unwrap();
+        let udp_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_udp_port = udp_sock.local_addr().unwrap().port();
+
+        let udp_task_sock = udp_sock.clone();
+        tokio::spawn(async move {
+            let mut sessions: HashMap<u64, (Option<SocketAddr>, Option<SocketAddr>)> =
+                HashMap::new();
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let Ok((n, src)) = udp_task_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let pkt = &buf[..n];
+                if let Some(nonce) = decode_probe(pkt) {
+                    let _ = udp_task_sock.send_to(&encode_probe_ack(nonce, src), src).await;
+                } else if let Some((sid, role)) = decode_relay_reg(pkt) {
+                    let entry = sessions.entry(sid).or_insert((None, None));
+                    if role == RELAY_ROLE_HOST {
+                        entry.0 = Some(src);
+                    } else {
+                        entry.1 = Some(src);
+                    }
+                } else if let Some((sid, role, _)) = decode_relay_data(pkt) {
+                    let entry = sessions.entry(sid).or_insert((None, None));
+                    let dst = if role == RELAY_ROLE_HOST {
+                        entry.0 = Some(src);
+                        entry.1
+                    } else {
+                        entry.1 = Some(src);
+                        entry.0
+                    };
+                    if let Some(target) = dst {
+                        let _ = udp_task_sock.send_to(pkt, target).await;
+                    }
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            let peers: Arc<RwLock<HashMap<String, (PeerInfo, mpsc::UnboundedSender<RelayMessage>)>>> =
+                Arc::new(RwLock::new(HashMap::new()));
+            loop {
+                let Ok((stream, _)) = tcp_listener.accept().await else {
+                    break;
+                };
+                let peers_ref = peers.clone();
+                tokio::spawn(async move {
+                    let (mut r, mut w) = stream.into_split();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        while let Some(m) = rx.recv().await {
+                            if write_relay_msg(&mut w, &m).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    while let Ok(msg) = read_relay_msg(&mut r).await {
+                        match msg {
+                            RelayMessage::RegisterHost { peer, .. } => {
+                                peers_ref
+                                    .write()
+                                    .await
+                                    .insert(peer.device_id.clone(), (peer, tx.clone()));
+                                let _ = tx.send(RelayMessage::Registered {
+                                    accepted: true,
+                                    reason: None,
+                                    relay_udp_port,
+                                });
+                            }
+                            RelayMessage::ListPeers { .. } => {
+                                let list = peers_ref
+                                    .read()
+                                    .await
+                                    .values()
+                                    .map(|(p, _)| p.clone())
+                                    .collect();
+                                let _ = tx.send(RelayMessage::PeerList { peers: list });
+                            }
+                            RelayMessage::RequestConnect {
+                                target_device_id, ..
+                            } => {
+                                if let Some((info, host_tx)) =
+                                    peers_ref.read().await.get(&target_device_id).cloned()
+                                {
+                                    let _ = host_tx.send(RelayMessage::IncomingConnect {
+                                        session_id: 42,
+                                        client_public_addr: None,
+                                        client_lan_addrs: vec![],
+                                        relay_udp_port,
+                                    });
+                                    let _ = tx.send(RelayMessage::ConnectOffer {
+                                        accepted: true,
+                                        reason: None,
+                                        session_id: 42,
+                                        host_public_addr: info.public_addr,
+                                        host_lan_addrs: info.lan_addrs,
+                                        relay_udp_port,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let host = HostServer::bind(HostServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            token: "relay-secret".into(),
+            host_name: "relayed-host".into(),
+            width: 1280,
+            height: 720,
+            fps: 60,
+            video_codec: MediaCodec::H264AnnexB,
+            audio_codec: None,
+            relay_addr: Some(relay_tcp_addr.to_string()),
+            device_id: Some("WIN-999001".into()),
+            platform: Some("windows".into()),
+        })
+        .unwrap();
+
+        // Wait for host registration to show up in peer list
+        let mut found = false;
+        for _ in 0..20 {
+            if let Ok(list) =
+                crate::list_online_peers(&relay_tcp_addr.to_string(), "relay-secret").await
+            {
+                if list.iter().any(|p| p.device_id == "WIN-999001") {
+                    found = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(found, "host should appear in public relay peer list");
+
+        // Force full encrypted QUIC-over-UDP relay path!
+        let mut client = ClientSession::connect_via_relay(
+            &relay_tcp_addr.to_string(),
+            "WIN-999001".into(),
+            "relay-secret".into(),
+            "ios-ipad".into(),
+            StreamProfile::Office,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(client.route, ConnectionRoute::PublicRelay);
+        assert_eq!(client.ack.host_name, "relayed-host");
+
+        // Verify media frame crosses UDP relay end-to-end
+        host.media_sender()
+            .send_video_frame(MediaCodec::H264AnnexB, true, 55555, &vec![0x42u8; 3200])
+            .await;
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), client.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            ClientEvent::VideoFrame(f) => assert_eq!(f.data.len(), 3200),
+            other => panic!("expected VideoFrame over relay, got {other:?}"),
+        }
+
+        client.close();
+        host.close();
     }
 }

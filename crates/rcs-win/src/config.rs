@@ -2,6 +2,7 @@ use rcs_protocol::StreamProfile;
 use serde::{Deserialize, Serialize};
 use std::net::UdpSocket;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SavedProfile {
@@ -28,8 +29,31 @@ pub struct SavedDevice {
     pub profile: SavedProfile,
 }
 
+fn default_device_id() -> String {
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WIN".into());
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in host.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    let code = (h ^ nanos) % 900_000_000 + 100_000_000;
+    format!(
+        "{:03}-{:03}-{:03}",
+        code / 1_000_000,
+        (code / 1_000) % 1_000,
+        code % 1_000
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
+    pub device_id: String,
+    pub relay_addr: String,
     pub host_port: u16,
     pub host_token: String,
     pub host_fps: u32,
@@ -44,6 +68,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            device_id: default_device_id(),
+            relay_addr: String::new(),
             host_port: 29500,
             host_token: "dev-secret".into(),
             host_fps: 60,
@@ -54,7 +80,7 @@ impl Default for AppConfig {
             client_audio: true,
             devices: vec![
                 SavedDevice {
-                    name: "macOS (huawei-matebook-air)".into(),
+                    name: "macOS (局域网/Tailscale直连)".into(),
                     address: "100.99.47.98:29500".into(),
                     token: "dev-secret".into(),
                     profile: SavedProfile::Balanced,
@@ -81,11 +107,17 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
+                if cfg.device_id.trim().is_empty() {
+                    cfg.device_id = default_device_id();
+                    cfg.save();
+                }
                 return cfg;
             }
         }
-        Self::default()
+        let cfg = Self::default();
+        cfg.save();
+        cfg
     }
 
     pub fn save(&self) {
@@ -99,34 +131,25 @@ impl AppConfig {
     }
 }
 
-/// Best-effort local IP discovery (Tailscale CGNAT 100.64.0.0/10 + default LAN IP).
 pub fn detect_local_ips() -> Vec<(String, String)> {
     let mut results = Vec::new();
-
-    // Detect Tailscale IP by probing route toward Tailscale CGNAT/Quad100
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                results.push(("局域网".to_string(), local.ip().to_string()));
+            }
+        }
+    }
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("100.100.100.100:53").is_ok() {
             if let Ok(local) = sock.local_addr() {
                 let ip = local.ip().to_string();
-                if ip.starts_with("100.") {
+                if ip.starts_with("100.") && !results.iter().any(|(_, e)| e == &ip) {
                     results.push(("Tailscale".to_string(), ip));
                 }
             }
         }
     }
-
-    // Detect primary LAN IP
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                let ip = local.ip().to_string();
-                if !results.iter().any(|(_, existing)| existing == &ip) {
-                    results.push(("局域网".to_string(), ip));
-                }
-            }
-        }
-    }
-
     if results.is_empty() {
         results.push(("本机".to_string(), "127.0.0.1".to_string()));
     }

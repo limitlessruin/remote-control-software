@@ -1,7 +1,8 @@
 use rcs_net::{
-    ClientEvent, ClientSession, HostEvent, HostMediaSender, HostServer, HostServerConfig,
+    list_online_peers as net_list_online_peers, ClientEvent, ClientSession, ConnectionRoute,
+    HostEvent, HostMediaSender, HostServer, HostServerConfig,
 };
-use rcs_protocol::{GamepadState, InputEvent, MediaCodec, MouseButton, StreamProfile};
+use rcs_protocol::{GamepadState, InputEvent, MediaCodec, MouseButton, PeerInfo, StreamProfile};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
@@ -41,6 +42,23 @@ impl From<StreamProfile> for FfiStreamProfile {
             StreamProfile::Office => Self::Office,
             StreamProfile::Balanced => Self::Balanced,
             StreamProfile::Gaming => Self::Gaming,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiConnectionRoute {
+    Direct,
+    P2pHolePunched,
+    PublicRelay,
+}
+
+impl From<ConnectionRoute> for FfiConnectionRoute {
+    fn from(v: ConnectionRoute) -> Self {
+        match v {
+            ConnectionRoute::Direct => Self::Direct,
+            ConnectionRoute::P2pHolePunched => Self::P2pHolePunched,
+            ConnectionRoute::PublicRelay => Self::PublicRelay,
         }
     }
 }
@@ -195,6 +213,29 @@ impl From<InputEvent> for FfiInputEvent {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPeerInfo {
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub lan_addrs: Vec<String>,
+    pub public_addr: Option<String>,
+    pub quic_port: u16,
+}
+
+impl From<PeerInfo> for FfiPeerInfo {
+    fn from(p: PeerInfo) -> Self {
+        Self {
+            device_id: p.device_id,
+            name: p.name,
+            platform: p.platform,
+            lan_addrs: p.lan_addrs,
+            public_addr: p.public_addr,
+            quic_port: p.quic_port,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiVideoFrame {
     pub codec: FfiMediaCodec,
     pub is_keyframe: bool,
@@ -218,6 +259,7 @@ pub struct FfiSessionInfo {
     pub height: u32,
     pub fps: u32,
     pub video_codec: FfiMediaCodec,
+    pub route: FfiConnectionRoute,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -226,6 +268,20 @@ pub struct FfiClientStats {
     pub video_frames_received: u64,
     pub video_frames_dropped: u64,
     pub audio_frames_received: u64,
+}
+
+#[uniffi::export]
+pub fn list_online_peers(relay_addr: String, token: String) -> Result<Vec<FfiPeerInfo>, RcsError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| RcsError::Network { msg: e.to_string() })?;
+    let peers = rt
+        .block_on(net_list_online_peers(&relay_addr, &token))
+        .map_err(|e| RcsError::Network {
+            msg: format!("{e:#}"),
+        })?;
+    Ok(peers.into_iter().map(Into::into).collect())
 }
 
 #[uniffi::export(callback_interface)]
@@ -286,18 +342,115 @@ impl RcsClient {
             .build()
             .map_err(|e| RcsError::Network { msg: e.to_string() })?;
 
-        let mut session = rt
+        let session = rt
             .block_on(ClientSession::connect(addr, token, client_name, profile.into()))
             .map_err(|e| RcsError::Network {
                 msg: format!("{e:#}"),
             })?;
 
+        Ok(Self::from_session(rt, session, callback))
+    }
+
+    #[uniffi::constructor]
+    pub fn connect_via_relay(
+        relay_addr: String,
+        target_device_id: String,
+        token: String,
+        client_name: String,
+        profile: FfiStreamProfile,
+        force_relay: bool,
+        callback: Box<dyn RcsClientCallback>,
+    ) -> Result<Arc<Self>, RcsError> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .map_err(|e| RcsError::Network { msg: e.to_string() })?;
+
+        let session = rt
+            .block_on(ClientSession::connect_via_relay(
+                &relay_addr,
+                target_device_id,
+                token,
+                client_name,
+                profile.into(),
+                force_relay,
+            ))
+            .map_err(|e| RcsError::Network {
+                msg: format!("{e:#}"),
+            })?;
+
+        Ok(Self::from_session(rt, session, callback))
+    }
+
+    pub fn session_info(&self) -> FfiSessionInfo {
+        self.info.clone()
+    }
+
+    pub fn send_input(&self, event: FfiInputEvent) -> Result<(), RcsError> {
+        self.cmd_tx
+            .send(ClientCmd::Input(event.into()))
+            .map_err(|_| RcsError::Closed)
+    }
+
+    pub fn request_keyframe(&self) -> Result<(), RcsError> {
+        self.cmd_tx
+            .send(ClientCmd::RequestKeyFrame)
+            .map_err(|_| RcsError::Closed)
+    }
+
+    pub fn send_clipboard(&self, text: String) -> Result<(), RcsError> {
+        self.cmd_tx
+            .send(ClientCmd::Clipboard(text))
+            .map_err(|_| RcsError::Closed)
+    }
+
+    pub fn update_config(
+        &self,
+        fps: u32,
+        bitrate_kbps: u32,
+        profile: FfiStreamProfile,
+    ) -> Result<(), RcsError> {
+        self.cmd_tx
+            .send(ClientCmd::UpdateConfig {
+                fps,
+                bitrate_kbps,
+                profile: profile.into(),
+            })
+            .map_err(|_| RcsError::Closed)
+    }
+
+    pub fn stats(&self) -> FfiClientStats {
+        self.stats
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(FfiClientStats {
+                rtt_us: 0,
+                video_frames_received: 0,
+                video_frames_dropped: 0,
+                audio_frames_received: 0,
+            })
+    }
+
+    pub fn disconnect(&self) {
+        let _ = self.cmd_tx.send(ClientCmd::Close);
+        let _ = self.rt.handle();
+    }
+}
+
+impl RcsClient {
+    fn from_session(
+        rt: Runtime,
+        mut session: ClientSession,
+        callback: Box<dyn RcsClientCallback>,
+    ) -> Arc<Self> {
         let info = FfiSessionInfo {
             host_name: session.ack.host_name.clone(),
             width: session.ack.width,
             height: session.ack.height,
             fps: session.ack.fps,
             video_codec: session.ack.video_codec.into(),
+            route: session.route.into(),
         };
 
         let stats = Arc::new(Mutex::new(FfiClientStats {
@@ -378,66 +531,12 @@ impl RcsClient {
             }
         });
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             rt,
             info,
             cmd_tx,
             stats,
-        }))
-    }
-
-    pub fn session_info(&self) -> FfiSessionInfo {
-        self.info.clone()
-    }
-
-    pub fn send_input(&self, event: FfiInputEvent) -> Result<(), RcsError> {
-        self.cmd_tx
-            .send(ClientCmd::Input(event.into()))
-            .map_err(|_| RcsError::Closed)
-    }
-
-    pub fn request_keyframe(&self) -> Result<(), RcsError> {
-        self.cmd_tx
-            .send(ClientCmd::RequestKeyFrame)
-            .map_err(|_| RcsError::Closed)
-    }
-
-    pub fn send_clipboard(&self, text: String) -> Result<(), RcsError> {
-        self.cmd_tx
-            .send(ClientCmd::Clipboard(text))
-            .map_err(|_| RcsError::Closed)
-    }
-
-    pub fn update_config(
-        &self,
-        fps: u32,
-        bitrate_kbps: u32,
-        profile: FfiStreamProfile,
-    ) -> Result<(), RcsError> {
-        self.cmd_tx
-            .send(ClientCmd::UpdateConfig {
-                fps,
-                bitrate_kbps,
-                profile: profile.into(),
-            })
-            .map_err(|_| RcsError::Closed)
-    }
-
-    pub fn stats(&self) -> FfiClientStats {
-        self.stats
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(FfiClientStats {
-                rtt_us: 0,
-                video_frames_received: 0,
-                video_frames_dropped: 0,
-                audio_frames_received: 0,
-            })
-    }
-
-    pub fn disconnect(&self) {
-        let _ = self.cmd_tx.send(ClientCmd::Close);
-        let _ = self.rt.handle();
+        })
     }
 }
 
@@ -462,6 +561,34 @@ impl RcsHost {
         video_codec: FfiMediaCodec,
         callback: Box<dyn RcsHostCallback>,
     ) -> Result<Arc<Self>, RcsError> {
+        Self::start_with_relay(
+            bind_addr,
+            token,
+            host_name,
+            width,
+            height,
+            fps,
+            video_codec,
+            None,
+            None,
+            callback,
+        )
+    }
+
+    #[uniffi::constructor]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_relay(
+        bind_addr: String,
+        token: String,
+        host_name: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        video_codec: FfiMediaCodec,
+        relay_addr: Option<String>,
+        device_id: Option<String>,
+        callback: Box<dyn RcsHostCallback>,
+    ) -> Result<Arc<Self>, RcsError> {
         let addr: SocketAddr = bind_addr
             .parse()
             .map_err(|e| RcsError::InvalidArgument {
@@ -484,6 +611,9 @@ impl RcsHost {
                     fps,
                     video_codec: video_codec.into(),
                     audio_codec: Some(MediaCodec::PcmS16Le48kStereo),
+                    relay_addr,
+                    device_id,
+                    platform: Some("macos".into()),
                 })
             })
             .map_err(|e| RcsError::Network {

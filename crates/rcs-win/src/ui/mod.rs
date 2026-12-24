@@ -1,10 +1,11 @@
-use crate::client::{ClientConnectParams, ClientLauncher};
+use crate::client::{ClientConnectParams, ClientLauncher, ClientTarget};
 use crate::config::{detect_local_ips, AppConfig, SavedDevice, SavedProfile};
 use crate::host::{HostController, HostStartParams};
 use crate::log_store::LogStore;
 use eframe::egui;
+use rcs_protocol::PeerInfo;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,13 @@ enum ActiveTab {
     Logs,
 }
 
+#[derive(Default)]
+struct RelayDiscoveryState {
+    loading: bool,
+    peers: Vec<PeerInfo>,
+    error: Option<String>,
+}
+
 pub struct RcsApp {
     tab: ActiveTab,
     config: AppConfig,
@@ -21,12 +29,15 @@ pub struct RcsApp {
     host: Arc<HostController>,
     client: Arc<ClientLauncher>,
     logs: LogStore,
+    discovery: Arc<Mutex<RelayDiscoveryState>>,
 
-    // Quick-connect inputs
+    // Remote connect inputs
+    connect_device_id: String,
     connect_name: String,
     connect_addr: String,
     connect_token: String,
     connect_profile: SavedProfile,
+    force_relay: bool,
     host_port_text: String,
     copied_hint: Option<String>,
 }
@@ -34,8 +45,8 @@ pub struct RcsApp {
 impl RcsApp {
     pub fn run(logs: LogStore) -> anyhow::Result<()> {
         let mut viewport = egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 560.0])
-            .with_min_inner_size([720.0, 480.0])
+            .with_inner_size([920.0, 620.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_title("RCS 远程控制");
         if let Some(icon) = load_app_icon() {
             viewport = viewport.with_icon(Arc::new(icon));
@@ -62,6 +73,7 @@ impl RcsApp {
         let local_ips = detect_local_ips();
         let host = Arc::new(HostController::new());
         let client = Arc::new(ClientLauncher::new());
+        let discovery = Arc::new(Mutex::new(RelayDiscoveryState::default()));
 
         let first_dev = config.devices.first().cloned();
         let connect_name = first_dev
@@ -83,7 +95,8 @@ impl RcsApp {
         let host_port_text = config.host_port.to_string();
 
         logs.info(format!(
-            "RCS 启动完成，本机地址: {}",
+            "RCS 启动完成 | 本机设备号: {} | 本地地址: {}",
+            config.device_id,
             local_ips
                 .iter()
                 .map(|(k, ip)| format!("{k}={ip}"))
@@ -98,16 +111,22 @@ impl RcsApp {
             host,
             client,
             logs,
+            discovery,
+            connect_device_id: String::new(),
             connect_name,
             connect_addr,
             connect_token,
             connect_profile,
+            force_relay: false,
             host_port_text,
             copied_hint: None,
         };
 
         if app.config.auto_start_host {
             app.start_host();
+        }
+        if !app.config.relay_addr.trim().is_empty() {
+            app.refresh_online_peers();
         }
         app
     }
@@ -116,6 +135,7 @@ impl RcsApp {
         let bind_addr: SocketAddr = format!("0.0.0.0:{}", self.config.host_port)
             .parse()
             .unwrap_or_else(|_| "0.0.0.0:29500".parse().unwrap());
+        let relay = self.config.relay_addr.trim();
         let params = HostStartParams {
             bind_addr,
             token: self.config.host_token.clone(),
@@ -123,17 +143,86 @@ impl RcsApp {
             bitrate_kbps: self.config.host_bitrate_kbps,
             monitor: self.config.host_monitor,
             audio_enabled: self.config.host_audio,
+            relay_addr: if relay.is_empty() {
+                None
+            } else {
+                Some(relay.to_string())
+            },
+            device_id: self.config.device_id.clone(),
         };
         if let Err(err) = self.host.start(params, self.logs.clone()) {
             self.logs.error(format!("启动被控端失败: {err:#}"));
         }
     }
 
-    fn connect_to(&self, addr: String, token: String, profile: SavedProfile) {
+    fn refresh_online_peers(&self) {
+        let relay = self.config.relay_addr.trim().to_string();
+        if relay.is_empty() {
+            if let Ok(mut d) = self.discovery.lock() {
+                d.error = Some("请先填写公网服务器地址（如 公网IP:29600）".into());
+            }
+            return;
+        }
+        let token = self.config.host_token.clone();
+        let disc = self.discovery.clone();
+        let logs = self.logs.clone();
+        if let Ok(mut d) = disc.lock() {
+            d.loading = true;
+            d.error = None;
+        }
+        std::thread::spawn(move || {
+            let res = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| rt.block_on(rcs_net::list_online_peers(&relay, &token)));
+            match res {
+                Ok(peers) => {
+                    logs.info(format!("从公网服务器 {relay} 刷新到 {} 台在线设备", peers.len()));
+                    if let Ok(mut d) = disc.lock() {
+                        d.loading = false;
+                        d.peers = peers;
+                        d.error = None;
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    logs.warn(format!("刷新公网在线设备失败: {msg}"));
+                    if let Ok(mut d) = disc.lock() {
+                        d.loading = false;
+                        d.error = Some(msg);
+                    }
+                }
+            }
+        });
+    }
+
+    fn connect_direct(&self, addr: String, token: String, profile: SavedProfile) {
         self.client.launch(
             ClientConnectParams {
-                target: addr,
+                target: ClientTarget::Direct(addr),
                 token,
+                profile: profile.into(),
+                audio_enabled: self.config.client_audio,
+            },
+            self.logs.clone(),
+        );
+    }
+
+    fn connect_by_device_id(&self, device_id: String, profile: SavedProfile) {
+        let relay = self.config.relay_addr.trim().to_string();
+        if relay.is_empty() {
+            self.logs.error("请先填写公网服务器地址，再通过设备号连接");
+            return;
+        }
+        self.client.launch(
+            ClientConnectParams {
+                target: ClientTarget::RelayDevice {
+                    relay_addr: relay,
+                    device_id,
+                    force_relay: self.force_relay,
+                },
+                token: self.connect_token.clone(),
                 profile: profile.into(),
                 audio_enabled: self.config.client_audio,
             },
@@ -145,7 +234,7 @@ impl RcsApp {
         let host_status = self.host.status();
         egui::SidePanel::left("nav_panel")
             .resizable(false)
-            .exact_width(190.0)
+            .exact_width(195.0)
             .show(ctx, |ui| {
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
@@ -158,7 +247,7 @@ impl RcsApp {
                                 .color(egui::Color32::from_rgb(96, 175, 255)),
                         );
                         ui.label(
-                            egui::RichText::new("低延迟跨平台桌面与游戏串流")
+                            egui::RichText::new("公网穿透 · P2P/中继双引擎")
                                 .size(11.0)
                                 .color(egui::Color32::GRAY),
                         );
@@ -191,7 +280,7 @@ impl RcsApp {
                             let (dot, text, col) = if host_status.running {
                                 (
                                     "●",
-                                    format!("被控运行中 :{}", self.config.host_port),
+                                    format!("被控在线 :{}", self.config.host_port),
                                     egui::Color32::from_rgb(72, 210, 120),
                                 )
                             } else {
@@ -205,16 +294,12 @@ impl RcsApp {
                                 ui.label(egui::RichText::new(dot).color(col).strong());
                                 ui.label(egui::RichText::new(text).size(12.0).color(col));
                             });
-                            if host_status.running {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "已连入: {} 台",
-                                        host_status.connected_clients.len()
-                                    ))
+                            ui.label(
+                                egui::RichText::new(format!("设备号: {}", self.config.device_id))
                                     .size(11.0)
+                                    .monospace()
                                     .color(egui::Color32::LIGHT_GRAY),
-                                );
-                            }
+                            );
                         });
                     ui.add_space(6.0);
                 });
@@ -226,181 +311,330 @@ impl RcsApp {
 
         ui.heading("远程控制其他设备");
         ui.label(
-            egui::RichText::new("连接 Windows / macOS 被控端（串流窗口内按 F9 一键切换办公绝对鼠标 / 游戏指针锁定）")
+            egui::RichText::new("无需 Tailscale：填写公网服务器即可发现并一键穿透连接任意设备，打洞失败自动走公网加密中继")
                 .size(12.0)
                 .color(egui::Color32::GRAY),
         );
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Quick connect card
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(28, 32, 40))
-            .rounding(10.0)
-            .inner_margin(16.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("快速连接").strong().size(15.0));
-                ui.add_space(8.0);
-
-                egui::Grid::new("connect_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("设备备注:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.connect_name)
-                                .desired_width(260.0)
-                                .hint_text("例如 macOS Air"),
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Card 1: Public Relay & Online Devices (UU-style)
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(28, 32, 40))
+                .rounding(10.0)
+                .inner_margin(14.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("🌐 公网发现与自动穿透（脱离 Tailscale）")
+                                .strong()
+                                .size(15.0),
                         );
-                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
 
-                        ui.label("目标地址:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.connect_addr)
-                                .desired_width(260.0)
-                                .hint_text("IP:端口，例如 100.99.47.98:29500"),
-                        );
-                        ui.end_row();
-
-                        ui.label("连接密码:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.connect_token)
-                                .desired_width(260.0)
-                                .password(true),
-                        );
-                        ui.end_row();
-
-                        ui.label("串流模式:");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut self.connect_profile,
-                                SavedProfile::Office,
-                                "办公清晰",
-                            );
-                            ui.selectable_value(
-                                &mut self.connect_profile,
-                                SavedProfile::Balanced,
-                                "均衡",
-                            );
-                            ui.selectable_value(
-                                &mut self.connect_profile,
-                                SavedProfile::Gaming,
-                                "游戏高刷",
-                            );
-                            ui.add_space(12.0);
-                            if ui
-                                .checkbox(&mut self.config.client_audio, "接收远程声音")
-                                .changed()
-                            {
-                                self.config.save();
-                            }
-                        });
-                        ui.end_row();
+                    ui.horizontal(|ui| {
+                        ui.label("公网服务器:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.relay_addr)
+                                    .desired_width(220.0)
+                                    .hint_text("公网IP:29600 (如 peer-relay-cn)"),
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                        if ui.button("刷新在线设备").clicked() {
+                            self.config.save();
+                            self.refresh_online_peers();
+                        }
+                        ui.checkbox(&mut self.force_relay, "强制走中继");
                     });
 
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let btn_label = if client_status.connecting {
-                        "正在连接..."
-                    } else {
-                        "立即连接"
-                    };
-                    let btn = egui::Button::new(
-                        egui::RichText::new(btn_label)
-                            .size(14.0)
-                            .strong()
-                            .color(egui::Color32::WHITE),
-                    )
-                    .fill(egui::Color32::from_rgb(38, 122, 245))
-                    .min_size(egui::vec2(120.0, 34.0));
-
-                    if ui
-                        .add_enabled(!client_status.connecting, btn)
-                        .clicked()
-                    {
-                        self.connect_to(
-                            self.connect_addr.trim().to_string(),
-                            self.connect_token.clone(),
-                            self.connect_profile,
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("目标设备号:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.connect_device_id)
+                                .desired_width(160.0)
+                                .hint_text("例如 482-915-307"),
                         );
-                    }
+                        let id_btn = egui::Button::new(
+                            egui::RichText::new("按设备号连接").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(38, 122, 245));
+                        if ui
+                            .add_enabled(
+                                !client_status.connecting
+                                    && !self.connect_device_id.trim().is_empty(),
+                                id_btn,
+                            )
+                            .clicked()
+                        {
+                            self.connect_by_device_id(
+                                self.connect_device_id.trim().to_string(),
+                                self.connect_profile,
+                            );
+                        }
+                    });
 
-                    if ui
-                        .add(egui::Button::new("保存到常用设备").min_size(egui::vec2(115.0, 34.0)))
-                        .clicked()
-                    {
-                        let addr = self.connect_addr.trim().to_string();
-                        if !addr.is_empty() {
-                            let name = if self.connect_name.trim().is_empty() {
-                                addr.clone()
-                            } else {
-                                self.connect_name.trim().to_string()
-                            };
-                            if let Some(existing) =
-                                self.config.devices.iter_mut().find(|d| d.address == addr)
-                            {
-                                existing.name = name;
-                                existing.token = self.connect_token.clone();
-                                existing.profile = self.connect_profile;
-                            } else {
-                                self.config.devices.push(SavedDevice {
-                                    name,
-                                    address: addr,
-                                    token: self.connect_token.clone(),
-                                    profile: self.connect_profile,
+                    ui.add_space(8.0);
+                    let (loading, peers, disc_err) = {
+                        let d = self.discovery.lock().unwrap();
+                        (d.loading, d.peers.clone(), d.error.clone())
+                    };
+                    if loading {
+                        ui.label(
+                            egui::RichText::new("正在向公网服务器查询在线设备...")
+                                .size(12.0)
+                                .color(egui::Color32::GRAY),
+                        );
+                    } else if let Some(err) = disc_err {
+                        ui.label(
+                            egui::RichText::new(format!("查询提示: {err}"))
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(255, 170, 90)),
+                        );
+                    } else if peers.is_empty() {
+                        ui.label(
+                            egui::RichText::new("暂无其他在线设备（被控端开启后会自动出现在这里）")
+                                .size(12.0)
+                                .color(egui::Color32::GRAY),
+                        );
+                    } else {
+                        let mut connect_peer_id: Option<String> = None;
+                        for peer in &peers {
+                            let is_self = peer.device_id == self.config.device_id;
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(36, 42, 54))
+                                .rounding(8.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("●")
+                                                        .color(egui::Color32::from_rgb(72, 210, 120)),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&peer.name)
+                                                        .strong()
+                                                        .size(14.0),
+                                                );
+                                                if is_self {
+                                                    ui.label(
+                                                        egui::RichText::new("(本机)")
+                                                            .size(11.0)
+                                                            .color(egui::Color32::GRAY),
+                                                    );
+                                                }
+                                            });
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "设备号: {}  ·  平台: {}",
+                                                    peer.device_id, peer.platform
+                                                ))
+                                                .size(12.0)
+                                                .color(egui::Color32::LIGHT_GRAY),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new("公网连接")
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(egui::Color32::from_rgb(38, 165, 92));
+                                                if ui
+                                                    .add_enabled(!client_status.connecting, btn)
+                                                    .clicked()
+                                                {
+                                                    connect_peer_id = Some(peer.device_id.clone());
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
-                            }
-                            self.config.save();
+                            ui.add_space(4.0);
+                        }
+                        if let Some(pid) = connect_peer_id {
+                            self.connect_by_device_id(pid, self.connect_profile);
                         }
                     }
                 });
 
-                if let Some(err) = &client_status.last_error {
-                    ui.add_space(8.0);
+            ui.add_space(12.0);
+
+            // Card 2: Direct LAN / IP connect & stream options
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(28, 32, 40))
+                .rounding(10.0)
+                .inner_margin(14.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.label(
-                        egui::RichText::new(format!("连接错误: {err}"))
-                            .color(egui::Color32::from_rgb(255, 110, 110))
+                        egui::RichText::new("⚡ 局域网 / IP 直连 & 串流选项")
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::Grid::new("connect_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("连接密码:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.connect_token)
+                                    .desired_width(240.0)
+                                    .password(true),
+                            );
+                            ui.end_row();
+
+                            ui.label("串流模式:");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.connect_profile,
+                                    SavedProfile::Office,
+                                    "办公清晰",
+                                );
+                                ui.selectable_value(
+                                    &mut self.connect_profile,
+                                    SavedProfile::Balanced,
+                                    "均衡",
+                                );
+                                ui.selectable_value(
+                                    &mut self.connect_profile,
+                                    SavedProfile::Gaming,
+                                    "游戏高刷",
+                                );
+                                ui.add_space(10.0);
+                                if ui
+                                    .checkbox(&mut self.config.client_audio, "接收远程声音")
+                                    .changed()
+                                {
+                                    self.config.save();
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("直连地址:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.connect_addr)
+                                        .desired_width(200.0)
+                                        .hint_text("192.168.x.x:29500"),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.connect_name)
+                                        .desired_width(140.0)
+                                        .hint_text("备注名"),
+                                );
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let btn = egui::Button::new(
+                            egui::RichText::new(if client_status.connecting {
+                                "正在连接..."
+                            } else {
+                                "IP 直连"
+                            })
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(38, 122, 245))
+                        .min_size(egui::vec2(105.0, 32.0));
+                        if ui.add_enabled(!client_status.connecting, btn).clicked() {
+                            self.connect_direct(
+                                self.connect_addr.trim().to_string(),
+                                self.connect_token.clone(),
+                                self.connect_profile,
+                            );
+                        }
+
+                        if ui
+                            .add(egui::Button::new("保存到常用").min_size(egui::vec2(95.0, 32.0)))
+                            .clicked()
+                        {
+                            let addr = self.connect_addr.trim().to_string();
+                            if !addr.is_empty() {
+                                let name = if self.connect_name.trim().is_empty() {
+                                    addr.clone()
+                                } else {
+                                    self.connect_name.trim().to_string()
+                                };
+                                if let Some(existing) =
+                                    self.config.devices.iter_mut().find(|d| d.address == addr)
+                                {
+                                    existing.name = name;
+                                    existing.token = self.connect_token.clone();
+                                    existing.profile = self.connect_profile;
+                                } else {
+                                    self.config.devices.push(SavedDevice {
+                                        name,
+                                        address: addr,
+                                        token: self.connect_token.clone(),
+                                        profile: self.connect_profile,
+                                    });
+                                }
+                                self.config.save();
+                            }
+                        }
+                    });
+
+                    if let Some(err) = &client_status.last_error {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!("连接错误: {err}"))
+                                .color(egui::Color32::from_rgb(255, 110, 110))
+                                .size(12.0),
+                        );
+                    } else if client_status.connected {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "当前已连入: {} [{}]",
+                                client_status.host_name, client_status.route_label
+                            ))
+                            .color(egui::Color32::from_rgb(72, 210, 120))
                             .size(12.0),
-                    );
-                } else if client_status.connected {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "当前已打开串流会话: {}",
-                            client_status.host_name
-                        ))
-                        .color(egui::Color32::from_rgb(72, 210, 120))
-                        .size(12.0),
-                    );
-                }
-            });
+                        );
+                    }
+                });
 
-        ui.add_space(16.0);
-        ui.label(egui::RichText::new("常用设备列表").strong().size(15.0));
-        ui.add_space(6.0);
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new("已保存的直连地址").strong().size(14.0));
+            ui.add_space(6.0);
 
-        let mut connect_req: Option<(String, String, SavedProfile)> = None;
-        let mut fill_req: Option<SavedDevice> = None;
-        let mut remove_idx: Option<usize> = None;
+            let mut connect_req: Option<(String, String, SavedProfile)> = None;
+            let mut fill_req: Option<SavedDevice> = None;
+            let mut remove_idx: Option<usize> = None;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
             for (idx, dev) in self.config.devices.iter().enumerate() {
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(28, 32, 40))
                     .rounding(8.0)
-                    .inner_margin(12.0)
+                    .inner_margin(10.0)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&dev.name).strong().size(14.0));
+                                ui.label(egui::RichText::new(&dev.name).strong().size(13.0));
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "{}  ·  {}",
                                         dev.address,
                                         profile_label(dev.profile)
                                     ))
-                                    .size(12.0)
+                                    .size(11.0)
                                     .color(egui::Color32::GRAY),
                                 );
                             });
@@ -428,23 +662,23 @@ impl RcsApp {
                             );
                         });
                     });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+            }
+
+            if let Some(idx) = remove_idx {
+                self.config.devices.remove(idx);
+                self.config.save();
+            }
+            if let Some(dev) = fill_req {
+                self.connect_name = dev.name;
+                self.connect_addr = dev.address;
+                self.connect_token = dev.token;
+                self.connect_profile = dev.profile;
+            }
+            if let Some((addr, token, profile)) = connect_req {
+                self.connect_direct(addr, token, profile);
             }
         });
-
-        if let Some(idx) = remove_idx {
-            self.config.devices.remove(idx);
-            self.config.save();
-        }
-        if let Some(dev) = fill_req {
-            self.connect_name = dev.name;
-            self.connect_addr = dev.address;
-            self.connect_token = dev.token;
-            self.connect_profile = dev.profile;
-        }
-        if let Some((addr, token, profile)) = connect_req {
-            self.connect_to(addr, token, profile);
-        }
     }
 
     fn render_host_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -453,13 +687,12 @@ impl RcsApp {
 
         ui.heading("允许其他设备远程控制本机");
         ui.label(
-            egui::RichText::new("使用 DXGI Desktop Duplication + Media Foundation 硬件编码 + WASAPI 音频采集")
+            egui::RichText::new("填写公网服务器后，开启被控即可在任意网络通过设备号直连/中继访问本机")
                 .size(12.0)
                 .color(egui::Color32::GRAY),
         );
         ui.add_space(12.0);
 
-        // 本机连接信息卡片
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .rounding(10.0)
@@ -474,17 +707,37 @@ impl RcsApp {
                                 .size(15.0),
                         );
                         ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("本机设备号:")
+                                    .color(egui::Color32::GRAY),
+                            );
+                            ui.label(
+                                egui::RichText::new(&self.config.device_id)
+                                    .monospace()
+                                    .size(18.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(115, 245, 255)),
+                            );
+                            if ui.small_button("复制设备号").clicked() {
+                                ctx.copy_text(self.config.device_id.clone());
+                                self.copied_hint =
+                                    Some(format!("已复制设备号 {}", self.config.device_id));
+                            }
+                        });
+                        ui.add_space(4.0);
                         for (label, ip) in &self.local_ips {
                             let full = format!("{ip}:{}", self.config.host_port);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("{label} 地址:"))
+                                    egui::RichText::new(format!("{label}直连:"))
+                                        .size(12.0)
                                         .color(egui::Color32::GRAY),
                                 );
                                 ui.label(
                                     egui::RichText::new(&full)
                                         .monospace()
-                                        .strong()
+                                        .size(12.0)
                                         .color(egui::Color32::from_rgb(96, 175, 255)),
                                 );
                                 if ui.small_button("复制").clicked() {
@@ -547,14 +800,13 @@ impl RcsApp {
 
         ui.add_space(12.0);
 
-        // 参数设置卡片
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .rounding(10.0)
             .inner_margin(16.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("被控参数设置").strong().size(15.0));
+                ui.label(egui::RichText::new("被控与公网参数设置").strong().size(15.0));
                 ui.add_space(8.0);
 
                 let editable = !host_status.running;
@@ -565,7 +817,20 @@ impl RcsApp {
                         .num_columns(2)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label("监听端口 (UDP):");
+                            ui.label("公网信令/中继服:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.config.relay_addr)
+                                        .desired_width(240.0)
+                                        .hint_text("公网IP:29600（留空则仅局域网直连）"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("本地 UDP 端口:");
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.host_port_text)
@@ -647,7 +912,7 @@ impl RcsApp {
                 if !editable {
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("提示：修改端口、帧率或码率前请先点击「停止被控」")
+                        egui::RichText::new("提示：修改参数前请先点击「停止被控」")
                             .size(11.0)
                             .color(egui::Color32::GRAY),
                     );
@@ -660,7 +925,6 @@ impl RcsApp {
 
         ui.add_space(12.0);
 
-        // 当前连入客户端
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .rounding(10.0)
