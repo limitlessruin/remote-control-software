@@ -1,10 +1,11 @@
-use crate::decoder::DecodedFrame;
+use crate::client::decoder::DecodedFrame;
 use anyhow::Result;
 use rcs_protocol::{win_vk_to_hid, InputEvent, MouseButton};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -18,13 +19,13 @@ use windows::Win32::UI::Input::{
     RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowTextW, ShowCursor, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetMessageW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowTextW,
+    ShowCursor, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW,
+    MSG, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 struct WindowState {
@@ -33,8 +34,14 @@ struct WindowState {
     gaming_lock: bool,
 }
 
-static STATE: OnceLock<Mutex<WindowState>> = OnceLock::new();
+static CLASS_REG: Once = Once::new();
+static WINDOWS: OnceLock<Mutex<HashMap<isize, WindowState>>> = OnceLock::new();
 
+fn windows_map() -> &'static Mutex<HashMap<isize, WindowState>> {
+    WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone)]
 pub struct ClientWindowHandle {
     hwnd_raw: isize,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
@@ -58,8 +65,17 @@ impl ClientWindowHandle {
             let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
         }
     }
+
+    pub fn request_close(&self) {
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
+/// Runs a dedicated native Win32 streaming window loop on the calling thread.
+/// Supports unlimited open/close/reconnect cycles and multiple concurrent windows.
 pub fn run_window_loop(
     title: &str,
     init_w: u32,
@@ -69,18 +85,20 @@ pub fn run_window_loop(
 ) -> Result<()> {
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
-        let class_name = to_wide("RcsClientWindowClass");
+        let class_name = to_wide("RcsStreamWindowClass");
         let title_w = to_wide(title);
 
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        CLASS_REG.call_once(|| {
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        });
 
         let latest_frame = Arc::new(Mutex::new(None));
         let hwnd = CreateWindowExW(
@@ -99,13 +117,15 @@ pub fn run_window_loop(
         )?;
 
         let hwnd_raw = hwnd.0 as isize;
-        let _ = STATE.set(Mutex::new(WindowState {
-            latest_frame: latest_frame.clone(),
-            input_tx,
-            gaming_lock: false,
-        }));
+        windows_map().lock().unwrap().insert(
+            hwnd_raw,
+            WindowState {
+                latest_frame: latest_frame.clone(),
+                input_tx,
+                gaming_lock: false,
+            },
+        );
 
-        // Register Raw Input mouse for gaming pointer-lock mode
         let rid = RAWINPUTDEVICE {
             usUsagePage: 0x01,
             usUsage: 0x02,
@@ -126,6 +146,8 @@ pub fn run_window_loop(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        windows_map().lock().unwrap().remove(&hwnd_raw);
         Ok(())
     }
 }
@@ -136,13 +158,14 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let key = hwnd.0 as isize;
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            if let Some(state_lock) = STATE.get() {
-                if let Ok(state) = state_lock.lock() {
+            if let Ok(map) = windows_map().lock() {
+                if let Some(state) = map.get(&key) {
                     if let Ok(frame_guard) = state.latest_frame.lock() {
                         if let Some(frame) = frame_guard.as_ref() {
                             let mut rect = RECT::default();
@@ -154,7 +177,7 @@ unsafe extern "system" fn wnd_proc(
                                 bmiHeader: BITMAPINFOHEADER {
                                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
                                     biWidth: frame.width as i32,
-                                    biHeight: -(frame.height as i32), // top-down DIB
+                                    biHeight: -(frame.height as i32),
                                     biPlanes: 1,
                                     biBitCount: 32,
                                     biCompression: BI_RGB.0,
@@ -186,8 +209,8 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            if let Some(state_lock) = STATE.get() {
-                if let Ok(state) = state_lock.lock() {
+            if let Ok(map) = windows_map().lock() {
+                if let Some(state) = map.get(&key) {
                     if !state.gaming_lock {
                         let mut rect = RECT::default();
                         let _ = GetClientRect(hwnd, &mut rect);
@@ -202,8 +225,8 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_INPUT => {
-            if let Some(state_lock) = STATE.get() {
-                if let Ok(state) = state_lock.lock() {
+            if let Ok(map) = windows_map().lock() {
+                if let Some(state) = map.get(&key) {
                     if state.gaming_lock {
                         let mut size = 0u32;
                         let hraw = HRAWINPUT(lparam.0 as *mut _);
@@ -241,12 +264,12 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_LBUTTONDOWN => send_btn(MouseButton::Left, true),
-        WM_LBUTTONUP => send_btn(MouseButton::Left, false),
-        WM_RBUTTONDOWN => send_btn(MouseButton::Right, true),
-        WM_RBUTTONUP => send_btn(MouseButton::Right, false),
-        WM_MBUTTONDOWN => send_btn(MouseButton::Middle, true),
-        WM_MBUTTONUP => send_btn(MouseButton::Middle, false),
+        WM_LBUTTONDOWN => send_btn(key, MouseButton::Left, true),
+        WM_LBUTTONUP => send_btn(key, MouseButton::Left, false),
+        WM_RBUTTONDOWN => send_btn(key, MouseButton::Right, true),
+        WM_RBUTTONUP => send_btn(key, MouseButton::Right, false),
+        WM_MBUTTONDOWN => send_btn(key, MouseButton::Middle, true),
+        WM_MBUTTONUP => send_btn(key, MouseButton::Middle, false),
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let btn = if xbtn == 1 {
@@ -254,31 +277,33 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 MouseButton::Forward
             };
-            send_btn(btn, msg == WM_XBUTTONDOWN);
+            send_btn(key, btn, msg == WM_XBUTTONDOWN);
             return LRESULT(1);
         }
         WM_MOUSEWHEEL => {
             let dy = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            send_ev(InputEvent::MouseWheel { dx: 0, dy });
+            send_ev(key, InputEvent::MouseWheel { dx: 0, dy });
             return LRESULT(0);
         }
         WM_MOUSEHWHEEL => {
             let dx = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            send_ev(InputEvent::MouseWheel { dx, dy: 0 });
+            send_ev(key, InputEvent::MouseWheel { dx, dy: 0 });
             return LRESULT(0);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u16;
-            // F9 toggles gaming pointer lock vs office absolute mouse
             if vk == 0x78 {
-                toggle_gaming_lock(hwnd);
+                toggle_gaming_lock(hwnd, key);
                 return LRESULT(0);
             }
             if let Some(hid) = win_vk_to_hid(vk) {
-                send_ev(InputEvent::Key {
-                    hid_usage: hid,
-                    pressed: true,
-                });
+                send_ev(
+                    key,
+                    InputEvent::Key {
+                        hid_usage: hid,
+                        pressed: true,
+                    },
+                );
             }
             return LRESULT(0);
         }
@@ -288,17 +313,20 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if let Some(hid) = win_vk_to_hid(vk) {
-                send_ev(InputEvent::Key {
-                    hid_usage: hid,
-                    pressed: false,
-                });
+                send_ev(
+                    key,
+                    InputEvent::Key {
+                        hid_usage: hid,
+                        pressed: false,
+                    },
+                );
             }
             return LRESULT(0);
         }
         WM_CLOSE => {
             let _ = ClipCursor(None);
             ShowCursor(true);
-            PostQuitMessage(0);
+            let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -310,9 +338,9 @@ unsafe extern "system" fn wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-unsafe fn toggle_gaming_lock(hwnd: HWND) {
-    if let Some(state_lock) = STATE.get() {
-        if let Ok(mut state) = state_lock.lock() {
+unsafe fn toggle_gaming_lock(hwnd: HWND, key: isize) {
+    if let Ok(mut map) = windows_map().lock() {
+        if let Some(state) = map.get_mut(&key) {
             state.gaming_lock = !state.gaming_lock;
             if state.gaming_lock {
                 let mut rect = RECT::default();
@@ -343,13 +371,13 @@ unsafe fn toggle_gaming_lock(hwnd: HWND) {
     }
 }
 
-fn send_btn(button: MouseButton, pressed: bool) {
-    send_ev(InputEvent::MouseButton { button, pressed });
+fn send_btn(key: isize, button: MouseButton, pressed: bool) {
+    send_ev(key, InputEvent::MouseButton { button, pressed });
 }
 
-fn send_ev(event: InputEvent) {
-    if let Some(state_lock) = STATE.get() {
-        if let Ok(state) = state_lock.lock() {
+fn send_ev(key: isize, event: InputEvent) {
+    if let Ok(map) = windows_map().lock() {
+        if let Some(state) = map.get(&key) {
             let _ = state.input_tx.send(event);
         }
     }

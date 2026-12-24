@@ -1,0 +1,309 @@
+pub mod audio;
+pub mod capture;
+pub mod encoder;
+pub mod input;
+
+use crate::log_store::LogStore;
+use anyhow::{Context, Result};
+use rcs_net::{now_micros, HostEvent, HostServer, HostServerConfig};
+use rcs_protocol::MediaCodec;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct HostStartParams {
+    pub bind_addr: SocketAddr,
+    pub token: String,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub monitor: u32,
+    pub audio_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HostStatus {
+    pub running: bool,
+    pub bind_addr: String,
+    pub resolution: String,
+    pub connected_clients: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+pub struct HostController {
+    running: Arc<AtomicBool>,
+    status: Arc<Mutex<HostStatus>>,
+    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl HostController {
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(HostStatus::default())),
+            stop_tx: Mutex::new(None),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    pub fn status(&self) -> HostStatus {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn start(&self, params: HostStartParams, logs: LogStore) -> Result<()> {
+        if self.is_running() {
+            return Ok(());
+        }
+
+        let capturer =
+            capture::DxgiCapturer::new(params.monitor).context("初始化 DXGI 桌面捕获失败")?;
+        let width = capturer.width & !1;
+        let height = capturer.height & !1;
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        *self.stop_tx.lock().unwrap() = Some(stop_tx);
+        self.running.store(true, Ordering::Release);
+
+        if let Ok(mut st) = self.status.lock() {
+            st.running = true;
+            st.bind_addr = params.bind_addr.to_string();
+            st.resolution = format!("{width}x{height}");
+            st.connected_clients.clear();
+            st.last_error = None;
+        }
+
+        let running_flag = self.running.clone();
+        let status_ref = self.status.clone();
+
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    logs.error(format!("创建 Host 异步运行时失败: {e}"));
+                    running_flag.store(false, Ordering::Release);
+                    return;
+                }
+            };
+
+            let res = rt.block_on(run_host_async(
+                capturer,
+                width,
+                height,
+                params,
+                running_flag.clone(),
+                status_ref.clone(),
+                stop_rx,
+                logs.clone(),
+            ));
+
+            if let Err(err) = res {
+                let msg = format!("{err:#}");
+                logs.error(format!("被控端异常停止: {msg}"));
+                if let Ok(mut st) = status_ref.lock() {
+                    st.last_error = Some(msg);
+                }
+            }
+            running_flag.store(false, Ordering::Release);
+            if let Ok(mut st) = status_ref.lock() {
+                st.running = false;
+                st.connected_clients.clear();
+            }
+            logs.info("Windows 被控端已停止");
+        });
+
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.stop_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_async(
+    capturer: capture::DxgiCapturer,
+    width: u32,
+    height: u32,
+    params: HostStartParams,
+    running: Arc<AtomicBool>,
+    status: Arc<Mutex<HostStatus>>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    logs: LogStore,
+) -> Result<()> {
+    let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Host".into());
+    let mut server = HostServer::bind(HostServerConfig {
+        bind_addr: params.bind_addr,
+        token: params.token.clone(),
+        host_name,
+        width,
+        height,
+        fps: params.fps,
+        video_codec: MediaCodec::H264AnnexB,
+        audio_codec: if params.audio_enabled {
+            Some(MediaCodec::PcmS16Le48kStereo)
+        } else {
+            None
+        },
+    })?;
+
+    logs.info(format!(
+        "Windows 被控端已启动: {} ({}x{} @ {}fps, {}kbps)",
+        params.bind_addr, width, height, params.fps, params.bitrate_kbps
+    ));
+
+    let keyframe_requested = Arc::new(AtomicBool::new(true));
+    let media_tx = server.media_sender();
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let audio_thread = if params.audio_enabled {
+        Some(audio::spawn_wasapi_loopback(
+            media_tx.clone(),
+            rt_handle.clone(),
+            running.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let vid_running = running.clone();
+    let vid_kf = keyframe_requested.clone();
+    let vid_tx = media_tx.clone();
+    let vid_rt = rt_handle.clone();
+    let vid_logs = logs.clone();
+    let target_fps = params.fps.clamp(15, 240);
+    let bitrate_kbps = params.bitrate_kbps;
+
+    let video_thread = std::thread::spawn(move || {
+        let mut capturer = capturer;
+        let mut encoder = match encoder::MfH264Encoder::new(width, height, target_fps, bitrate_kbps)
+        {
+            Ok(e) => e,
+            Err(err) => {
+                vid_logs.error(format!("初始化 H.264 编码器失败: {err:#}"));
+                return;
+            }
+        };
+
+        let frame_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
+        let mut last_send = Instant::now();
+        let mut last_keyframe = Instant::now();
+
+        while vid_running.load(Ordering::Relaxed) {
+            let active_clients = vid_rt.block_on(vid_tx.client_count());
+            if active_clients == 0 {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let force_kf = vid_kf.swap(false, Ordering::AcqRel)
+                || last_keyframe.elapsed() >= Duration::from_secs(3);
+
+            let timeout_ms = (frame_interval.as_millis() as u32).clamp(4, 16);
+            let frame_opt = match capturer.capture_frame(timeout_ms) {
+                Ok(f) => f,
+                Err(err) => {
+                    vid_logs.warn(format!("DXGI 抓屏警告: {err:#}"));
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            };
+
+            let (bgra_slice, cap_w, cap_h) = if let Some(fresh) = frame_opt {
+                fresh
+            } else if force_kf || last_send.elapsed() >= Duration::from_millis(250) {
+                capturer.last_frame()
+            } else {
+                continue;
+            };
+
+            let ts = now_micros();
+            match encoder.encode_bgra(bgra_slice, cap_w, cap_h, force_kf) {
+                Ok(encoded_list) => {
+                    for enc in encoded_list {
+                        if enc.is_keyframe {
+                            last_keyframe = Instant::now();
+                        }
+                        let tx = vid_tx.clone();
+                        vid_rt.spawn(async move {
+                            tx.send_video_frame(
+                                MediaCodec::H264AnnexB,
+                                enc.is_keyframe,
+                                ts,
+                                &enc.data,
+                            )
+                            .await;
+                        });
+                    }
+                    last_send = Instant::now();
+                }
+                Err(err) => {
+                    vid_logs.warn(format!("H.264 编码异常: {err:#}"));
+                }
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            ev = server.next_event() => {
+                match ev {
+                    Some(HostEvent::ClientConnected { peer_addr, client_name, profile }) => {
+                        let label = format!("{client_name} ({peer_addr})");
+                        logs.info(format!("主控端已连接: {label}, 模式={profile:?}"));
+                        if let Ok(mut st) = status.lock() {
+                            st.connected_clients.push(label);
+                        }
+                        keyframe_requested.store(true, Ordering::Release);
+                    }
+                    Some(HostEvent::ClientDisconnected { peer_addr }) => {
+                        logs.info(format!("主控端已断开: {peer_addr}"));
+                        let needle = format!("({peer_addr})");
+                        if let Ok(mut st) = status.lock() {
+                            st.connected_clients.retain(|c| !c.contains(&needle));
+                        }
+                    }
+                    Some(HostEvent::Input(ev)) => {
+                        input::inject_input(&ev);
+                    }
+                    Some(HostEvent::RequestKeyFrame) => {
+                        keyframe_requested.store(true, Ordering::Release);
+                    }
+                    Some(HostEvent::ClipboardText(text)) => {
+                        logs.info(format!("收到剪贴板文本 ({} 字节)", text.len()));
+                    }
+                    Some(HostEvent::UpdateConfig { fps, bitrate_kbps, profile }) => {
+                        logs.info(format!("收到画质调整请求: {fps}fps / {bitrate_kbps}kbps / {profile:?}"));
+                    }
+                    None => break,
+                }
+            }
+            _ = &mut stop_rx => {
+                break;
+            }
+        }
+    }
+
+    running.store(false, Ordering::Release);
+    server.close();
+    let _ = video_thread.join();
+    if let Some(h) = audio_thread {
+        let _ = h.join();
+    }
+    Ok(())
+}
