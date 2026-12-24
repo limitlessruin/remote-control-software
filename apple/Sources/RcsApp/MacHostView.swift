@@ -1,16 +1,20 @@
 #if os(macOS)
+import AppKit
 import RcsAppleCore
 import SwiftUI
 
 struct MacHostView: View {
     @ObservedObject var host: RcsHostController
 
+    @AppStorage("rcs.relayAddr") private var relayAddr: String = ""
     @AppStorage("rcs.host.bindAddr") private var bindAddr: String = "0.0.0.0:29500"
     @AppStorage("rcs.host.token") private var token: String = "dev-secret"
     @AppStorage("rcs.host.name") private var hostName: String = Host.current().localizedName ?? "macOS Host"
     @AppStorage("rcs.host.fps") private var fps: Int = 60
     @AppStorage("rcs.host.bitrateKbps") private var bitrateKbps: Int = 12_000
     @AppStorage("rcs.host.captureAudio") private var captureAudio: Bool = true
+
+    @State private var copiedDeviceId: Bool = false
 
     var body: some View {
         ScrollView {
@@ -28,6 +32,7 @@ struct MacHostView: View {
                     }
                 }
 
+                deviceIdentityCard
                 permissionsCard
                 configCard
                 statusCard
@@ -36,6 +41,42 @@ struct MacHostView: View {
             .padding(24)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var deviceIdentityCard: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("This Mac's Device ID")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(host.deviceId)
+                    .font(.system(size: 26, weight: .bold, design: .monospaced))
+                    .textSelection(.enabled)
+                Text("Share this 9-digit ID when connecting via a Public Relay Server (no Tailscale required).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(host.deviceId, forType: .string)
+                copiedDeviceId = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    copiedDeviceId = false
+                }
+            } label: {
+                Label(
+                    copiedDeviceId ? "Copied" : "Copy ID",
+                    systemImage: copiedDeviceId ? "checkmark" : "doc.on.doc"
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(copiedDeviceId ? .green : .accentColor)
+        }
+        .padding(16)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var permissionsCard: some View {
@@ -82,6 +123,18 @@ struct MacHostView: View {
                 .font(.headline)
 
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                GridRow {
+                    Text("Relay Server")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        TextField("Public IP:29600 (optional)", text: $relayAddr)
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(host.isRunning)
+                        Text("Automatically registers this Mac online for P2P / encrypted relay discovery.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 GridRow {
                     Text("Bind Address")
                         .foregroundStyle(.secondary)
@@ -155,7 +208,8 @@ struct MacHostView: View {
                             hostName: hostName,
                             fps: fps,
                             bitrateKbps: bitrateKbps,
-                            captureAudio: captureAudio
+                            captureAudio: captureAudio,
+                            relayAddr: relayAddr
                         )
                     } label: {
                         Label("Start Hosting", systemImage: "play.fill")
@@ -191,6 +245,9 @@ struct MacHostView: View {
                     statItem("Resolution", host.captureResolution)
                     statItem("Encode FPS", String(format: "%.1f", host.encodedFps))
                     statItem("Clients", "\(host.connectedClients.count)")
+                    if let activeRelay = host.activeRelayAddr {
+                        statItem("Relay", activeRelay)
+                    }
                 }
             }
 

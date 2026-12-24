@@ -12,6 +12,8 @@ cd "$ROOT_DIR"
 echo "==> Building rcs-ffi for macOS host architecture..."
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+# Avoid stripping proc-macro dylib metadata on newer Xcode toolchains
+export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-none}"
 cargo build --release -p rcs-ffi
 
 HOST_DYLIB="$ROOT_DIR/target/release/librcs_ffi.dylib"

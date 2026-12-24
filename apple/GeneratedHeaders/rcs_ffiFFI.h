@@ -352,6 +352,11 @@ void uniffi_rcs_ffi_fn_free_rcsclient(void*_Nonnull ptr, RustCallStatus *_Nonnul
 void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcsclient_connect(RustBuffer server_addr, RustBuffer token, RustBuffer client_name, RustBuffer profile, uint64_t callback, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSCLIENT_CONNECT_VIA_RELAY
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSCLIENT_CONNECT_VIA_RELAY
+void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcsclient_connect_via_relay(RustBuffer relay_addr, RustBuffer target_device_id, RustBuffer token, RustBuffer client_name, RustBuffer profile, int8_t force_relay, uint64_t callback, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_DISCONNECT
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_DISCONNECT
 void uniffi_rcs_ffi_fn_method_rcsclient_disconnect(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -402,6 +407,11 @@ void uniffi_rcs_ffi_fn_free_rcshost(void*_Nonnull ptr, RustCallStatus *_Nonnull 
 void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcshost_start(RustBuffer bind_addr, RustBuffer token, RustBuffer host_name, uint32_t width, uint32_t height, uint32_t fps, RustBuffer video_codec, uint64_t callback, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSHOST_START_WITH_RELAY
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSHOST_START_WITH_RELAY
+void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcshost_start_with_relay(RustBuffer bind_addr, RustBuffer token, RustBuffer host_name, uint32_t width, uint32_t height, uint32_t fps, RustBuffer video_codec, RustBuffer relay_addr, RustBuffer device_id, uint64_t callback, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_BROADCAST_CLIPBOARD
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_BROADCAST_CLIPBOARD
 void uniffi_rcs_ffi_fn_method_rcshost_broadcast_clipboard(void*_Nonnull ptr, RustBuffer text, RustCallStatus *_Nonnull out_status
@@ -440,6 +450,11 @@ void uniffi_rcs_ffi_fn_init_callback_vtable_rcsclientcallback(UniffiVTableCallba
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_INIT_CALLBACK_VTABLE_RCSHOSTCALLBACK
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_INIT_CALLBACK_VTABLE_RCSHOSTCALLBACK
 void uniffi_rcs_ffi_fn_init_callback_vtable_rcshostcallback(UniffiVTableCallbackInterfaceRcsHostCallback* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_FUNC_LIST_ONLINE_PEERS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_FUNC_LIST_ONLINE_PEERS
+RustBuffer uniffi_rcs_ffi_fn_func_list_online_peers(RustBuffer relay_addr, RustBuffer token, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_RCS_FFI_RUSTBUFFER_ALLOC
@@ -722,6 +737,12 @@ void ffi_rcs_ffi_rust_future_free_void(uint64_t handle
 void ffi_rcs_ffi_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_FUNC_LIST_ONLINE_PEERS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_FUNC_LIST_ONLINE_PEERS
+uint16_t uniffi_rcs_ffi_checksum_func_list_online_peers(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_DISCONNECT
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_DISCONNECT
 uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_disconnect(void
@@ -806,9 +827,21 @@ uint16_t uniffi_rcs_ffi_checksum_constructor_rcsclient_connect(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_RCSCLIENT_CONNECT_VIA_RELAY
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_RCSCLIENT_CONNECT_VIA_RELAY
+uint16_t uniffi_rcs_ffi_checksum_constructor_rcsclient_connect_via_relay(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_RCSHOST_START
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_RCSHOST_START
 uint16_t uniffi_rcs_ffi_checksum_constructor_rcshost_start(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_RCSHOST_START_WITH_RELAY
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_RCSHOST_START_WITH_RELAY
+uint16_t uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay(void
     
 );
 #endif

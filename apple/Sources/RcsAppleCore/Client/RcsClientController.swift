@@ -10,6 +10,16 @@ import AppKit
 import UIKit
 #endif
 
+public extension FfiConnectionRoute {
+    var displayName: String {
+        switch self {
+        case .direct: return "Direct"
+        case .p2pHolePunched: return "P2P"
+        case .publicRelay: return "Relay"
+        }
+    }
+}
+
 public enum ClientConnectionState: Equatable {
     case disconnected
     case connecting
@@ -86,6 +96,9 @@ private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable
 public final class RcsClientController: ObservableObject {
     @Published public private(set) var state: ClientConnectionState = .disconnected
     @Published public private(set) var metrics = ClientHudMetrics()
+    @Published public private(set) var onlinePeers: [FfiPeerInfo] = []
+    @Published public private(set) var isRefreshingPeers: Bool = false
+    @Published public private(set) var peerDiscoveryError: String?
     @Published public var isGamingMode: Bool = false {
         didSet {
             guard isGamingMode != oldValue else { return }
@@ -149,6 +162,48 @@ public final class RcsClientController: ObservableObject {
         return CGSize(width: 1920, height: 1080)
     }
 
+    public var activeRoute: FfiConnectionRoute? {
+        if case let .connected(info) = state {
+            return info.route
+        }
+        return nil
+    }
+
+    public func listOnlinePeers(relayAddr: String, token: String) async throws -> [FfiPeerInfo] {
+        let trimmedRelay = relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRelay.isEmpty else {
+            throw RcsError.InvalidArgument(msg: "Please enter a relay server address (e.g. IP:29600)")
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try RcsFFI.listOnlinePeers(relayAddr: trimmedRelay, token: token)
+        }.value
+    }
+
+    public func refreshOnlinePeers(relayAddr: String, token: String) {
+        let trimmedRelay = relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRelay.isEmpty else {
+            peerDiscoveryError = "Please enter a public relay server address (e.g. IP:29600)"
+            onlinePeers = []
+            return
+        }
+
+        isRefreshingPeers = true
+        peerDiscoveryError = nil
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let peers = try await self.listOnlinePeers(relayAddr: trimmedRelay, token: token)
+                self.onlinePeers = peers
+                self.peerDiscoveryError = nil
+                self.isRefreshingPeers = false
+            } catch {
+                self.peerDiscoveryError = error.localizedDescription
+                self.isRefreshingPeers = false
+            }
+        }
+    }
+
     public func connect(
         serverAddr: String,
         token: String,
@@ -162,6 +217,57 @@ public final class RcsClientController: ObservableObject {
             return
         }
 
+        startConnection(profile: profile) { bridge in
+            try RcsClient.connect(
+                serverAddr: trimmedAddr,
+                token: token,
+                clientName: clientName,
+                profile: profile.ffiProfile,
+                callback: bridge
+            )
+        }
+    }
+
+    public func connectViaRelay(
+        relayAddr: String,
+        deviceId: String,
+        token: String,
+        clientName: String? = nil,
+        profile: RcsProfileChoice,
+        forceRelay: Bool = false
+    ) {
+        disconnect()
+        let trimmedRelay = relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRelay.isEmpty else {
+            state = .failed("Please enter a public relay server address (e.g. IP:29600)")
+            return
+        }
+        guard !trimmedDeviceId.isEmpty else {
+            state = .failed("Please enter a target Device ID (e.g. 123-456-789)")
+            return
+        }
+
+        let trimmedName = clientName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = trimmedName.isEmpty ? Self.defaultClientName() : trimmedName
+
+        startConnection(profile: profile) { bridge in
+            try RcsClient.connectViaRelay(
+                relayAddr: trimmedRelay,
+                targetDeviceId: trimmedDeviceId,
+                token: token,
+                clientName: resolvedName,
+                profile: profile.ffiProfile,
+                forceRelay: forceRelay,
+                callback: bridge
+            )
+        }
+    }
+
+    private func startConnection(
+        profile: RcsProfileChoice,
+        connector: @escaping @Sendable (RcsClientCallback) throws -> RcsClient
+    ) {
         state = .connecting
         isGamingMode = (profile == .gaming)
         frameStore.clear()
@@ -210,13 +316,7 @@ public final class RcsClientController: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             do {
-                let connectedClient = try RcsClient.connect(
-                    serverAddr: trimmedAddr,
-                    token: token,
-                    clientName: clientName,
-                    profile: profile.ffiProfile,
-                    callback: bridge
-                )
+                let connectedClient = try connector(bridge)
                 let info = connectedClient.sessionInfo()
                 await MainActor.run { [weak self] in
                     guard let self else {
@@ -238,6 +338,16 @@ public final class RcsClientController: ObservableObject {
                 }
             }
         }
+    }
+
+    public static func defaultClientName() -> String {
+        #if os(macOS)
+        return Host.current().localizedName ?? "Mac Client"
+        #elseif os(iOS)
+        return UIDevice.current.name
+        #else
+        return "Apple Client"
+        #endif
     }
 
     // Lock-free-ish audio mute mirror for audio callback thread

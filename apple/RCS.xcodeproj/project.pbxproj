@@ -40,6 +40,7 @@
 		66DB868A80D3E6DD2C516E5D /* HidKeyMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */; };
 		686178B18DDAD2583292C8DD /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585B86807E432F36963C7653 /* MetalVideoView.swift */; };
 		6C16599604F30BD98E9C1ACD /* StreamSessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDF934768FE8668B5DD3623B /* StreamSessionView.swift */; };
+		77A0A29F5E0CE7D8D2A26327 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 415EC564745F827783594CC1 /* Assets.xcassets */; };
 		7B294014B9562EE5F0D735DC /* libRcsAppleCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 924ED99D455F24AF83958207 /* libRcsAppleCore.a */; };
 		82C9F9B1D3ABD59326547A80 /* H264VideoToolboxDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */; };
 		8320B54D685876543B609689 /* RcsHostController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07F4A5F800591EA1A2CE16B9 /* RcsHostController.swift */; };
@@ -57,6 +58,7 @@
 		B24BED327EE926C2B415D70B /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D6C57514F24BAFA0B92A3948 /* MetalKit.framework */; };
 		B50F6EDACECE0C675C30AB4C /* rcs_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */; };
 		BA4160B5ED4D2359FE05D09E /* ScreenCaptureHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 367D3A5BD582844337EDC69B /* ScreenCaptureHost.swift */; };
+		C59E293C9E13C4E1ECDD50B9 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 415EC564745F827783594CC1 /* Assets.xcassets */; };
 		C963C4B3B0FEE7E2008E8809 /* H264VideoToolboxEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */; };
 		CB9D063A92B7C6A226B95DD0 /* GamepadMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F3157ABD7FF23044D647BD /* GamepadMonitor.swift */; };
 		CE0D08B3BD054A6D673B3DE1 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E856A6C43D38224894D44BAF /* CoreMedia.framework */; };
@@ -132,6 +134,7 @@
 		3BD0C05E81148530D37419CA /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = RcsFFI.xcframework; path = Frameworks/RcsFFI.xcframework; sourceTree = "<group>"; };
 		3F9F7679CA9D43A81706ECDC /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		415EC564745F827783594CC1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		556775937176FF5A3A60DBA8 /* libRcsFFI.a */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = archive.ar; path = libRcsFFI.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		567738EAEC1CF625343519B4 /* GameController.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = GameController.framework; path = System/Library/Frameworks/GameController.framework; sourceTree = SDKROOT; };
 		585B86807E432F36963C7653 /* MetalVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoView.swift; sourceTree = "<group>"; };
@@ -252,6 +255,7 @@
 		869D64639AF365EDC25EEFF7 = {
 			isa = PBXGroup;
 			children = (
+				F499959989C6DFFB04B9317F /* Resources */,
 				68F5C61544E571345FCE6383 /* Sources */,
 				E2457ADC68A2A7266633875A /* Frameworks */,
 				17909B716B906A2E67AB5002 /* Products */,
@@ -327,6 +331,14 @@
 			name = Frameworks;
 			sourceTree = "<group>";
 		};
+		F499959989C6DFFB04B9317F /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				415EC564745F827783594CC1 /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -372,6 +384,7 @@
 			buildConfigurationList = FE3DD5523A1261C63127FE39 /* Build configuration list for PBXNativeTarget "RCSiOS" */;
 			buildPhases = (
 				1F196A2B2762B107E3527843 /* Sources */,
+				CBB1C09DD371809BA42A3D06 /* Resources */,
 				64BE4C96C9AD43889EA3B18F /* Frameworks */,
 			);
 			buildRules = (
@@ -392,6 +405,7 @@
 			buildConfigurationList = E2531BA4ED7FA243F4785FFB /* Build configuration list for PBXNativeTarget "RCSMac" */;
 			buildPhases = (
 				36FB7D03ADDC93DBFDC6BD88 /* Sources */,
+				A8E932583A17661CE94668A5 /* Resources */,
 				11BDBDAFD801AC2AFB552D4B /* Frameworks */,
 			);
 			buildRules = (
@@ -484,6 +498,25 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A8E932583A17661CE94668A5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C59E293C9E13C4E1ECDD50B9 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CBB1C09DD371809BA42A3D06 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				77A0A29F5E0CE7D8D2A26327 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
 		68CDAFC913999B1381FF7EF3 /* Copy Swift Objective-C Interface Header */ = {

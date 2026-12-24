@@ -49,8 +49,12 @@ private final class HostCallbackBridge: RcsHostCallback, @unchecked Sendable {
 
 @MainActor
 public final class RcsHostController: ObservableObject {
+    public static let deviceIdDefaultsKey = "rcs.host.deviceId"
+
     @Published public private(set) var isRunning = false
     @Published public private(set) var boundPort: UInt16 = 0
+    @Published public private(set) var deviceId: String
+    @Published public private(set) var activeRelayAddr: String?
     @Published public private(set) var captureResolution: String = "-"
     @Published public private(set) var encodedFps: Double = 0
     @Published public private(set) var connectedClients: [ConnectedClientPeer] = []
@@ -71,9 +75,28 @@ public final class RcsHostController: ObservableObject {
     private var lastFpsTick: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var statsTimer: Timer?
 
-    public init() {
+    public init(defaults: UserDefaults = .standard) {
+        self.deviceId = Self.loadOrGenerateDeviceId(defaults: defaults)
         refreshPermissions()
         localAddresses = Self.discoverIPv4Addresses()
+    }
+
+    public static func loadOrGenerateDeviceId(defaults: UserDefaults = .standard) -> String {
+        if let existing = defaults.string(forKey: deviceIdDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty
+        {
+            return existing
+        }
+        let code = UInt32.random(in: 100_000_000...999_999_999)
+        let formatted = String(
+            format: "%03u-%03u-%03u",
+            code / 1_000_000,
+            (code / 1_000) % 1_000,
+            code % 1_000
+        )
+        defaults.set(formatted, forKey: deviceIdDefaultsKey)
+        return formatted
     }
 
     public func refreshPermissions() {
@@ -93,13 +116,20 @@ public final class RcsHostController: ObservableObject {
         hostName: String,
         fps: Int,
         bitrateKbps: Int,
-        captureAudio: Bool
+        captureAudio: Bool,
+        relayAddr: String? = nil
     ) {
         guard !isRunning else { return }
         errorMessage = nil
-        statusMessage = "Starting capture & QUIC listener..."
+        let trimmedRelay = relayAddr?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRelay = (trimmedRelay?.isEmpty == false) ? trimmedRelay : nil
+        statusMessage = effectiveRelay != nil
+            ? "Starting capture, QUIC listener & relay registration..."
+            : "Starting capture & QUIC listener..."
         refreshPermissions()
         localAddresses = Self.discoverIPv4Addresses()
+
+        let currentDeviceId = deviceId
 
         Task { [weak self] in
             guard let self else { return }
@@ -144,7 +174,7 @@ public final class RcsHostController: ObservableObject {
                     }
                 }
 
-                let rcsHost = try RcsHost.start(
+                let rcsHost = try RcsHost.startWithRelay(
                     bindAddr: bindAddr,
                     token: token,
                     hostName: hostName,
@@ -152,6 +182,8 @@ public final class RcsHostController: ObservableObject {
                     height: UInt32(dims.height),
                     fps: UInt32(fps),
                     videoCodec: .h264AnnexB,
+                    relayAddr: effectiveRelay,
+                    deviceId: currentDeviceId,
                     callback: bridge
                 )
 
@@ -192,9 +224,14 @@ public final class RcsHostController: ObservableObject {
                 self.captureHost = scHost
                 self.encoder = enc
                 self.boundPort = rcsHost.localPort()
+                self.activeRelayAddr = effectiveRelay
                 self.captureResolution = "\(dims.width)×\(dims.height)"
                 self.isRunning = true
-                self.statusMessage = "Listening on port \(self.boundPort)"
+                if let effectiveRelay {
+                    self.statusMessage = "Listening :\(self.boundPort) · Relay \(effectiveRelay)"
+                } else {
+                    self.statusMessage = "Listening on port \(self.boundPort)"
+                }
                 self.startStatsTimer()
             } catch {
                 self.errorMessage = error.localizedDescription
@@ -234,6 +271,7 @@ public final class RcsHostController: ObservableObject {
         isRunning = false
         encodedFps = 0
         boundPort = 0
+        activeRelayAddr = nil
     }
 
     private func startStatsTimer() {
