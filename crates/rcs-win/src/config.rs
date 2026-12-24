@@ -69,7 +69,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             device_id: default_device_id(),
-            relay_addr: String::new(),
+            relay_addr: "1.13.141.84:29600".into(),
             host_port: 29500,
             host_token: "dev-secret".into(),
             host_fps: 60,
@@ -108,8 +108,16 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
+                let mut dirty = false;
                 if cfg.device_id.trim().is_empty() {
                     cfg.device_id = default_device_id();
+                    dirty = true;
+                }
+                if cfg.relay_addr.trim().is_empty() {
+                    cfg.relay_addr = "1.13.141.84:29600".into();
+                    dirty = true;
+                }
+                if dirty {
                     cfg.save();
                 }
                 return cfg;
