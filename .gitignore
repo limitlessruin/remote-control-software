@@ -13,3 +13,4 @@ apple/Frameworks/*.xcframework/
 *.app
 *.dSYM
 *.log
+xcuserdata/

@@ -1,0 +1,214 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import RcsAppleCore
+import RcsFFI
+import XCTest
+
+final class RcsAppleCoreTests: XCTestCase {
+    func testAnnexBParsingAndAvccConversion() {
+        // 4-byte start code SPS (0x67), 3-byte start code PPS (0x68), 4-byte start code IDR (0x65)
+        let bytes: [UInt8] = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x01, 0x02,
+        ]
+        let units = H264AnnexBParser.parseNALUnits(from: Data(bytes))
+        XCTAssertEqual(units.count, 3)
+        XCTAssertTrue(units[0].isSPS)
+        XCTAssertEqual(units[0].payload, Data([0x67, 0x42, 0x00, 0x1E]))
+        XCTAssertTrue(units[1].isPPS)
+        XCTAssertEqual(units[1].payload, Data([0x68, 0xCE, 0x3C, 0x80]))
+        XCTAssertTrue(units[2].isIDR)
+        XCTAssertTrue(units[2].isVCL)
+
+        let avcc = H264AnnexBParser.makeAVCCPayload(from: [units[2]])
+        XCTAssertEqual(avcc, Data([0x00, 0x00, 0x00, 0x05, 0x65, 0x88, 0x84, 0x01, 0x02]))
+    }
+
+    func testHidKeyMapperRoundtripAndModifierSwap() {
+        // A, Z, Return, Escape, F9, LeftArrow
+        let pairs: [(UInt16, UInt16)] = [
+            (0x00, 0x04), // A
+            (0x06, 0x1D), // Z
+            (0x24, 0x28), // Return
+            (0x35, 0x29), // Escape
+            (0x65, 0x42), // F9
+            (0x7B, 0x50), // LeftArrow
+        ]
+        for (mac, hid) in pairs {
+            XCTAssertEqual(HidKeyMapper.macKeyCodeToHid(mac), hid)
+            XCTAssertEqual(HidKeyMapper.hidToMacKeyCode(hid), mac)
+        }
+
+        // Cmd <-> Ctrl swap
+        XCTAssertEqual(
+            HidKeyMapper.macKeyCodeToHid(0x37, swapCommandAndControl: true),
+            HidKeyMapper.hidLeftControl
+        )
+        XCTAssertEqual(
+            HidKeyMapper.macKeyCodeToHid(0x3B, swapCommandAndControl: true),
+            HidKeyMapper.hidLeftGUI
+        )
+    }
+
+    func testAspectFitMapperLetterboxAndPillarbox() {
+        // 16:9 video in 16:10 view -> letterboxed vertically
+        let rect = AspectFitMapper.videoRect(
+            videoSize: CGSize(width: 1920, height: 1080),
+            viewSize: CGSize(width: 1600, height: 1000)
+        )
+        XCTAssertEqual(rect.width, 1600, accuracy: 0.01)
+        XCTAssertEqual(rect.height, 900, accuracy: 0.01)
+        XCTAssertEqual(rect.minY, 50, accuracy: 0.01)
+
+        let center = AspectFitMapper.normalizedPoint(
+            viewPoint: CGPoint(x: 800, y: 500),
+            videoSize: CGSize(width: 1920, height: 1080),
+            viewSize: CGSize(width: 1600, height: 1000)
+        )
+        XCTAssertEqual(center.x, 0.5, accuracy: 0.001)
+        XCTAssertEqual(center.y, 0.5, accuracy: 0.001)
+
+        // Points inside top black bar clamp cleanly to y = 0.0
+        let topBar = AspectFitMapper.normalizedPoint(
+            viewPoint: CGPoint(x: 800, y: 10),
+            videoSize: CGSize(width: 1920, height: 1080),
+            viewSize: CGSize(width: 1600, height: 1000)
+        )
+        XCTAssertEqual(topBar.y, 0.0, accuracy: 0.001)
+    }
+
+    func testFfiLoopbackHostAndClient() throws {
+        final class TestHostCallback: RcsHostCallback {
+            let inputExpectation: XCTestExpectation
+            var receivedInput: FfiInputEvent?
+            init(inputExpectation: XCTestExpectation) {
+                self.inputExpectation = inputExpectation
+            }
+            func onClientConnected(peerAddr: String, clientName: String, profile: FfiStreamProfile) {}
+            func onClientDisconnected(peerAddr: String) {}
+            func onInput(event: FfiInputEvent) {
+                receivedInput = event
+                inputExpectation.fulfill()
+            }
+            func onRequestKeyframe() {}
+            func onClipboardText(text: String) {}
+        }
+
+        final class TestClientCallback: RcsClientCallback {
+            let videoExpectation: XCTestExpectation
+            var receivedFrame: FfiVideoFrame?
+            init(videoExpectation: XCTestExpectation) {
+                self.videoExpectation = videoExpectation
+            }
+            func onVideoFrame(frame: FfiVideoFrame) {
+                receivedFrame = frame
+                videoExpectation.fulfill()
+            }
+            func onAudioFrame(frame: FfiAudioFrame) {}
+            func onClipboardText(text: String) {}
+            func onDisconnected(reason: String) {}
+        }
+
+        let inputExp = expectation(description: "Host received input")
+        let videoExp = expectation(description: "Client received video frame")
+
+        let hostCb = TestHostCallback(inputExpectation: inputExp)
+        let host = try RcsHost.start(
+            bindAddr: "127.0.0.1:0",
+            token: "test-token",
+            hostName: "apple-test-host",
+            width: 1280,
+            height: 720,
+            fps: 60,
+            videoCodec: .h264AnnexB,
+            callback: hostCb
+        )
+        defer { host.stop() }
+
+        let port = host.localPort()
+        XCTAssertGreaterThan(port, 0)
+
+        let clientCb = TestClientCallback(videoExpectation: videoExp)
+        let client = try RcsClient.connect(
+            serverAddr: "127.0.0.1:\(port)",
+            token: "test-token",
+            clientName: "apple-test-client",
+            profile: .gaming,
+            callback: clientCb
+        )
+        defer { client.disconnect() }
+
+        let info = client.sessionInfo()
+        XCTAssertEqual(info.hostName, "apple-test-host")
+        XCTAssertEqual(info.width, 1280)
+        XCTAssertEqual(info.height, 720)
+
+        try client.sendInput(event: .mouseMoveRelative(dx: 15, dy: -9))
+        let payload = Data([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E])
+        host.pushVideoFrame(codec: .h264AnnexB, isKeyframe: true, timestampUs: 12345, data: payload)
+
+        wait(for: [inputExp, videoExp], timeout: 5.0)
+        XCTAssertEqual(hostCb.receivedInput, .mouseMoveRelative(dx: 15, dy: -9))
+        XCTAssertEqual(clientCb.receivedFrame?.data, payload)
+        XCTAssertEqual(clientCb.receivedFrame?.isKeyframe, true)
+    }
+
+    #if os(macOS)
+    func testVideoToolboxEncodeAndDecodeRoundtrip() throws {
+        let width = 320
+        let height = 180
+        let encoder = try H264VideoToolboxEncoder(width: Int32(width), height: Int32(height), fps: 60, bitrateKbps: 2000)
+        let decoder = H264VideoToolboxDecoder()
+
+        let decodeExp = expectation(description: "VideoToolbox decoded keyframe")
+        var decodedSize: (Int, Int)?
+        var sawInlineSpsPps = false
+
+        decoder.onFrameDecoded = { pixelBuffer, _ in
+            decodedSize = (CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer))
+            decodeExp.fulfill()
+        }
+
+        encoder.onEncodedFrame = { annexB, isKeyframe, tsUs in
+            let units = H264AnnexBParser.parseNALUnits(from: annexB)
+            if isKeyframe {
+                let hasSps = units.contains(where: \.isSPS)
+                let hasPps = units.contains(where: \.isPPS)
+                let hasIdr = units.contains(where: \.isIDR)
+                if hasSps && hasPps && hasIdr {
+                    sawInlineSpsPps = true
+                }
+            }
+            decoder.decode(annexB: annexB, timestampUs: tsUs, isKeyframeHint: isKeyframe)
+        }
+
+        var pixelBuffer: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            attrs as CFDictionary,
+            &pixelBuffer
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pb = try XCTUnwrap(pixelBuffer)
+
+        encoder.forceNextKeyframe()
+        encoder.encode(pixelBuffer: pb, presentationTimeStamp: CMTime(value: 0, timescale: 60))
+
+        wait(for: [decodeExp], timeout: 5.0)
+        XCTAssertTrue(sawInlineSpsPps, "Keyframe must carry inline SPS + PPS + IDR in Annex-B format")
+        XCTAssertEqual(decodedSize?.0, width)
+        XCTAssertEqual(decodedSize?.1, height)
+
+        encoder.invalidate()
+        decoder.invalidate()
+    }
+    #endif
+}

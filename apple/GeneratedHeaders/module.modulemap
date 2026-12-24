@@ -1,0 +1,4 @@
+module rcs_ffiFFI {
+    header "rcs_ffiFFI.h"
+    export *
+}

@@ -1,0 +1,1138 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		02139A521174E7AF0299F0EA /* MacHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 861A64313031B5C0E5E5D9DF /* MacHostView.swift */; };
+		0286EDABCD9F2D264F9AB9B8 /* MacHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 861A64313031B5C0E5E5D9DF /* MacHostView.swift */; };
+		04A339472BC0432F6970ED33 /* libRcsFFI.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 07FD4CAF947B4855AE0F5A5A /* libRcsFFI.a */; };
+		09DB86D3EA24704E90821C0D /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585B86807E432F36963C7653 /* MetalVideoView.swift */; };
+		0A794E9D1FE1F6F6AE953727 /* H264VideoToolboxEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */; };
+		0F5E979A4D8B899F3BF4596B /* RcsFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */; };
+		10D9CA94C5739CEDED368B9E /* ConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */; };
+		1A0115BDEB4C3454F9FB90CA /* H264AnnexBParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39E669600D7630B546A6C9C5 /* H264AnnexBParser.swift */; };
+		1D3E46406FFF37FEEEF85220 /* GameController.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 567738EAEC1CF625343519B4 /* GameController.framework */; };
+		271D155CF289BAD4DE17024A /* RcsClientController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AEBDA558F9C764A32FF467C /* RcsClientController.swift */; };
+		293CA2ECAC7AE1A97C91D838 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EF320B2BB9F9CACDE28D8ABB /* CoreVideo.framework */; };
+		347D1F6FC7B2507F70231B16 /* RcsApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 612162D8A4CA62633B6F204B /* RcsApp.swift */; };
+		350F75737946BBCB634CD69B /* H264AnnexBParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39E669600D7630B546A6C9C5 /* H264AnnexBParser.swift */; };
+		37777F9C28E75402A4A9511A /* IOSInputCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61F773364466540BFB1885E4 /* IOSInputCaptureView.swift */; };
+		3E16ECC6494B0E839A8F5C31 /* RcsApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 612162D8A4CA62633B6F204B /* RcsApp.swift */; };
+		3E1C88AED2F8A3EC350650FD /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D6C57514F24BAFA0B92A3948 /* MetalKit.framework */; };
+		3FB63AD5DE962F937CD04733 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C39C2EE20679E54C1647E59F /* Metal.framework */; };
+		422CD1CE333E4AFD6DA69761 /* GamepadMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F3157ABD7FF23044D647BD /* GamepadMonitor.swift */; };
+		4C4F4ECACF956C9AFC69BCF7 /* MacInputCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */; };
+		4EB46C955C273D43A9C9EF37 /* ScreenCaptureHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 367D3A5BD582844337EDC69B /* ScreenCaptureHost.swift */; };
+		4FCAD482D6D243C1ECA74218 /* H264VideoToolboxDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */; };
+		50AC147258156677E22E13BE /* PcmAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2202E139B5B518E95B760F21 /* PcmAudioPlayer.swift */; };
+		5474E06BB896587DF6C9D974 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EF320B2BB9F9CACDE28D8ABB /* CoreVideo.framework */; };
+		566B0A55AC0A8B7F1F93DD38 /* ApplicationServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 23A7B1C0B93ECBD21F2EFB9D /* ApplicationServices.framework */; };
+		5883F5020F33F9A87AE6A21F /* HidKeyMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */; };
+		5E1F2089D5B91A4BCE9A0694 /* rcs_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */; };
+		5E2B9B3E1E9DD0E75397F554 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E856A6C43D38224894D44BAF /* CoreMedia.framework */; };
+		5F925F911EED0CB927786074 /* RcsFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */; };
+		63B160809FB3E7C029391E56 /* StreamSessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDF934768FE8668B5DD3623B /* StreamSessionView.swift */; };
+		6435F88EDCBE1F67CD178C14 /* IOSInputCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61F773364466540BFB1885E4 /* IOSInputCaptureView.swift */; };
+		66DB868A80D3E6DD2C516E5D /* HidKeyMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */; };
+		686178B18DDAD2583292C8DD /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585B86807E432F36963C7653 /* MetalVideoView.swift */; };
+		6C16599604F30BD98E9C1ACD /* StreamSessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDF934768FE8668B5DD3623B /* StreamSessionView.swift */; };
+		7B294014B9562EE5F0D735DC /* libRcsAppleCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 924ED99D455F24AF83958207 /* libRcsAppleCore.a */; };
+		82C9F9B1D3ABD59326547A80 /* H264VideoToolboxDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */; };
+		8320B54D685876543B609689 /* RcsHostController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07F4A5F800591EA1A2CE16B9 /* RcsHostController.swift */; };
+		845780140B39E02A2927A095 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C39C2EE20679E54C1647E59F /* Metal.framework */; };
+		867A841055822C8A6B4355AB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F9F7679CA9D43A81706ECDC /* Security.framework */; };
+		8770BB351A9315D42F0FDBDC /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */; };
+		892235E22837B7FEBCE33072 /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */; };
+		8A76CA195D0D4C3C40AF1BAF /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BD0C05E81148530D37419CA /* ContentView.swift */; };
+		900A0D0C9E7577A9B9C6AECD /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 159AB8E597B698E031C135CD /* AVFoundation.framework */; };
+		93645B966D5926FEF2DC4A5E /* libRcsAppleCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 09840C39DC07F4153133D3B7 /* libRcsAppleCore.a */; };
+		968044D284AEDA00C52A59EE /* RcsHostController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07F4A5F800591EA1A2CE16B9 /* RcsHostController.swift */; };
+		9F0BC09C1C85690C5ABB31E8 /* CGEventInputInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */; };
+		9F6A24094AB4333E0EE09D34 /* RcsClientController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AEBDA558F9C764A32FF467C /* RcsClientController.swift */; };
+		AF30DEDA0A4A537AAC54B59A /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BD0C05E81148530D37419CA /* ContentView.swift */; };
+		B24BED327EE926C2B415D70B /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D6C57514F24BAFA0B92A3948 /* MetalKit.framework */; };
+		B50F6EDACECE0C675C30AB4C /* rcs_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */; };
+		BA4160B5ED4D2359FE05D09E /* ScreenCaptureHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 367D3A5BD582844337EDC69B /* ScreenCaptureHost.swift */; };
+		C963C4B3B0FEE7E2008E8809 /* H264VideoToolboxEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */; };
+		CB9D063A92B7C6A226B95DD0 /* GamepadMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F3157ABD7FF23044D647BD /* GamepadMonitor.swift */; };
+		CE0D08B3BD054A6D673B3DE1 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E856A6C43D38224894D44BAF /* CoreMedia.framework */; };
+		DAEF71E05B0FD0D309AFAAA3 /* GameController.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 567738EAEC1CF625343519B4 /* GameController.framework */; };
+		DCF23A61A487961BC1F3D6B0 /* ConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */; };
+		DFEFE7E093F2AE52AA7D68FD /* PcmAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2202E139B5B518E95B760F21 /* PcmAudioPlayer.swift */; };
+		EB33801A88477CF28FCB5047 /* CGEventInputInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */; };
+		F1D25169642912678192F6E7 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 159AB8E597B698E031C135CD /* AVFoundation.framework */; };
+		F3C839C0A5010633EBC854E6 /* libRcsFFI.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 556775937176FF5A3A60DBA8 /* libRcsFFI.a */; };
+		FCB930AF4ED4D00CD8E1B863 /* MacInputCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */; };
+		FE3C78305304F4626B97543D /* ScreenCaptureKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C41677E9BDBF705E7B440C4 /* ScreenCaptureKit.framework */; };
+		FE5162FF057EDF3172677FA4 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F9F7679CA9D43A81706ECDC /* Security.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		6B05099A979707A175E40C60 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 097856CCCFACF709762D2B83 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 236F9D9D8AFA6879C1BE49F1;
+			remoteInfo = RcsFFI_macOS;
+		};
+		7E19D022FA98E4963FD0507F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 097856CCCFACF709762D2B83 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E092D77F0B57B81181B72776;
+			remoteInfo = RcsFFI_iOS;
+		};
+		9769ED7C8C5DF81E1417DA20 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 097856CCCFACF709762D2B83 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 48456D252D3A5563B21EA1FF;
+			remoteInfo = RcsAppleCore_macOS;
+		};
+		9ADDEF3BFA36120ABF76EB3A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 097856CCCFACF709762D2B83 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F0128D593F0FFA246EDF3ED8;
+			remoteInfo = RcsAppleCore_iOS;
+		};
+		CC1824C77EE98372677A37DE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 097856CCCFACF709762D2B83 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E092D77F0B57B81181B72776;
+			remoteInfo = RcsFFI_iOS;
+		};
+		FF0F1CFA1A897C8E16BDA0F3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 097856CCCFACF709762D2B83 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 236F9D9D8AFA6879C1BE49F1;
+			remoteInfo = RcsFFI_macOS;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		07F4A5F800591EA1A2CE16B9 /* RcsHostController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcsHostController.swift; sourceTree = "<group>"; };
+		07FD4CAF947B4855AE0F5A5A /* libRcsFFI.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRcsFFI.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		09840C39DC07F4153133D3B7 /* libRcsAppleCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRcsAppleCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		0AEBDA558F9C764A32FF467C /* RcsClientController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcsClientController.swift; sourceTree = "<group>"; };
+		15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CGEventInputInjector.swift; sourceTree = "<group>"; };
+		159AB8E597B698E031C135CD /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
+		1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionView.swift; sourceTree = "<group>"; };
+		2202E139B5B518E95B760F21 /* PcmAudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PcmAudioPlayer.swift; sourceTree = "<group>"; };
+		23A7B1C0B93ECBD21F2EFB9D /* ApplicationServices.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ApplicationServices.framework; path = System/Library/Frameworks/ApplicationServices.framework; sourceTree = SDKROOT; };
+		2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HidKeyMapper.swift; sourceTree = "<group>"; };
+		367D3A5BD582844337EDC69B /* ScreenCaptureHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureHost.swift; sourceTree = "<group>"; };
+		39E669600D7630B546A6C9C5 /* H264AnnexBParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264AnnexBParser.swift; sourceTree = "<group>"; };
+		3BD0C05E81148530D37419CA /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = RcsFFI.xcframework; path = Frameworks/RcsFFI.xcframework; sourceTree = "<group>"; };
+		3F9F7679CA9D43A81706ECDC /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		556775937176FF5A3A60DBA8 /* libRcsFFI.a */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = archive.ar; path = libRcsFFI.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		567738EAEC1CF625343519B4 /* GameController.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = GameController.framework; path = System/Library/Frameworks/GameController.framework; sourceTree = SDKROOT; };
+		585B86807E432F36963C7653 /* MetalVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoView.swift; sourceTree = "<group>"; };
+		5C41677E9BDBF705E7B440C4 /* ScreenCaptureKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ScreenCaptureKit.framework; path = System/Library/Frameworks/ScreenCaptureKit.framework; sourceTree = SDKROOT; };
+		612162D8A4CA62633B6F204B /* RcsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcsApp.swift; sourceTree = "<group>"; };
+		61F773364466540BFB1885E4 /* IOSInputCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSInputCaptureView.swift; sourceTree = "<group>"; };
+		861A64313031B5C0E5E5D9DF /* MacHostView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacHostView.swift; sourceTree = "<group>"; };
+		924ED99D455F24AF83958207 /* libRcsAppleCore.a */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = archive.ar; path = libRcsAppleCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		92F3157ABD7FF23044D647BD /* GamepadMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GamepadMonitor.swift; sourceTree = "<group>"; };
+		946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacInputCaptureView.swift; sourceTree = "<group>"; };
+		A7075C2047CA7C84A4FA6782 /* RCSMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RCSMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264VideoToolboxDecoder.swift; sourceTree = "<group>"; };
+		C39C2EE20679E54C1647E59F /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rcs_ffi.swift; sourceTree = "<group>"; };
+		CACF623D9B2F7901711C6E9D /* RCSiOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = RCSiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
+		D6C57514F24BAFA0B92A3948 /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		E856A6C43D38224894D44BAF /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
+		EF320B2BB9F9CACDE28D8ABB /* CoreVideo.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreVideo.framework; path = System/Library/Frameworks/CoreVideo.framework; sourceTree = SDKROOT; };
+		FDF934768FE8668B5DD3623B /* StreamSessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamSessionView.swift; sourceTree = "<group>"; };
+		FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264VideoToolboxEncoder.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		11BDBDAFD801AC2AFB552D4B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				93645B966D5926FEF2DC4A5E /* libRcsAppleCore.a in Frameworks */,
+				04A339472BC0432F6970ED33 /* libRcsFFI.a in Frameworks */,
+				0F5E979A4D8B899F3BF4596B /* RcsFFI.xcframework in Frameworks */,
+				F1D25169642912678192F6E7 /* AVFoundation.framework in Frameworks */,
+				566B0A55AC0A8B7F1F93DD38 /* ApplicationServices.framework in Frameworks */,
+				CE0D08B3BD054A6D673B3DE1 /* CoreMedia.framework in Frameworks */,
+				293CA2ECAC7AE1A97C91D838 /* CoreVideo.framework in Frameworks */,
+				1D3E46406FFF37FEEEF85220 /* GameController.framework in Frameworks */,
+				3FB63AD5DE962F937CD04733 /* Metal.framework in Frameworks */,
+				B24BED327EE926C2B415D70B /* MetalKit.framework in Frameworks */,
+				FE3C78305304F4626B97543D /* ScreenCaptureKit.framework in Frameworks */,
+				867A841055822C8A6B4355AB /* Security.framework in Frameworks */,
+				8770BB351A9315D42F0FDBDC /* VideoToolbox.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		64BE4C96C9AD43889EA3B18F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7B294014B9562EE5F0D735DC /* libRcsAppleCore.a in Frameworks */,
+				F3C839C0A5010633EBC854E6 /* libRcsFFI.a in Frameworks */,
+				5F925F911EED0CB927786074 /* RcsFFI.xcframework in Frameworks */,
+				900A0D0C9E7577A9B9C6AECD /* AVFoundation.framework in Frameworks */,
+				5E2B9B3E1E9DD0E75397F554 /* CoreMedia.framework in Frameworks */,
+				5474E06BB896587DF6C9D974 /* CoreVideo.framework in Frameworks */,
+				DAEF71E05B0FD0D309AFAAA3 /* GameController.framework in Frameworks */,
+				845780140B39E02A2927A095 /* Metal.framework in Frameworks */,
+				3E1C88AED2F8A3EC350650FD /* MetalKit.framework in Frameworks */,
+				FE5162FF057EDF3172677FA4 /* Security.framework in Frameworks */,
+				892235E22837B7FEBCE33072 /* VideoToolbox.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		17909B716B906A2E67AB5002 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				924ED99D455F24AF83958207 /* libRcsAppleCore.a */,
+				09840C39DC07F4153133D3B7 /* libRcsAppleCore.a */,
+				556775937176FF5A3A60DBA8 /* libRcsFFI.a */,
+				07FD4CAF947B4855AE0F5A5A /* libRcsFFI.a */,
+				CACF623D9B2F7901711C6E9D /* RCSiOS.app */,
+				A7075C2047CA7C84A4FA6782 /* RCSMac.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		3C1269A975F3256FE3F71F4B /* Input */ = {
+			isa = PBXGroup;
+			children = (
+				92F3157ABD7FF23044D647BD /* GamepadMonitor.swift */,
+				2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */,
+			);
+			path = Input;
+			sourceTree = "<group>";
+		};
+		49EDBE8F28AB31F8E98A424C /* RcsAppleCore */ = {
+			isa = PBXGroup;
+			children = (
+				8ECBCBFCFB45132C7307A169 /* Audio */,
+				5D4C3DACCD5631F2109A2196 /* Client */,
+				9E25CE9132957E724F1B09C4 /* Host */,
+				3C1269A975F3256FE3F71F4B /* Input */,
+				D05910FAE7F5767F398CFDE9 /* Video */,
+			);
+			path = RcsAppleCore;
+			sourceTree = "<group>";
+		};
+		5D4C3DACCD5631F2109A2196 /* Client */ = {
+			isa = PBXGroup;
+			children = (
+				0AEBDA558F9C764A32FF467C /* RcsClientController.swift */,
+			);
+			path = Client;
+			sourceTree = "<group>";
+		};
+		68F5C61544E571345FCE6383 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				87C8FC149E78C86B1BE9D8E8 /* RcsApp */,
+				49EDBE8F28AB31F8E98A424C /* RcsAppleCore */,
+				954EF58E3AE6023B7395B734 /* RcsFFI */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		869D64639AF365EDC25EEFF7 = {
+			isa = PBXGroup;
+			children = (
+				68F5C61544E571345FCE6383 /* Sources */,
+				E2457ADC68A2A7266633875A /* Frameworks */,
+				17909B716B906A2E67AB5002 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		87C8FC149E78C86B1BE9D8E8 /* RcsApp */ = {
+			isa = PBXGroup;
+			children = (
+				1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */,
+				3BD0C05E81148530D37419CA /* ContentView.swift */,
+				61F773364466540BFB1885E4 /* IOSInputCaptureView.swift */,
+				861A64313031B5C0E5E5D9DF /* MacHostView.swift */,
+				946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */,
+				612162D8A4CA62633B6F204B /* RcsApp.swift */,
+				FDF934768FE8668B5DD3623B /* StreamSessionView.swift */,
+			);
+			path = RcsApp;
+			sourceTree = "<group>";
+		};
+		8ECBCBFCFB45132C7307A169 /* Audio */ = {
+			isa = PBXGroup;
+			children = (
+				2202E139B5B518E95B760F21 /* PcmAudioPlayer.swift */,
+			);
+			path = Audio;
+			sourceTree = "<group>";
+		};
+		954EF58E3AE6023B7395B734 /* RcsFFI */ = {
+			isa = PBXGroup;
+			children = (
+				C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */,
+			);
+			path = RcsFFI;
+			sourceTree = "<group>";
+		};
+		9E25CE9132957E724F1B09C4 /* Host */ = {
+			isa = PBXGroup;
+			children = (
+				15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */,
+				FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */,
+				07F4A5F800591EA1A2CE16B9 /* RcsHostController.swift */,
+				367D3A5BD582844337EDC69B /* ScreenCaptureHost.swift */,
+			);
+			path = Host;
+			sourceTree = "<group>";
+		};
+		D05910FAE7F5767F398CFDE9 /* Video */ = {
+			isa = PBXGroup;
+			children = (
+				39E669600D7630B546A6C9C5 /* H264AnnexBParser.swift */,
+				BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */,
+				585B86807E432F36963C7653 /* MetalVideoView.swift */,
+			);
+			path = Video;
+			sourceTree = "<group>";
+		};
+		E2457ADC68A2A7266633875A /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				23A7B1C0B93ECBD21F2EFB9D /* ApplicationServices.framework */,
+				159AB8E597B698E031C135CD /* AVFoundation.framework */,
+				E856A6C43D38224894D44BAF /* CoreMedia.framework */,
+				EF320B2BB9F9CACDE28D8ABB /* CoreVideo.framework */,
+				567738EAEC1CF625343519B4 /* GameController.framework */,
+				C39C2EE20679E54C1647E59F /* Metal.framework */,
+				D6C57514F24BAFA0B92A3948 /* MetalKit.framework */,
+				3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */,
+				5C41677E9BDBF705E7B440C4 /* ScreenCaptureKit.framework */,
+				3F9F7679CA9D43A81706ECDC /* Security.framework */,
+				D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		236F9D9D8AFA6879C1BE49F1 /* RcsFFI_macOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C1A2E9925D9E136CEA9164EC /* Build configuration list for PBXNativeTarget "RcsFFI_macOS" */;
+			buildPhases = (
+				1F461371823752204A116DD4 /* Sources */,
+				68CDAFC913999B1381FF7EF3 /* Copy Swift Objective-C Interface Header */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RcsFFI_macOS;
+			packageProductDependencies = (
+			);
+			productName = RcsFFI_macOS;
+			productReference = 07FD4CAF947B4855AE0F5A5A /* libRcsFFI.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		48456D252D3A5563B21EA1FF /* RcsAppleCore_macOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FAC394EB9B0166D1C96C2B83 /* Build configuration list for PBXNativeTarget "RcsAppleCore_macOS" */;
+			buildPhases = (
+				C71C05C800CCA5FC1C75CCD1 /* Sources */,
+				6D5FFC1B2D0ABCDD1489BC4B /* Copy Swift Objective-C Interface Header */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CC71C42A9DD0FB977CAD49B8 /* PBXTargetDependency */,
+			);
+			name = RcsAppleCore_macOS;
+			packageProductDependencies = (
+			);
+			productName = RcsAppleCore_macOS;
+			productReference = 09840C39DC07F4153133D3B7 /* libRcsAppleCore.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		98E6FACBEE903D78C5F0B732 /* RCSiOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FE3DD5523A1261C63127FE39 /* Build configuration list for PBXNativeTarget "RCSiOS" */;
+			buildPhases = (
+				1F196A2B2762B107E3527843 /* Sources */,
+				64BE4C96C9AD43889EA3B18F /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				FB7B8C2AA3E5EC35191EE2BE /* PBXTargetDependency */,
+				A0108B705A134506C0F97575 /* PBXTargetDependency */,
+			);
+			name = RCSiOS;
+			packageProductDependencies = (
+			);
+			productName = RCSiOS;
+			productReference = CACF623D9B2F7901711C6E9D /* RCSiOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A64243EE7BE8A4794174FC01 /* RCSMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E2531BA4ED7FA243F4785FFB /* Build configuration list for PBXNativeTarget "RCSMac" */;
+			buildPhases = (
+				36FB7D03ADDC93DBFDC6BD88 /* Sources */,
+				11BDBDAFD801AC2AFB552D4B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				21FF3D87A46F7A94E25926EC /* PBXTargetDependency */,
+				847365D863CF5111468F5DE8 /* PBXTargetDependency */,
+			);
+			name = RCSMac;
+			packageProductDependencies = (
+			);
+			productName = RCSMac;
+			productReference = A7075C2047CA7C84A4FA6782 /* RCSMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+		E092D77F0B57B81181B72776 /* RcsFFI_iOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B91922B9018FCFBF2BB7DCAB /* Build configuration list for PBXNativeTarget "RcsFFI_iOS" */;
+			buildPhases = (
+				F2CDCD339B8FE34604A34EA3 /* Sources */,
+				976BE6F5BC5F95E0FC9E1A1D /* Copy Swift Objective-C Interface Header */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RcsFFI_iOS;
+			packageProductDependencies = (
+			);
+			productName = RcsFFI_iOS;
+			productReference = 556775937176FF5A3A60DBA8 /* libRcsFFI.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		F0128D593F0FFA246EDF3ED8 /* RcsAppleCore_iOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AFD54CA9BB025BBFB86DDB34 /* Build configuration list for PBXNativeTarget "RcsAppleCore_iOS" */;
+			buildPhases = (
+				DBE389CFC31655348F35DE81 /* Sources */,
+				BE6301109B02CAEDEF4978AD /* Copy Swift Objective-C Interface Header */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				51147792F952348282C537F4 /* PBXTargetDependency */,
+			);
+			name = RcsAppleCore_iOS;
+			packageProductDependencies = (
+			);
+			productName = RcsAppleCore_iOS;
+			productReference = 924ED99D455F24AF83958207 /* libRcsAppleCore.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		097856CCCFACF709762D2B83 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					98E6FACBEE903D78C5F0B732 = {
+						ProvisioningStyle = Automatic;
+					};
+					A64243EE7BE8A4794174FC01 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 39DC08E2964E0271A18F7CB5 /* Build configuration list for PBXProject "RCS" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 869D64639AF365EDC25EEFF7;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 17909B716B906A2E67AB5002 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				E092D77F0B57B81181B72776 /* RcsFFI_iOS */,
+				236F9D9D8AFA6879C1BE49F1 /* RcsFFI_macOS */,
+				F0128D593F0FFA246EDF3ED8 /* RcsAppleCore_iOS */,
+				48456D252D3A5563B21EA1FF /* RcsAppleCore_macOS */,
+				A64243EE7BE8A4794174FC01 /* RCSMac */,
+				98E6FACBEE903D78C5F0B732 /* RCSiOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		68CDAFC913999B1381FF7EF3 /* Copy Swift Objective-C Interface Header */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(DERIVED_SOURCES_DIR)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			name = "Copy Swift Objective-C Interface Header";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/include/$(PRODUCT_MODULE_NAME)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "ditto \"${SCRIPT_INPUT_FILE_0}\" \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+		};
+		6D5FFC1B2D0ABCDD1489BC4B /* Copy Swift Objective-C Interface Header */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(DERIVED_SOURCES_DIR)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			name = "Copy Swift Objective-C Interface Header";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/include/$(PRODUCT_MODULE_NAME)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "ditto \"${SCRIPT_INPUT_FILE_0}\" \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+		};
+		976BE6F5BC5F95E0FC9E1A1D /* Copy Swift Objective-C Interface Header */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(DERIVED_SOURCES_DIR)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			name = "Copy Swift Objective-C Interface Header";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/include/$(PRODUCT_MODULE_NAME)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "ditto \"${SCRIPT_INPUT_FILE_0}\" \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+		};
+		BE6301109B02CAEDEF4978AD /* Copy Swift Objective-C Interface Header */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(DERIVED_SOURCES_DIR)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			name = "Copy Swift Objective-C Interface Header";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/include/$(PRODUCT_MODULE_NAME)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "ditto \"${SCRIPT_INPUT_FILE_0}\" \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1F196A2B2762B107E3527843 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				10D9CA94C5739CEDED368B9E /* ConnectionView.swift in Sources */,
+				AF30DEDA0A4A537AAC54B59A /* ContentView.swift in Sources */,
+				37777F9C28E75402A4A9511A /* IOSInputCaptureView.swift in Sources */,
+				02139A521174E7AF0299F0EA /* MacHostView.swift in Sources */,
+				FCB930AF4ED4D00CD8E1B863 /* MacInputCaptureView.swift in Sources */,
+				347D1F6FC7B2507F70231B16 /* RcsApp.swift in Sources */,
+				6C16599604F30BD98E9C1ACD /* StreamSessionView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1F461371823752204A116DD4 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B50F6EDACECE0C675C30AB4C /* rcs_ffi.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		36FB7D03ADDC93DBFDC6BD88 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DCF23A61A487961BC1F3D6B0 /* ConnectionView.swift in Sources */,
+				8A76CA195D0D4C3C40AF1BAF /* ContentView.swift in Sources */,
+				6435F88EDCBE1F67CD178C14 /* IOSInputCaptureView.swift in Sources */,
+				0286EDABCD9F2D264F9AB9B8 /* MacHostView.swift in Sources */,
+				4C4F4ECACF956C9AFC69BCF7 /* MacInputCaptureView.swift in Sources */,
+				3E16ECC6494B0E839A8F5C31 /* RcsApp.swift in Sources */,
+				63B160809FB3E7C029391E56 /* StreamSessionView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C71C05C800CCA5FC1C75CCD1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EB33801A88477CF28FCB5047 /* CGEventInputInjector.swift in Sources */,
+				CB9D063A92B7C6A226B95DD0 /* GamepadMonitor.swift in Sources */,
+				1A0115BDEB4C3454F9FB90CA /* H264AnnexBParser.swift in Sources */,
+				82C9F9B1D3ABD59326547A80 /* H264VideoToolboxDecoder.swift in Sources */,
+				0A794E9D1FE1F6F6AE953727 /* H264VideoToolboxEncoder.swift in Sources */,
+				5883F5020F33F9A87AE6A21F /* HidKeyMapper.swift in Sources */,
+				686178B18DDAD2583292C8DD /* MetalVideoView.swift in Sources */,
+				50AC147258156677E22E13BE /* PcmAudioPlayer.swift in Sources */,
+				271D155CF289BAD4DE17024A /* RcsClientController.swift in Sources */,
+				8320B54D685876543B609689 /* RcsHostController.swift in Sources */,
+				BA4160B5ED4D2359FE05D09E /* ScreenCaptureHost.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DBE389CFC31655348F35DE81 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9F0BC09C1C85690C5ABB31E8 /* CGEventInputInjector.swift in Sources */,
+				422CD1CE333E4AFD6DA69761 /* GamepadMonitor.swift in Sources */,
+				350F75737946BBCB634CD69B /* H264AnnexBParser.swift in Sources */,
+				4FCAD482D6D243C1ECA74218 /* H264VideoToolboxDecoder.swift in Sources */,
+				C963C4B3B0FEE7E2008E8809 /* H264VideoToolboxEncoder.swift in Sources */,
+				66DB868A80D3E6DD2C516E5D /* HidKeyMapper.swift in Sources */,
+				09DB86D3EA24704E90821C0D /* MetalVideoView.swift in Sources */,
+				DFEFE7E093F2AE52AA7D68FD /* PcmAudioPlayer.swift in Sources */,
+				9F6A24094AB4333E0EE09D34 /* RcsClientController.swift in Sources */,
+				968044D284AEDA00C52A59EE /* RcsHostController.swift in Sources */,
+				4EB46C955C273D43A9C9EF37 /* ScreenCaptureHost.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F2CDCD339B8FE34604A34EA3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5E1F2089D5B91A4BCE9A0694 /* rcs_ffi.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		21FF3D87A46F7A94E25926EC /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 48456D252D3A5563B21EA1FF /* RcsAppleCore_macOS */;
+			targetProxy = 9769ED7C8C5DF81E1417DA20 /* PBXContainerItemProxy */;
+		};
+		51147792F952348282C537F4 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E092D77F0B57B81181B72776 /* RcsFFI_iOS */;
+			targetProxy = CC1824C77EE98372677A37DE /* PBXContainerItemProxy */;
+		};
+		847365D863CF5111468F5DE8 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 236F9D9D8AFA6879C1BE49F1 /* RcsFFI_macOS */;
+			targetProxy = FF0F1CFA1A897C8E16BDA0F3 /* PBXContainerItemProxy */;
+		};
+		A0108B705A134506C0F97575 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E092D77F0B57B81181B72776 /* RcsFFI_iOS */;
+			targetProxy = 7E19D022FA98E4963FD0507F /* PBXContainerItemProxy */;
+		};
+		CC71C42A9DD0FB977CAD49B8 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 236F9D9D8AFA6879C1BE49F1 /* RcsFFI_macOS */;
+			targetProxy = 6B05099A979707A175E40C60 /* PBXContainerItemProxy */;
+		};
+		FB7B8C2AA3E5EC35191EE2BE /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F0128D593F0FFA246EDF3ED8 /* RcsAppleCore_iOS */;
+			targetProxy = 9ADDEF3BFA36120ABF76EB3A /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		012F561EC266A4D5651F80CF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsFFI-iOS";
+				PRODUCT_MODULE_NAME = RcsFFI;
+				PRODUCT_NAME = RcsFFI;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		06C55ED1EC43068F2DC0B413 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsAppleCore-iOS";
+				PRODUCT_MODULE_NAME = RcsAppleCore;
+				PRODUCT_NAME = RcsAppleCore;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		0ED519E0997778840FE2C756 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = "Resources/Info-iOS.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.limitlessruin.rcs.ios;
+				PRODUCT_NAME = RCS;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		1281832EF49321FA9CBB351E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = "Resources/Info-iOS.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.limitlessruin.rcs.ios;
+				PRODUCT_NAME = RCS;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		2133FE0034D0D56D386D16E5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsAppleCore-iOS";
+				PRODUCT_MODULE_NAME = RcsAppleCore;
+				PRODUCT_NAME = RcsAppleCore;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		43CF53DD66096C293C317A4B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsFFI-macOS";
+				PRODUCT_MODULE_NAME = RcsFFI;
+				PRODUCT_NAME = RcsFFI;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		4EF163B0FC06D165E724C1DB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.10;
+			};
+			name = Debug;
+		};
+		60EC038F0853452EB7AE9908 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.10;
+			};
+			name = Release;
+		};
+		628030C0E93FE79A58BA5D7C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsFFI-iOS";
+				PRODUCT_MODULE_NAME = RcsFFI;
+				PRODUCT_NAME = RcsFFI;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		7ED244838FBC7B1FE1948E56 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsAppleCore-macOS";
+				PRODUCT_MODULE_NAME = RcsAppleCore;
+				PRODUCT_NAME = RcsAppleCore;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		9D6EDC8B50D3F98A740EE041 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsFFI-macOS";
+				PRODUCT_MODULE_NAME = RcsFFI;
+				PRODUCT_NAME = RcsFFI;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		B730CFC2F8F5FF1872035E2B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Resources/RCSMac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = "Resources/Info-macOS.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.limitlessruin.rcs.mac;
+				PRODUCT_NAME = RCS;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		F9B30D55E4849B632FE768E8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Resources/RCSMac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = "Resources/Info-macOS.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.limitlessruin.rcs.mac;
+				PRODUCT_NAME = RCS;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		FD70CC3CE4FCD4AE07AB8240 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.limitlessruin.rcs.RcsAppleCore-macOS";
+				PRODUCT_MODULE_NAME = RcsAppleCore;
+				PRODUCT_NAME = RcsAppleCore;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		39DC08E2964E0271A18F7CB5 /* Build configuration list for PBXProject "RCS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4EF163B0FC06D165E724C1DB /* Debug */,
+				60EC038F0853452EB7AE9908 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AFD54CA9BB025BBFB86DDB34 /* Build configuration list for PBXNativeTarget "RcsAppleCore_iOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2133FE0034D0D56D386D16E5 /* Debug */,
+				06C55ED1EC43068F2DC0B413 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B91922B9018FCFBF2BB7DCAB /* Build configuration list for PBXNativeTarget "RcsFFI_iOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				628030C0E93FE79A58BA5D7C /* Debug */,
+				012F561EC266A4D5651F80CF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C1A2E9925D9E136CEA9164EC /* Build configuration list for PBXNativeTarget "RcsFFI_macOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				43CF53DD66096C293C317A4B /* Debug */,
+				9D6EDC8B50D3F98A740EE041 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E2531BA4ED7FA243F4785FFB /* Build configuration list for PBXNativeTarget "RCSMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B730CFC2F8F5FF1872035E2B /* Debug */,
+				F9B30D55E4849B632FE768E8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FAC394EB9B0166D1C96C2B83 /* Build configuration list for PBXNativeTarget "RcsAppleCore_macOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FD70CC3CE4FCD4AE07AB8240 /* Debug */,
+				7ED244838FBC7B1FE1948E56 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FE3DD5523A1261C63127FE39 /* Build configuration list for PBXNativeTarget "RCSiOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1281832EF49321FA9CBB351E /* Debug */,
+				0ED519E0997778840FE2C756 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 097856CCCFACF709762D2B83 /* Project object */;
+}

@@ -1,0 +1,377 @@
+import CoreGraphics
+import CoreVideo
+import Foundation
+import RcsFFI
+import SwiftUI
+
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
+
+public enum ClientConnectionState: Equatable {
+    case disconnected
+    case connecting
+    case connected(FfiSessionInfo)
+    case failed(String)
+}
+
+public struct ClientHudMetrics: Equatable {
+    public var fps: Double = 0
+    public var rttMs: Double = 0
+    public var videoFramesReceived: UInt64 = 0
+    public var videoFramesDropped: UInt64 = 0
+    public var audioFramesReceived: UInt64 = 0
+
+    public init() {}
+}
+
+public enum RcsProfileChoice: String, CaseIterable, Identifiable {
+    case office = "Office"
+    case balanced = "Balanced"
+    case gaming = "Gaming"
+
+    public var id: String { rawValue }
+
+    public var ffiProfile: FfiStreamProfile {
+        switch self {
+        case .office: return .office
+        case .balanced: return .balanced
+        case .gaming: return .gaming
+        }
+    }
+
+    public var defaultFps: UInt32 {
+        switch self {
+        case .office: return 60
+        case .balanced: return 60
+        case .gaming: return 120
+        }
+    }
+
+    public var defaultBitrateKbps: UInt32 {
+        switch self {
+        case .office: return 8_000
+        case .balanced: return 12_000
+        case .gaming: return 20_000
+        }
+    }
+}
+
+private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable {
+    var onVideo: ((FfiVideoFrame) -> Void)?
+    var onAudio: ((FfiAudioFrame) -> Void)?
+    var onClipboard: ((String) -> Void)?
+    var onDisconnect: ((String) -> Void)?
+
+    func onVideoFrame(frame: FfiVideoFrame) {
+        onVideo?(frame)
+    }
+
+    func onAudioFrame(frame: FfiAudioFrame) {
+        onAudio?(frame)
+    }
+
+    func onClipboardText(text: String) {
+        onClipboard?(text)
+    }
+
+    func onDisconnected(reason: String) {
+        onDisconnect?(reason)
+    }
+}
+
+@MainActor
+public final class RcsClientController: ObservableObject {
+    @Published public private(set) var state: ClientConnectionState = .disconnected
+    @Published public private(set) var metrics = ClientHudMetrics()
+    @Published public var isGamingMode: Bool = false {
+        didSet {
+            guard isGamingMode != oldValue else { return }
+            let profile: RcsProfileChoice = isGamingMode ? .gaming : .office
+            try? client?.updateConfig(
+                fps: profile.defaultFps,
+                bitrateKbps: profile.defaultBitrateKbps,
+                profile: profile.ffiProfile
+            )
+        }
+    }
+    @Published public var isAudioMuted: Bool = false
+    @Published public var swapCommandAndControl: Bool = true
+    @Published public private(set) var lastClipboardNotice: String?
+
+    public let frameStore = MetalFrameStore()
+
+    private let decoder = H264VideoToolboxDecoder()
+    private let audioPlayer = PcmAudioPlayer()
+    private let gamepadMonitor = GamepadMonitor()
+
+    private var client: RcsClient?
+    private var callbackBridge: ClientCallbackBridge?
+    private var statsTimer: Timer?
+
+    // Rolling decoded FPS counter (accessed from VideoToolbox decode callback + MainActor timer)
+    private let fpsLock = NSLock()
+    private var decodedFramesSinceTick: UInt64 = 0
+    private var lastTickTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+
+    public init() {
+        decoder.onFrameDecoded = { [weak self] pixelBuffer, _ in
+            guard let self else { return }
+            self.frameStore.update(pixelBuffer: pixelBuffer)
+            self.fpsLock.lock()
+            self.decodedFramesSinceTick += 1
+            self.fpsLock.unlock()
+        }
+
+        decoder.onNeedsKeyframe = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.requestKeyframe()
+            }
+        }
+
+        gamepadMonitor.onGamepadEvent = { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.sendInput(event)
+            }
+        }
+    }
+
+    public var videoSize: CGSize {
+        let decodedSize = frameStore.currentVideoSize()
+        if decodedSize.width > 0 && decodedSize.height > 0 {
+            return decodedSize
+        }
+        if case let .connected(info) = state {
+            return CGSize(width: CGFloat(info.width), height: CGFloat(info.height))
+        }
+        return CGSize(width: 1920, height: 1080)
+    }
+
+    public func connect(
+        serverAddr: String,
+        token: String,
+        clientName: String,
+        profile: RcsProfileChoice
+    ) {
+        disconnect()
+        let trimmedAddr = serverAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAddr.isEmpty else {
+            state = .failed("Please enter a host address (e.g. 100.112.200.79:29500)")
+            return
+        }
+
+        state = .connecting
+        isGamingMode = (profile == .gaming)
+        frameStore.clear()
+
+        let bridge = ClientCallbackBridge()
+        let decoderRef = decoder
+        let audioRef = audioPlayer
+
+        bridge.onVideo = { [weak self] frame in
+            guard let self else { return }
+            guard frame.codec == .h264AnnexB else { return }
+            decoderRef.decode(
+                annexB: frame.data,
+                timestampUs: frame.timestampUs,
+                isKeyframeHint: frame.isKeyframe
+            )
+            _ = self
+        }
+
+        bridge.onAudio = { [weak self] frame in
+            guard let self else { return }
+            guard frame.codec == .pcmS16Le48kStereo else { return }
+            // Check mute flag without hopping to MainActor on every 10ms audio packet
+            if !self.audioMutedAtomic {
+                audioRef.enqueuePcmS16Le(frame.data)
+            }
+        }
+
+        bridge.onClipboard = { [weak self] text in
+            Task { @MainActor [weak self] in
+                self?.applyIncomingClipboard(text)
+            }
+        }
+
+        bridge.onDisconnect = { [weak self] reason in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .connected = self.state {
+                    self.teardownSession()
+                    self.state = .failed("Disconnected: \(reason)")
+                }
+            }
+        }
+
+        self.callbackBridge = bridge
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let connectedClient = try RcsClient.connect(
+                    serverAddr: trimmedAddr,
+                    token: token,
+                    clientName: clientName,
+                    profile: profile.ffiProfile,
+                    callback: bridge
+                )
+                let info = connectedClient.sessionInfo()
+                await MainActor.run { [weak self] in
+                    guard let self else {
+                        connectedClient.disconnect()
+                        return
+                    }
+                    self.client = connectedClient
+                    self.state = .connected(info)
+                    self.audioPlayer.start()
+                    self.gamepadMonitor.start()
+                    self.startStatsTimer()
+                    try? connectedClient.requestKeyframe()
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.teardownSession()
+                    self.state = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    // Lock-free-ish audio mute mirror for audio callback thread
+    private let muteLock = NSLock()
+    private var _audioMutedStorage = false
+    private var audioMutedAtomic: Bool {
+        muteLock.lock()
+        let v = _audioMutedStorage
+        muteLock.unlock()
+        return v
+    }
+
+    public func setAudioMuted(_ muted: Bool) {
+        isAudioMuted = muted
+        muteLock.lock()
+        _audioMutedStorage = muted
+        muteLock.unlock()
+    }
+
+    public func disconnect() {
+        teardownSession()
+        state = .disconnected
+    }
+
+    private func teardownSession() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+        gamepadMonitor.stop()
+        audioPlayer.stop()
+        decoder.invalidate()
+        frameStore.clear()
+
+        if let activeClient = client {
+            activeClient.disconnect()
+            client = nil
+        }
+        callbackBridge = nil
+        isGamingMode = false
+        metrics = ClientHudMetrics()
+    }
+
+    public func sendInput(_ event: FfiInputEvent) {
+        try? client?.sendInput(event: event)
+    }
+
+    public func sendMouseMoveAbsolute(x: Float, y: Float) {
+        sendInput(.mouseMoveAbsolute(
+            x: min(max(x, 0.0), 1.0),
+            y: min(max(y, 0.0), 1.0)
+        ))
+    }
+
+    public func sendMouseMoveRelative(dx: Int32, dy: Int32) {
+        guard dx != 0 || dy != 0 else { return }
+        sendInput(.mouseMoveRelative(dx: dx, dy: dy))
+    }
+
+    public func sendMouseButton(_ button: FfiMouseButton, pressed: Bool) {
+        sendInput(.mouseButton(button: button, pressed: pressed))
+    }
+
+    public func sendMouseWheel(dx: Int32, dy: Int32) {
+        guard dx != 0 || dy != 0 else { return }
+        sendInput(.mouseWheel(dx: dx, dy: dy))
+    }
+
+    public func sendKey(hidUsage: UInt16, pressed: Bool) {
+        let mapped = HidKeyMapper.applyModifierSwap(
+            hid: hidUsage,
+            swapCommandAndControl: swapCommandAndControl
+        )
+        sendInput(.key(hidUsage: mapped, pressed: pressed))
+    }
+
+    public func requestKeyframe() {
+        try? client?.requestKeyframe()
+    }
+
+    public func sendLocalClipboard() {
+        #if os(macOS)
+        if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+            try? client?.sendClipboard(text: str)
+            lastClipboardNotice = "Sent clipboard (\(str.count) chars)"
+        }
+        #elseif os(iOS)
+        if let str = UIPasteboard.general.string, !str.isEmpty {
+            try? client?.sendClipboard(text: str)
+            lastClipboardNotice = "Sent clipboard (\(str.count) chars)"
+        }
+        #endif
+    }
+
+    private func applyIncomingClipboard(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = text
+        #endif
+        lastClipboardNotice = "Received clipboard (\(text.count) chars)"
+    }
+
+    private func startStatsTimer() {
+        statsTimer?.invalidate()
+        fpsLock.lock()
+        decodedFramesSinceTick = 0
+        lastTickTime = CFAbsoluteTimeGetCurrent()
+        fpsLock.unlock()
+
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshMetrics()
+            }
+        }
+    }
+
+    private func refreshMetrics() {
+        guard let client else { return }
+        let s = client.stats()
+        let now = CFAbsoluteTimeGetCurrent()
+
+        fpsLock.lock()
+        let elapsed = max(0.001, now - lastTickTime)
+        let frames = decodedFramesSinceTick
+        decodedFramesSinceTick = 0
+        lastTickTime = now
+        fpsLock.unlock()
+
+        var next = ClientHudMetrics()
+        next.fps = Double(frames) / elapsed
+        next.rttMs = Double(s.rttUs) / 1000.0
+        next.videoFramesReceived = s.videoFramesReceived
+        next.videoFramesDropped = s.videoFramesDropped
+        next.audioFramesReceived = s.audioFramesReceived
+        metrics = next
+    }
+}

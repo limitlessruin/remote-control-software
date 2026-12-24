@@ -1,0 +1,101 @@
+name: RCS
+options:
+  bundleIdPrefix: com.limitlessruin.rcs
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+
+targets:
+  RcsFFI:
+    type: library.static
+    platform: [macOS, iOS]
+    sources:
+      - path: Sources/RcsFFI
+    dependencies:
+      - framework: Frameworks/RcsFFI.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: RcsFFI
+
+  RcsAppleCore:
+    type: library.static
+    platform: [macOS, iOS]
+    sources:
+      - path: Sources/RcsAppleCore
+    dependencies:
+      - target: RcsFFI_${platform}
+      - framework: Frameworks/RcsFFI.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: RcsAppleCore
+
+  RCSMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources/RcsApp
+    info:
+      path: Resources/Info-macOS.plist
+    entitlements:
+      path: Resources/RCSMac.entitlements
+    dependencies:
+      - target: RcsAppleCore_macOS
+      - target: RcsFFI_macOS
+      - framework: Frameworks/RcsFFI.xcframework
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: ApplicationServices.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: GameController.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: Security.framework
+      - sdk: VideoToolbox.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.limitlessruin.rcs.mac
+        PRODUCT_NAME: RCS
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: NO
+
+  RCSiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/RcsApp
+    info:
+      path: Resources/Info-iOS.plist
+    dependencies:
+      - target: RcsAppleCore_iOS
+      - target: RcsFFI_iOS
+      - framework: Frameworks/RcsFFI.xcframework
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: GameController.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: Security.framework
+      - sdk: VideoToolbox.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.limitlessruin.rcs.ios
+        PRODUCT_NAME: RCS
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGN_STYLE: Automatic
