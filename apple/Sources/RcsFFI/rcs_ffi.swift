@@ -672,6 +672,20 @@ public static func connect(serverAddr: String, token: String, clientName: String
 })
 }
     
+public static func connectViaRelay(relayAddr: String, targetDeviceId: String, token: String, clientName: String, profile: FfiStreamProfile, forceRelay: Bool, callback: RcsClientCallback)throws  -> RcsClient {
+    return try  FfiConverterTypeRcsClient.lift(try rustCallWithError(FfiConverterTypeRcsError.lift) {
+    uniffi_rcs_ffi_fn_constructor_rcsclient_connect_via_relay(
+        FfiConverterString.lower(relayAddr),
+        FfiConverterString.lower(targetDeviceId),
+        FfiConverterString.lower(token),
+        FfiConverterString.lower(clientName),
+        FfiConverterTypeFfiStreamProfile.lower(profile),
+        FfiConverterBool.lower(forceRelay),
+        FfiConverterCallbackInterfaceRcsClientCallback.lower(callback),$0
+    )
+})
+}
+    
 
     
 open func disconnect() {try! rustCall() {
@@ -854,6 +868,23 @@ public static func start(bindAddr: String, token: String, hostName: String, widt
         FfiConverterUInt32.lower(height),
         FfiConverterUInt32.lower(fps),
         FfiConverterTypeFfiMediaCodec.lower(videoCodec),
+        FfiConverterCallbackInterfaceRcsHostCallback.lower(callback),$0
+    )
+})
+}
+    
+public static func startWithRelay(bindAddr: String, token: String, hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, relayAddr: String?, deviceId: String?, callback: RcsHostCallback)throws  -> RcsHost {
+    return try  FfiConverterTypeRcsHost.lift(try rustCallWithError(FfiConverterTypeRcsError.lift) {
+    uniffi_rcs_ffi_fn_constructor_rcshost_start_with_relay(
+        FfiConverterString.lower(bindAddr),
+        FfiConverterString.lower(token),
+        FfiConverterString.lower(hostName),
+        FfiConverterUInt32.lower(width),
+        FfiConverterUInt32.lower(height),
+        FfiConverterUInt32.lower(fps),
+        FfiConverterTypeFfiMediaCodec.lower(videoCodec),
+        FfiConverterOptionString.lower(relayAddr),
+        FfiConverterOptionString.lower(deviceId),
         FfiConverterCallbackInterfaceRcsHostCallback.lower(callback),$0
     )
 })
@@ -1240,21 +1271,121 @@ public func FfiConverterTypeFfiGamepadState_lower(_ value: FfiGamepadState) -> R
 }
 
 
+public struct FfiPeerInfo {
+    public var deviceId: String
+    public var name: String
+    public var platform: String
+    public var lanAddrs: [String]
+    public var publicAddr: String?
+    public var quicPort: UInt16
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(deviceId: String, name: String, platform: String, lanAddrs: [String], publicAddr: String?, quicPort: UInt16) {
+        self.deviceId = deviceId
+        self.name = name
+        self.platform = platform
+        self.lanAddrs = lanAddrs
+        self.publicAddr = publicAddr
+        self.quicPort = quicPort
+    }
+}
+
+
+
+extension FfiPeerInfo: Equatable, Hashable {
+    public static func ==(lhs: FfiPeerInfo, rhs: FfiPeerInfo) -> Bool {
+        if lhs.deviceId != rhs.deviceId {
+            return false
+        }
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.platform != rhs.platform {
+            return false
+        }
+        if lhs.lanAddrs != rhs.lanAddrs {
+            return false
+        }
+        if lhs.publicAddr != rhs.publicAddr {
+            return false
+        }
+        if lhs.quicPort != rhs.quicPort {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(deviceId)
+        hasher.combine(name)
+        hasher.combine(platform)
+        hasher.combine(lanAddrs)
+        hasher.combine(publicAddr)
+        hasher.combine(quicPort)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPeerInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPeerInfo {
+        return
+            try FfiPeerInfo(
+                deviceId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                platform: FfiConverterString.read(from: &buf), 
+                lanAddrs: FfiConverterSequenceString.read(from: &buf), 
+                publicAddr: FfiConverterOptionString.read(from: &buf), 
+                quicPort: FfiConverterUInt16.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPeerInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.deviceId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.platform, into: &buf)
+        FfiConverterSequenceString.write(value.lanAddrs, into: &buf)
+        FfiConverterOptionString.write(value.publicAddr, into: &buf)
+        FfiConverterUInt16.write(value.quicPort, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPeerInfo_lift(_ buf: RustBuffer) throws -> FfiPeerInfo {
+    return try FfiConverterTypeFfiPeerInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPeerInfo_lower(_ value: FfiPeerInfo) -> RustBuffer {
+    return FfiConverterTypeFfiPeerInfo.lower(value)
+}
+
+
 public struct FfiSessionInfo {
     public var hostName: String
     public var width: UInt32
     public var height: UInt32
     public var fps: UInt32
     public var videoCodec: FfiMediaCodec
+    public var route: FfiConnectionRoute
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec) {
+    public init(hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, route: FfiConnectionRoute) {
         self.hostName = hostName
         self.width = width
         self.height = height
         self.fps = fps
         self.videoCodec = videoCodec
+        self.route = route
     }
 }
 
@@ -1277,6 +1408,9 @@ extension FfiSessionInfo: Equatable, Hashable {
         if lhs.videoCodec != rhs.videoCodec {
             return false
         }
+        if lhs.route != rhs.route {
+            return false
+        }
         return true
     }
 
@@ -1286,6 +1420,7 @@ extension FfiSessionInfo: Equatable, Hashable {
         hasher.combine(height)
         hasher.combine(fps)
         hasher.combine(videoCodec)
+        hasher.combine(route)
     }
 }
 
@@ -1301,7 +1436,8 @@ public struct FfiConverterTypeFfiSessionInfo: FfiConverterRustBuffer {
                 width: FfiConverterUInt32.read(from: &buf), 
                 height: FfiConverterUInt32.read(from: &buf), 
                 fps: FfiConverterUInt32.read(from: &buf), 
-                videoCodec: FfiConverterTypeFfiMediaCodec.read(from: &buf)
+                videoCodec: FfiConverterTypeFfiMediaCodec.read(from: &buf), 
+                route: FfiConverterTypeFfiConnectionRoute.read(from: &buf)
         )
     }
 
@@ -1311,6 +1447,7 @@ public struct FfiConverterTypeFfiSessionInfo: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.height, into: &buf)
         FfiConverterUInt32.write(value.fps, into: &buf)
         FfiConverterTypeFfiMediaCodec.write(value.videoCodec, into: &buf)
+        FfiConverterTypeFfiConnectionRoute.write(value.route, into: &buf)
     }
 }
 
@@ -1418,6 +1555,77 @@ public func FfiConverterTypeFfiVideoFrame_lift(_ buf: RustBuffer) throws -> FfiV
 public func FfiConverterTypeFfiVideoFrame_lower(_ value: FfiVideoFrame) -> RustBuffer {
     return FfiConverterTypeFfiVideoFrame.lower(value)
 }
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum FfiConnectionRoute {
+    
+    case direct
+    case p2pHolePunched
+    case publicRelay
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiConnectionRoute: FfiConverterRustBuffer {
+    typealias SwiftType = FfiConnectionRoute
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiConnectionRoute {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .direct
+        
+        case 2: return .p2pHolePunched
+        
+        case 3: return .publicRelay
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiConnectionRoute, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .direct:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .p2pHolePunched:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .publicRelay:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConnectionRoute_lift(_ buf: RustBuffer) throws -> FfiConnectionRoute {
+    return try FfiConverterTypeFfiConnectionRoute.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConnectionRoute_lower(_ value: FfiConnectionRoute) -> RustBuffer {
+    return FfiConverterTypeFfiConnectionRoute.lower(value)
+}
+
+
+
+extension FfiConnectionRoute: Equatable, Hashable {}
+
+
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
@@ -2227,6 +2435,88 @@ extension FfiConverterCallbackInterfaceRcsHostCallback : FfiConverter {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiPeerInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPeerInfo]
+
+    public static func write(_ value: [FfiPeerInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPeerInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPeerInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPeerInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPeerInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+public func listOnlinePeers(relayAddr: String, token: String)throws  -> [FfiPeerInfo] {
+    return try  FfiConverterSequenceTypeFfiPeerInfo.lift(try rustCallWithError(FfiConverterTypeRcsError.lift) {
+    uniffi_rcs_ffi_fn_func_list_online_peers(
+        FfiConverterString.lower(relayAddr),
+        FfiConverterString.lower(token),$0
+    )
+})
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -2241,6 +2531,9 @@ private var initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_rcs_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_func_list_online_peers() != 38580) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcsclient_disconnect() != 28770) {
         return InitializationResult.apiChecksumMismatch
@@ -2284,7 +2577,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect() != 48810) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect_via_relay() != 42664) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_constructor_rcshost_start() != 23746) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay() != 63216) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_video_frame() != 26140) {

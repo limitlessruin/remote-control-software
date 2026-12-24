@@ -69,6 +69,8 @@ struct StreamSessionView: View {
                     .foregroundStyle(.secondary)
             }
 
+            routeBadge(sessionInfo.route)
+
             Divider().frame(height: 22)
 
             metricPill(label: "FPS", value: String(format: "%.0f", client.metrics.fps))
@@ -140,6 +142,28 @@ struct StreamSessionView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func routeBadge(_ route: FfiConnectionRoute) -> some View {
+        let icon: String
+        let tint: Color
+        switch route {
+        case .direct:
+            icon = "bolt.fill"
+            tint = .green
+        case .p2pHolePunched:
+            icon = "arrow.left.arrow.right"
+            tint = .cyan
+        case .publicRelay:
+            icon = "cloud.fill"
+            tint = .orange
+        }
+        return Label(route.displayName, systemImage: icon)
+            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.16), in: Capsule())
     }
 
     private func metricPill(label: String, value: String) -> some View {

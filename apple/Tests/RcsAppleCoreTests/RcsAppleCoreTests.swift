@@ -144,6 +144,7 @@ final class RcsAppleCoreTests: XCTestCase {
         XCTAssertEqual(info.hostName, "apple-test-host")
         XCTAssertEqual(info.width, 1280)
         XCTAssertEqual(info.height, 720)
+        XCTAssertEqual(info.route, .direct)
 
         try client.sendInput(event: .mouseMoveRelative(dx: 15, dy: -9))
         let payload = Data([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E])
@@ -154,6 +155,53 @@ final class RcsAppleCoreTests: XCTestCase {
         XCTAssertEqual(clientCb.receivedFrame?.data, payload)
         XCTAssertEqual(clientCb.receivedFrame?.isKeyframe, true)
     }
+
+    func testConnectionRouteDisplayNames() {
+        XCTAssertEqual(FfiConnectionRoute.direct.displayName, "Direct")
+        XCTAssertEqual(FfiConnectionRoute.p2pHolePunched.displayName, "P2P")
+        XCTAssertEqual(FfiConnectionRoute.publicRelay.displayName, "Relay")
+    }
+
+    func testFfiHostStartWithRelayLoopback() throws {
+        final class NoopHostCallback: RcsHostCallback {
+            func onClientConnected(peerAddr: String, clientName: String, profile: FfiStreamProfile) {}
+            func onClientDisconnected(peerAddr: String) {}
+            func onInput(event: FfiInputEvent) {}
+            func onRequestKeyframe() {}
+            func onClipboardText(text: String) {}
+        }
+
+        let host = try RcsHost.startWithRelay(
+            bindAddr: "127.0.0.1:0",
+            token: "relay-test-token",
+            hostName: "apple-relay-test-host",
+            width: 1280,
+            height: 720,
+            fps: 60,
+            videoCodec: .h264AnnexB,
+            relayAddr: nil,
+            deviceId: "123-456-789",
+            callback: NoopHostCallback()
+        )
+        defer { host.stop() }
+        XCTAssertGreaterThan(host.localPort(), 0)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testHostDeviceIdGenerationAndPersistence() throws {
+        let suiteName = "com.limitlessruin.rcs.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let generated = RcsHostController.loadOrGenerateDeviceId(defaults: defaults)
+        let pattern = #"^\d{3}-\d{3}-\d{3}$"#
+        XCTAssertNotNil(generated.range(of: pattern, options: .regularExpression))
+
+        let reloaded = RcsHostController.loadOrGenerateDeviceId(defaults: defaults)
+        XCTAssertEqual(generated, reloaded)
+    }
+    #endif
 
     #if os(macOS)
     func testVideoToolboxEncodeAndDecodeRoundtrip() throws {
