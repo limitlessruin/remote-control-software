@@ -1,20 +1,12 @@
 import RcsAppleCore
+import RcsFFI
 import SwiftUI
-
-#if os(macOS)
-private enum MacAppTab: String, CaseIterable, Identifiable {
-    case client = "Client"
-    case host = "macOS Host"
-
-    var id: String { rawValue }
-}
-#endif
 
 struct ContentView: View {
     @ObservedObject var client: RcsClientController
+    @ObservedObject var store: RcsAppStore
     #if os(macOS)
     @ObservedObject var host: RcsHostController
-    @State private var selectedTab: MacAppTab = .client
     #endif
 
     var body: some View {
@@ -26,37 +18,13 @@ struct ContentView: View {
                 #endif
         } else {
             #if os(macOS)
-            VStack(spacing: 0) {
-                HStack {
-                    Label("RCS — Remote Control Software", systemImage: "display.2")
-                        .font(.headline)
-                    Spacer()
-                    Picker("Mode", selection: $selectedTab) {
-                        ForEach(MacAppTab.allCases) { tab in
-                            Text(tab.rawValue).tag(tab)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .background(.bar)
-
-                Divider()
-
-                switch selectedTab {
-                case .client:
-                    ConnectionView(client: client)
-                case .host:
-                    MacHostView(host: host)
-                }
-            }
+            RcsWebUIView(client: client, store: store, host: host)
+                .background(Color.white)
+                .preferredColorScheme(.light)
             #else
-            NavigationStack {
-                ConnectionView(client: client)
-                    .navigationTitle("RCS Client")
-            }
+            RcsWebUIView(client: client, store: store)
+                .ignoresSafeArea()
+                .preferredColorScheme(.light)
             #endif
         }
     }

@@ -7,15 +7,16 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		02139A521174E7AF0299F0EA /* MacHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 861A64313031B5C0E5E5D9DF /* MacHostView.swift */; };
-		0286EDABCD9F2D264F9AB9B8 /* MacHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 861A64313031B5C0E5E5D9DF /* MacHostView.swift */; };
 		04A339472BC0432F6970ED33 /* libRcsFFI.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 07FD4CAF947B4855AE0F5A5A /* libRcsFFI.a */; };
+		084EEBC3C443975F63218402 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 10EDF581ABBE5F50B422A38C /* WebKit.framework */; };
 		09DB86D3EA24704E90821C0D /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585B86807E432F36963C7653 /* MetalVideoView.swift */; };
 		0A794E9D1FE1F6F6AE953727 /* H264VideoToolboxEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */; };
 		0F5E979A4D8B899F3BF4596B /* RcsFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */; };
-		10D9CA94C5739CEDED368B9E /* ConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */; };
+		109A378CFA5116963EAD4BD3 /* index.html in Resources */ = {isa = PBXBuildFile; fileRef = 5E2EE3BD2497D75B78B0D825 /* index.html */; };
+		18804A9624D57868FB331F41 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 10EDF581ABBE5F50B422A38C /* WebKit.framework */; };
 		1A0115BDEB4C3454F9FB90CA /* H264AnnexBParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39E669600D7630B546A6C9C5 /* H264AnnexBParser.swift */; };
 		1D3E46406FFF37FEEEF85220 /* GameController.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 567738EAEC1CF625343519B4 /* GameController.framework */; };
+		2526519288E95BB0079B1A88 /* RcsAppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8AA13D0299E9C2E9CF48E57 /* RcsAppStore.swift */; };
 		271D155CF289BAD4DE17024A /* RcsClientController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AEBDA558F9C764A32FF467C /* RcsClientController.swift */; };
 		293CA2ECAC7AE1A97C91D838 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EF320B2BB9F9CACDE28D8ABB /* CoreVideo.framework */; };
 		347D1F6FC7B2507F70231B16 /* RcsApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 612162D8A4CA62633B6F204B /* RcsApp.swift */; };
@@ -31,6 +32,7 @@
 		50AC147258156677E22E13BE /* PcmAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2202E139B5B518E95B760F21 /* PcmAudioPlayer.swift */; };
 		5474E06BB896587DF6C9D974 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EF320B2BB9F9CACDE28D8ABB /* CoreVideo.framework */; };
 		566B0A55AC0A8B7F1F93DD38 /* ApplicationServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 23A7B1C0B93ECBD21F2EFB9D /* ApplicationServices.framework */; };
+		582083D01351661B80B8B862 /* WebUIView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF15C4E39CCE82EE82166453 /* WebUIView.swift */; };
 		5883F5020F33F9A87AE6A21F /* HidKeyMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */; };
 		5E1F2089D5B91A4BCE9A0694 /* rcs_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */; };
 		5E2B9B3E1E9DD0E75397F554 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E856A6C43D38224894D44BAF /* CoreMedia.framework */; };
@@ -40,6 +42,7 @@
 		66DB868A80D3E6DD2C516E5D /* HidKeyMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */; };
 		686178B18DDAD2583292C8DD /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585B86807E432F36963C7653 /* MetalVideoView.swift */; };
 		6C16599604F30BD98E9C1ACD /* StreamSessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDF934768FE8668B5DD3623B /* StreamSessionView.swift */; };
+		6EE0604C68B055B764D3F7B0 /* WebUIView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF15C4E39CCE82EE82166453 /* WebUIView.swift */; };
 		77A0A29F5E0CE7D8D2A26327 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 415EC564745F827783594CC1 /* Assets.xcassets */; };
 		7B294014B9562EE5F0D735DC /* libRcsAppleCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 924ED99D455F24AF83958207 /* libRcsAppleCore.a */; };
 		82C9F9B1D3ABD59326547A80 /* H264VideoToolboxDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */; };
@@ -52,6 +55,7 @@
 		900A0D0C9E7577A9B9C6AECD /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 159AB8E597B698E031C135CD /* AVFoundation.framework */; };
 		93645B966D5926FEF2DC4A5E /* libRcsAppleCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 09840C39DC07F4153133D3B7 /* libRcsAppleCore.a */; };
 		968044D284AEDA00C52A59EE /* RcsHostController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07F4A5F800591EA1A2CE16B9 /* RcsHostController.swift */; };
+		994036DF104A08E8F72C965F /* index.html in Resources */ = {isa = PBXBuildFile; fileRef = 5E2EE3BD2497D75B78B0D825 /* index.html */; };
 		9F0BC09C1C85690C5ABB31E8 /* CGEventInputInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */; };
 		9F6A24094AB4333E0EE09D34 /* RcsClientController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AEBDA558F9C764A32FF467C /* RcsClientController.swift */; };
 		AF30DEDA0A4A537AAC54B59A /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BD0C05E81148530D37419CA /* ContentView.swift */; };
@@ -62,8 +66,8 @@
 		C963C4B3B0FEE7E2008E8809 /* H264VideoToolboxEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */; };
 		CB9D063A92B7C6A226B95DD0 /* GamepadMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F3157ABD7FF23044D647BD /* GamepadMonitor.swift */; };
 		CE0D08B3BD054A6D673B3DE1 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E856A6C43D38224894D44BAF /* CoreMedia.framework */; };
+		D1A64BF2B489D1054C0473E6 /* RcsAppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8AA13D0299E9C2E9CF48E57 /* RcsAppStore.swift */; };
 		DAEF71E05B0FD0D309AFAAA3 /* GameController.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 567738EAEC1CF625343519B4 /* GameController.framework */; };
-		DCF23A61A487961BC1F3D6B0 /* ConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */; };
 		DFEFE7E093F2AE52AA7D68FD /* PcmAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2202E139B5B518E95B760F21 /* PcmAudioPlayer.swift */; };
 		EB33801A88477CF28FCB5047 /* CGEventInputInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */; };
 		F1D25169642912678192F6E7 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 159AB8E597B698E031C135CD /* AVFoundation.framework */; };
@@ -123,9 +127,9 @@
 		07FD4CAF947B4855AE0F5A5A /* libRcsFFI.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRcsFFI.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		09840C39DC07F4153133D3B7 /* libRcsAppleCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRcsAppleCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		0AEBDA558F9C764A32FF467C /* RcsClientController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcsClientController.swift; sourceTree = "<group>"; };
+		10EDF581ABBE5F50B422A38C /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 		15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CGEventInputInjector.swift; sourceTree = "<group>"; };
 		159AB8E597B698E031C135CD /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
-		1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionView.swift; sourceTree = "<group>"; };
 		2202E139B5B518E95B760F21 /* PcmAudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PcmAudioPlayer.swift; sourceTree = "<group>"; };
 		23A7B1C0B93ECBD21F2EFB9D /* ApplicationServices.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ApplicationServices.framework; path = System/Library/Frameworks/ApplicationServices.framework; sourceTree = SDKROOT; };
 		2542E76F2197D71EE7ADEDA2 /* HidKeyMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HidKeyMapper.swift; sourceTree = "<group>"; };
@@ -139,16 +143,18 @@
 		567738EAEC1CF625343519B4 /* GameController.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = GameController.framework; path = System/Library/Frameworks/GameController.framework; sourceTree = SDKROOT; };
 		585B86807E432F36963C7653 /* MetalVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoView.swift; sourceTree = "<group>"; };
 		5C41677E9BDBF705E7B440C4 /* ScreenCaptureKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ScreenCaptureKit.framework; path = System/Library/Frameworks/ScreenCaptureKit.framework; sourceTree = SDKROOT; };
+		5E2EE3BD2497D75B78B0D825 /* index.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = index.html; sourceTree = "<group>"; };
 		612162D8A4CA62633B6F204B /* RcsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcsApp.swift; sourceTree = "<group>"; };
 		61F773364466540BFB1885E4 /* IOSInputCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSInputCaptureView.swift; sourceTree = "<group>"; };
-		861A64313031B5C0E5E5D9DF /* MacHostView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacHostView.swift; sourceTree = "<group>"; };
 		924ED99D455F24AF83958207 /* libRcsAppleCore.a */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = archive.ar; path = libRcsAppleCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		92F3157ABD7FF23044D647BD /* GamepadMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GamepadMonitor.swift; sourceTree = "<group>"; };
 		946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacInputCaptureView.swift; sourceTree = "<group>"; };
 		A7075C2047CA7C84A4FA6782 /* RCSMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RCSMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AF15C4E39CCE82EE82166453 /* WebUIView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebUIView.swift; sourceTree = "<group>"; };
 		BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264VideoToolboxDecoder.swift; sourceTree = "<group>"; };
 		C39C2EE20679E54C1647E59F /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rcs_ffi.swift; sourceTree = "<group>"; };
+		C8AA13D0299E9C2E9CF48E57 /* RcsAppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcsAppStore.swift; sourceTree = "<group>"; };
 		CACF623D9B2F7901711C6E9D /* RCSiOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = RCSiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
 		D6C57514F24BAFA0B92A3948 /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
@@ -176,6 +182,7 @@
 				FE3C78305304F4626B97543D /* ScreenCaptureKit.framework in Frameworks */,
 				867A841055822C8A6B4355AB /* Security.framework in Frameworks */,
 				8770BB351A9315D42F0FDBDC /* VideoToolbox.framework in Frameworks */,
+				084EEBC3C443975F63218402 /* WebKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -194,6 +201,7 @@
 				3E1C88AED2F8A3EC350650FD /* MetalKit.framework in Frameworks */,
 				FE5162FF057EDF3172677FA4 /* Security.framework in Frameworks */,
 				892235E22837B7FEBCE33072 /* VideoToolbox.framework in Frameworks */,
+				18804A9624D57868FB331F41 /* WebKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -265,13 +273,13 @@
 		87C8FC149E78C86B1BE9D8E8 /* RcsApp */ = {
 			isa = PBXGroup;
 			children = (
-				1C211A86F8CA187E57C4DD0F /* ConnectionView.swift */,
 				3BD0C05E81148530D37419CA /* ContentView.swift */,
 				61F773364466540BFB1885E4 /* IOSInputCaptureView.swift */,
-				861A64313031B5C0E5E5D9DF /* MacHostView.swift */,
 				946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */,
 				612162D8A4CA62633B6F204B /* RcsApp.swift */,
+				C8AA13D0299E9C2E9CF48E57 /* RcsAppStore.swift */,
 				FDF934768FE8668B5DD3623B /* StreamSessionView.swift */,
+				AF15C4E39CCE82EE82166453 /* WebUIView.swift */,
 			);
 			path = RcsApp;
 			sourceTree = "<group>";
@@ -327,14 +335,24 @@
 				5C41677E9BDBF705E7B440C4 /* ScreenCaptureKit.framework */,
 				3F9F7679CA9D43A81706ECDC /* Security.framework */,
 				D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */,
+				10EDF581ABBE5F50B422A38C /* WebKit.framework */,
 			);
 			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		ED0260093AE8D720E56EE900 /* WebUI */ = {
+			isa = PBXGroup;
+			children = (
+				5E2EE3BD2497D75B78B0D825 /* index.html */,
+			);
+			path = WebUI;
 			sourceTree = "<group>";
 		};
 		F499959989C6DFFB04B9317F /* Resources */ = {
 			isa = PBXGroup;
 			children = (
 				415EC564745F827783594CC1 /* Assets.xcassets */,
+				ED0260093AE8D720E56EE900 /* WebUI */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -505,6 +523,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C59E293C9E13C4E1ECDD50B9 /* Assets.xcassets in Resources */,
+				109A378CFA5116963EAD4BD3 /* index.html in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -513,6 +532,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				77A0A29F5E0CE7D8D2A26327 /* Assets.xcassets in Resources */,
+				994036DF104A08E8F72C965F /* index.html in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -590,13 +610,13 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				10D9CA94C5739CEDED368B9E /* ConnectionView.swift in Sources */,
 				AF30DEDA0A4A537AAC54B59A /* ContentView.swift in Sources */,
 				37777F9C28E75402A4A9511A /* IOSInputCaptureView.swift in Sources */,
-				02139A521174E7AF0299F0EA /* MacHostView.swift in Sources */,
 				FCB930AF4ED4D00CD8E1B863 /* MacInputCaptureView.swift in Sources */,
 				347D1F6FC7B2507F70231B16 /* RcsApp.swift in Sources */,
+				D1A64BF2B489D1054C0473E6 /* RcsAppStore.swift in Sources */,
 				6C16599604F30BD98E9C1ACD /* StreamSessionView.swift in Sources */,
+				6EE0604C68B055B764D3F7B0 /* WebUIView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -612,13 +632,13 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				DCF23A61A487961BC1F3D6B0 /* ConnectionView.swift in Sources */,
 				8A76CA195D0D4C3C40AF1BAF /* ContentView.swift in Sources */,
 				6435F88EDCBE1F67CD178C14 /* IOSInputCaptureView.swift in Sources */,
-				0286EDABCD9F2D264F9AB9B8 /* MacHostView.swift in Sources */,
 				4C4F4ECACF956C9AFC69BCF7 /* MacInputCaptureView.swift in Sources */,
 				3E16ECC6494B0E839A8F5C31 /* RcsApp.swift in Sources */,
+				2526519288E95BB0079B1A88 /* RcsAppStore.swift in Sources */,
 				63B160809FB3E7C029391E56 /* StreamSessionView.swift in Sources */,
+				582083D01351661B80B8B862 /* WebUIView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

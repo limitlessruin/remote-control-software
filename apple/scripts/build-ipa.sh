@@ -15,7 +15,8 @@ if ! rustup target list --installed | grep -qx "aarch64-apple-ios"; then
   rustup target add aarch64-apple-ios
 fi
 
-echo "==> [2/4] Building RcsFFI.xcframework (macOS + iOS)..."
+echo "==> [2/4] Building unified Web UI + RcsFFI.xcframework (macOS + iOS)..."
+(cd "$ROOT_DIR/ui" && npm run build)
 ./apple/scripts/build-xcframework.sh
 
 echo "==> [3/4] Generating Xcode project and building RCSiOS (Release, iphoneos arm64)..."

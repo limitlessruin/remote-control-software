@@ -75,7 +75,7 @@ struct StreamSessionView: View {
 
             metricPill(label: "FPS", value: String(format: "%.0f", client.metrics.fps))
             metricPill(label: "RTT", value: String(format: "%.1f ms", client.metrics.rttMs))
-            metricPill(label: "DROP", value: "\(client.metrics.videoFramesDropped)")
+            metricPill(label: "丢帧", value: "\(client.metrics.videoFramesDropped)")
 
             Spacer(minLength: 4)
 
@@ -83,16 +83,16 @@ struct StreamSessionView: View {
                 client.isGamingMode.toggle()
             } label: {
                 Label(
-                    client.isGamingMode ? "Gaming Lock" : "Office",
+                    client.isGamingMode ? "游戏锁定" : "办公模式",
                     systemImage: client.isGamingMode ? "gamecontroller.fill" : "cursorarrow"
                 )
                 .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderedProminent)
-            .tint(client.isGamingMode ? .orange : .blue)
+            .tint(client.isGamingMode ? .orange : Color(red: 37 / 255, green: 99 / 255, blue: 235 / 255))
             .controlSize(.small)
             #if os(macOS)
-            .help("Toggle Office absolute pointer vs Gaming pointer lock (F9)")
+            .help("按 F9 切换办公绝对指针 / 游戏指针锁定模式")
             #endif
 
             Button {
@@ -146,19 +146,23 @@ struct StreamSessionView: View {
 
     private func routeBadge(_ route: FfiConnectionRoute) -> some View {
         let icon: String
+        let label: String
         let tint: Color
         switch route {
         case .direct:
             icon = "bolt.fill"
+            label = "直连"
             tint = .green
         case .p2pHolePunched:
             icon = "arrow.left.arrow.right"
+            label = "P2P"
             tint = .cyan
         case .publicRelay:
             icon = "cloud.fill"
+            label = "中继"
             tint = .orange
         }
-        return Label(route.displayName, systemImage: icon)
+        return Label(label, systemImage: icon)
             .font(.system(size: 10, weight: .bold, design: .rounded))
             .foregroundStyle(tint)
             .padding(.horizontal, 7)
@@ -194,10 +198,11 @@ struct StreamSessionView: View {
             Button {
                 showSoftKeyboard.toggle()
             } label: {
-                Label("Keyboard", systemImage: "keyboard")
+                Label("键盘", systemImage: "keyboard")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderedProminent)
+            .tint(Color(red: 37 / 255, green: 99 / 255, blue: 235 / 255))
             .controlSize(.small)
         }
         .padding(.horizontal, 12)

@@ -46,6 +46,8 @@ targets:
     sources:
       - path: Sources/RcsApp
       - path: Resources/Assets.xcassets
+      - path: Resources/WebUI/index.html
+        buildPhase: resources
     info:
       path: Resources/Info-macOS.plist
     entitlements:
@@ -65,6 +67,7 @@ targets:
       - sdk: ScreenCaptureKit.framework
       - sdk: Security.framework
       - sdk: VideoToolbox.framework
+      - sdk: WebKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.limitlessruin.rcs.mac
@@ -80,6 +83,8 @@ targets:
     sources:
       - path: Sources/RcsApp
       - path: Resources/Assets.xcassets
+      - path: Resources/WebUI/index.html
+        buildPhase: resources
     info:
       path: Resources/Info-iOS.plist
     dependencies:
@@ -95,6 +100,7 @@ targets:
       - sdk: MetalKit.framework
       - sdk: Security.framework
       - sdk: VideoToolbox.framework
+      - sdk: WebKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.limitlessruin.rcs.ios

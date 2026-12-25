@@ -1,0 +1,593 @@
+import Combine
+import Foundation
+import RcsAppleCore
+import RcsFFI
+import SwiftUI
+import WebKit
+
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
+
+// MARK: - Wire DTOs matching ui/src/types.ts
+
+private struct BridgeStatePayload: Encodable {
+    let platform: String
+    let config: BridgeConfig
+    let onlinePeers: [BridgePeer]
+    let savedDevices: [BridgeSavedDevice]
+    let isRefreshing: Bool
+    let discoveryError: String?
+    let host: BridgeHostStatus
+    let client: BridgeClientStatus
+    let permissions: BridgePermissions
+    let logs: [String]
+}
+
+private struct BridgeConfig: Encodable {
+    let relayAddr: String
+    let token: String
+    let clientName: String
+    let forceRelay: Bool
+    let clientAudio: Bool
+    let swapCmdCtrl: Bool
+    let hostPort: Int
+    let hostName: String
+    let hostFps: Int
+    let hostBitrateKbps: Int
+    let hostAudio: Bool
+    let autoStartHost: Bool
+}
+
+private struct BridgePeer: Encodable {
+    let deviceId: String
+    let name: String
+    let platform: String
+    let lanAddrs: [String]
+}
+
+private struct BridgeSavedDevice: Encodable {
+    let id: String
+    let name: String
+    let address: String
+    let deviceId: String?
+    let platform: String
+    let token: String
+    let profile: String
+}
+
+private struct BridgeHostStatus: Encodable {
+    let supported: Bool
+    let running: Bool
+    let deviceId: String
+    let boundPort: Int
+    let resolution: String
+    let encodedFps: Double
+    let connectedClients: Int
+    let statusMessage: String
+    let lastError: String?
+    let localAddresses: [String]
+}
+
+private struct BridgeClientStatus: Encodable {
+    let connecting: Bool
+    let connected: Bool
+    let hostName: String
+    let routeLabel: String
+    let lastError: String?
+}
+
+private struct BridgePermissions: Encodable {
+    let required: Bool
+    let screenRecording: Bool
+    let accessibility: Bool
+}
+
+private struct IncomingMessage: Decodable {
+    let type: String
+    let silent: Bool?
+    let payload: IncomingPayload?
+}
+
+private struct IncomingPayload: Decodable {
+    // connect
+    let deviceId: String?
+    let directAddr: String?
+    let token: String?
+    let profile: String?
+    let forceRelay: Bool?
+    let name: String?
+
+    // saveConfig
+    let relayAddr: String?
+    let clientName: String?
+    let clientAudio: Bool?
+    let swapCmdCtrl: Bool?
+    let hostPort: Int?
+    let hostName: String?
+    let hostFps: Int?
+    let hostBitrateKbps: Int?
+    let hostAudio: Bool?
+    let autoStartHost: Bool?
+
+    // addSavedDevice / removeSavedDevice
+    let id: String?
+    let platform: String?
+    let address: String?
+
+    // copyText
+    let text: String?
+    let notice: String?
+}
+
+// MARK: - Weak Script Message Proxy (prevents WKUserContentController retain cycle)
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+// MARK: - Shared Coordinator
+
+@MainActor
+final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    let client: RcsClientController
+    let store: RcsAppStore
+    #if os(macOS)
+    let host: RcsHostController
+    #endif
+
+    weak var webView: WKWebView?
+    private var isPageLoaded = false
+    private var cancellables = Set<AnyCancellable>()
+    private var refreshTimer: Timer?
+    private let encoder = JSONEncoder()
+
+    #if os(macOS)
+    init(client: RcsClientController, store: RcsAppStore, host: RcsHostController) {
+        self.client = client
+        self.store = store
+        self.host = host
+        super.init()
+        setupObservers()
+    }
+    #else
+    init(client: RcsClientController, store: RcsAppStore) {
+        self.client = client
+        self.store = store
+        super.init()
+        setupObservers()
+    }
+    #endif
+
+    deinit {
+        refreshTimer?.invalidate()
+    }
+
+    private func setupObservers() {
+        let stateSignal = PassthroughSubject<Void, Never>()
+
+        client.objectWillChange.sink { _ in stateSignal.send(()) }.store(in: &cancellables)
+        store.objectWillChange.sink { _ in stateSignal.send(()) }.store(in: &cancellables)
+        #if os(macOS)
+        host.objectWillChange.sink { _ in stateSignal.send(()) }.store(in: &cancellables)
+        #endif
+
+        stateSignal
+            .debounce(for: .milliseconds(30), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.pushStateToWeb()
+            }
+            .store(in: &cancellables)
+
+        // Initial startup sync
+        client.swapCommandAndControl = store.swapCmdCtrl
+        client.setAudioMuted(!store.clientAudio)
+        #if os(macOS)
+        if store.autoStartHost && !host.isRunning {
+            startHost()
+        }
+        #endif
+        refreshPeers(silent: true)
+
+        // Periodic 15s presence refresh
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .disconnected = self.client.state {
+                    self.refreshPeers(silent: true)
+                }
+            }
+        }
+    }
+
+    func loadBundle(in webView: WKWebView) {
+        self.webView = webView
+        if let url = Bundle.main.url(forResource: "index", withExtension: "html") {
+            webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        } else {
+            webView.loadHTMLString(
+                "<html><body style='font-family:-apple-system;padding:32px'><h3>RCS Web UI 资源缺失</h3><p>请先运行 ui/npm run build 构建统一前端。</p></body></html>",
+                baseURL: nil
+            )
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isPageLoaded = true
+        pushStateToWeb()
+    }
+
+    nonisolated func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard let raw = message.body as? String,
+              let data = raw.data(using: .utf8),
+              let action = try? JSONDecoder().decode(IncomingMessage.self, from: data)
+        else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            self?.handle(action)
+        }
+    }
+
+    private func handle(_ action: IncomingMessage) {
+        let p = action.payload
+        switch action.type {
+        case "getState":
+            pushStateToWeb()
+
+        case "refreshPeers":
+            refreshPeers(silent: action.silent ?? false)
+
+        case "toggleHost":
+            #if os(macOS)
+            toggleHost()
+            #endif
+
+        case "connect":
+            let profile = parseProfile(p?.profile)
+            let devToken = (p?.token?.isEmpty == false) ? p!.token! : store.token
+            let useForceRelay = p?.forceRelay ?? store.forceRelay
+            client.swapCommandAndControl = store.swapCmdCtrl
+            client.setAudioMuted(!store.clientAudio)
+
+            if let devId = p?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !devId.isEmpty {
+                let relay = store.relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !relay.isEmpty {
+                    store.logInfo("发起公网连接: \(p?.name ?? devId) (\(devId)) [\(profile.zhLabel)]")
+                    client.connectViaRelay(
+                        relayAddr: relay,
+                        deviceId: devId,
+                        token: devToken,
+                        clientName: store.resolvedClientName,
+                        profile: profile,
+                        forceRelay: useForceRelay
+                    )
+                    return
+                }
+            }
+            if let addr = p?.directAddr?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
+                store.logInfo("发起 IP 直连: \(p?.name ?? addr) (\(addr)) [\(profile.zhLabel)]")
+                client.connect(
+                    serverAddr: addr,
+                    token: devToken,
+                    clientName: store.resolvedClientName,
+                    profile: profile
+                )
+            } else {
+                store.logError("缺少公网服务器或直连地址")
+                pushToast("请先在「设置」中填写公网服务器地址")
+            }
+
+        case "saveConfig":
+            guard let p else { return }
+            if let v = p.relayAddr { store.relayAddr = v }
+            if let v = p.token { store.token = v }
+            if let v = p.clientName { store.clientName = v }
+            if let v = p.forceRelay { store.forceRelay = v }
+            if let v = p.clientAudio {
+                store.clientAudio = v
+                client.setAudioMuted(!v)
+            }
+            if let v = p.swapCmdCtrl {
+                store.swapCmdCtrl = v
+                client.swapCommandAndControl = v
+            }
+            if let v = p.hostPort { store.hostPort = v }
+            if let v = p.hostName { store.hostName = v }
+            if let v = p.hostFps { store.hostFps = v }
+            if let v = p.hostBitrateKbps { store.hostBitrateKbps = v }
+            if let v = p.hostAudio { store.hostAudio = v }
+            if let v = p.autoStartHost { store.autoStartHost = v }
+            pushStateToWeb()
+
+        case "addSavedDevice":
+            guard let p else { return }
+            let saved = store.addSavedDevice(
+                name: p.name ?? "",
+                platform: p.platform ?? "windows",
+                deviceId: p.deviceId ?? "",
+                directAddr: p.address ?? "",
+                token: p.token ?? store.token,
+                profile: parseProfile(p.profile)
+            )
+            pushToast("已添加设备: \(saved.name)")
+            pushStateToWeb()
+
+        case "removeSavedDevice":
+            if let idStr = p?.id, let uuid = UUID(uuidString: idStr) {
+                store.removeSavedDevice(id: uuid)
+                pushStateToWeb()
+            }
+
+        case "copyText":
+            if let text = p?.text {
+                #if os(macOS)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                #elseif os(iOS)
+                UIPasteboard.general.string = text
+                #endif
+            }
+
+        case "clearLogs":
+            store.clearLogs()
+            pushStateToWeb()
+
+        case "refreshPermissions":
+            #if os(macOS)
+            host.refreshPermissions()
+            pushStateToWeb()
+            #endif
+
+        case "requestPermissions":
+            #if os(macOS)
+            host.requestPermissions()
+            pushStateToWeb()
+            #endif
+
+        default:
+            break
+        }
+    }
+
+    private func parseProfile(_ raw: String?) -> RcsProfileChoice {
+        switch raw?.lowercased() {
+        case "office": return .office
+        case "gaming": return .gaming
+        default: return .balanced
+        }
+    }
+
+    private func profileWireString(_ choice: RcsProfileChoice) -> String {
+        switch choice {
+        case .office: return "office"
+        case .balanced: return "balanced"
+        case .gaming: return "gaming"
+        }
+    }
+
+    private func refreshPeers(silent: Bool) {
+        let relay = store.relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !relay.isEmpty else { return }
+        client.refreshOnlinePeers(relayAddr: relay, token: store.token)
+        if !silent {
+            store.logInfo("手动刷新公网在线设备: \(relay)")
+        }
+    }
+
+    #if os(macOS)
+    private func startHost() {
+        let relay = store.relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bind = "0.0.0.0:\(store.hostPort)"
+        store.logInfo("开启本机被控: \(bind) | 设备号: \(host.deviceId)")
+        host.startHost(
+            bindAddr: bind,
+            token: store.token,
+            hostName: store.hostName,
+            fps: store.hostFps,
+            bitrateKbps: store.hostBitrateKbps,
+            captureAudio: store.hostAudio,
+            relayAddr: relay.isEmpty ? nil : relay
+        )
+    }
+
+    private func toggleHost() {
+        if host.isRunning {
+            host.stopHost()
+            store.logInfo("已停止本机被控")
+            pushToast("已停止本机被控")
+        } else {
+            startHost()
+            pushToast("已开启本机被控，正在上线公网服务器")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshPeers(silent: true)
+        }
+    }
+    #endif
+
+    private func buildPayload() -> BridgeStatePayload {
+        #if os(macOS)
+        let platformStr = "macos"
+        let hostPayload = BridgeHostStatus(
+            supported: true,
+            running: host.isRunning,
+            deviceId: host.deviceId,
+            boundPort: host.boundPort == 0 ? store.hostPort : Int(host.boundPort),
+            resolution: host.captureResolution,
+            encodedFps: host.encodedFps,
+            connectedClients: host.connectedClients.count,
+            statusMessage: host.statusMessage,
+            lastError: host.errorMessage,
+            localAddresses: host.localAddresses.map { "\($0):\(store.hostPort)" }
+        )
+        let permPayload = BridgePermissions(
+            required: true,
+            screenRecording: host.hasScreenRecordingPermission,
+            accessibility: host.hasAccessibilityPermission
+        )
+        #else
+        let platformStr = "ios"
+        let hostPayload = BridgeHostStatus(
+            supported: false,
+            running: false,
+            deviceId: "",
+            boundPort: 29500,
+            resolution: "-",
+            encodedFps: 0,
+            connectedClients: 0,
+            statusMessage: "",
+            lastError: nil,
+            localAddresses: []
+        )
+        let permPayload = BridgePermissions(
+            required: false,
+            screenRecording: true,
+            accessibility: true
+        )
+        #endif
+
+        let clientStatus: BridgeClientStatus = {
+            switch client.state {
+            case .disconnected:
+                return BridgeClientStatus(connecting: false, connected: false, hostName: "", routeLabel: "", lastError: nil)
+            case .connecting:
+                return BridgeClientStatus(connecting: true, connected: false, hostName: "", routeLabel: "", lastError: nil)
+            case let .connected(info):
+                return BridgeClientStatus(
+                    connecting: false,
+                    connected: true,
+                    hostName: info.hostName,
+                    routeLabel: info.route.displayName,
+                    lastError: nil
+                )
+            case let .failed(msg):
+                return BridgeClientStatus(connecting: false, connected: false, hostName: "", routeLabel: "", lastError: msg)
+            }
+        }()
+
+        return BridgeStatePayload(
+            platform: platformStr,
+            config: BridgeConfig(
+                relayAddr: store.relayAddr,
+                token: store.token,
+                clientName: store.clientName,
+                forceRelay: store.forceRelay,
+                clientAudio: store.clientAudio,
+                swapCmdCtrl: store.swapCmdCtrl,
+                hostPort: store.hostPort,
+                hostName: store.hostName,
+                hostFps: store.hostFps,
+                hostBitrateKbps: store.hostBitrateKbps,
+                hostAudio: store.hostAudio,
+                autoStartHost: store.autoStartHost
+            ),
+            onlinePeers: client.onlinePeers.map {
+                BridgePeer(deviceId: $0.deviceId, name: $0.name, platform: $0.platform, lanAddrs: $0.lanAddrs)
+            },
+            savedDevices: store.savedDevices.map {
+                BridgeSavedDevice(
+                    id: $0.id.uuidString,
+                    name: $0.name,
+                    address: $0.address,
+                    deviceId: $0.deviceId,
+                    platform: $0.platform,
+                    token: $0.token,
+                    profile: profileWireString($0.profile)
+                )
+            },
+            isRefreshing: client.isRefreshingPeers,
+            discoveryError: client.peerDiscoveryError,
+            host: hostPayload,
+            client: clientStatus,
+            permissions: permPayload,
+            logs: store.logs
+        )
+    }
+
+    func pushStateToWeb() {
+        guard isPageLoaded, let webView else { return }
+        let payload = buildPayload()
+        guard let data = try? encoder.encode(payload),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        webView.evaluateJavaScript("window.__rcsOnState && window.__rcsOnState(\(json));")
+    }
+
+    func pushToast(_ message: String) {
+        guard isPageLoaded, let webView else { return }
+        guard let data = try? encoder.encode(message),
+              let quoted = String(data: data, encoding: .utf8)
+        else { return }
+        webView.evaluateJavaScript("window.__rcsOnToast && window.__rcsOnToast(\(quoted));")
+    }
+}
+
+// MARK: - SwiftUI WebView Host (macOS + iOS)
+
+#if os(macOS)
+struct RcsWebUIView: NSViewRepresentable {
+    @ObservedObject var client: RcsClientController
+    @ObservedObject var store: RcsAppStore
+    @ObservedObject var host: RcsHostController
+
+    func makeCoordinator() -> RcsWebUICoordinator {
+        RcsWebUICoordinator(client: client, store: store, host: host)
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(WeakScriptMessageHandler(delegate: context.coordinator), name: "rcs")
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = false
+        webView.setValue(false, forKey: "drawsBackground")
+        context.coordinator.loadBundle(in: webView)
+        return webView
+    }
+
+    func updateNSView(_ nsView: WKWebView, context: Context) {
+        // State pushed reactively via Combine coordinator
+    }
+}
+#elseif os(iOS)
+struct RcsWebUIView: UIViewRepresentable {
+    @ObservedObject var client: RcsClientController
+    @ObservedObject var store: RcsAppStore
+
+    func makeCoordinator() -> RcsWebUICoordinator {
+        RcsWebUICoordinator(client: client, store: store)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(WeakScriptMessageHandler(delegate: context.coordinator), name: "rcs")
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = false
+        webView.isOpaque = true
+        webView.backgroundColor = .white
+        webView.scrollView.backgroundColor = .white
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        context.coordinator.loadBundle(in: webView)
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        // State pushed reactively via Combine coordinator
+    }
+}
+#endif

@@ -8,6 +8,7 @@ import AppKit
 @main
 struct RcsApp: App {
     @StateObject private var clientController = RcsClientController()
+    @StateObject private var appStore = RcsAppStore()
     #if os(macOS)
     @StateObject private var hostController = RcsHostController()
     #endif
@@ -25,16 +26,16 @@ struct RcsApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("RCS 远程") {
             #if os(macOS)
-            ContentView(client: clientController, host: hostController)
-                .frame(minWidth: 900, minHeight: 580)
+            ContentView(client: clientController, store: appStore, host: hostController)
+                .frame(minWidth: 860, minHeight: 580)
             #else
-            ContentView(client: clientController)
+            ContentView(client: clientController, store: appStore)
             #endif
         }
         #if os(macOS)
-        .defaultSize(width: 1180, height: 740)
+        .defaultSize(width: 1020, height: 680)
         #endif
     }
 }
