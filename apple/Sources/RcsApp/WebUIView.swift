@@ -577,8 +577,9 @@ struct RcsWebUIView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = false
         webView.isOpaque = true
-        webView.backgroundColor = .white
-        webView.scrollView.backgroundColor = .white
+        let shellColor = UIColor(red: 223 / 255, green: 229 / 255, blue: 245 / 255, alpha: 1)
+        webView.backgroundColor = shellColor
+        webView.scrollView.backgroundColor = shellColor
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never

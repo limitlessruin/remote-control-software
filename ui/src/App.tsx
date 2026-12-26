@@ -1,30 +1,29 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Copy,
   FileText,
   Gamepad2,
-  Globe,
   Laptop,
   LayoutGrid,
   Link2,
   Monitor,
-  Play,
   Plus,
   RefreshCw,
   Settings,
+  SlidersHorizontal,
   Smartphone,
   Star,
   Tablet,
-  Users,
+  Trash2,
+  Type,
   X,
+  Zap,
 } from "lucide-react";
 import brandLogoUrl from "./assets/icon_64.png";
-import heroBannerUrl from "./assets/hero_banner.jpg";
 import { DEFAULT_STATE, sendNativeAction } from "./bridge";
+import { Wallpaper, paletteFor } from "./Wallpaper";
 import type {
   RcsAppState,
   SavedDevice,
@@ -64,11 +63,48 @@ function PlatformIcon({
   return <LayoutGrid size={size} />;
 }
 
+const PROFILES: {
+  value: StreamProfile;
+  label: string;
+  hint: string;
+  Icon: typeof Monitor;
+}[] = [
+  { value: "office", label: "办公清晰", hint: "60 FPS，8 Mbps", Icon: Type },
+  { value: "balanced", label: "均衡", hint: "60 FPS，12 Mbps", Icon: SlidersHorizontal },
+  { value: "gaming", label: "游戏高刷", hint: "120 FPS，20 Mbps", Icon: Gamepad2 },
+];
+
+/** 壁纸种子：优先用设备号，保证在线/收藏两种来源看到同一张 */
+function seedOf(dev: {
+  deviceId?: string | null;
+  directAddr?: string | null;
+  name: string;
+}): string {
+  return dev.deviceId || dev.directAddr || dev.name;
+}
+
+function DeviceTile({
+  seed,
+  platform,
+  online,
+}: {
+  seed: string;
+  platform: string;
+  online: boolean;
+}) {
+  return (
+    <span
+      className={`device-tile ${online ? "" : "offline"}`}
+      style={online ? { background: paletteFor(seed).base } : undefined}
+    >
+      <PlatformIcon platform={platform} size={14} />
+    </span>
+  );
+}
+
 export function App() {
   const [state, setState] = useState<RcsAppState>(DEFAULT_STATE);
   const [nav, setNav] = useState<NavView>({ kind: "allDevices" });
-  const [myDevicesExpanded, setMyDevicesExpanded] = useState(true);
-  const [assistExpanded, setAssistExpanded] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -206,13 +242,6 @@ export function App() {
     }
   }, [nav.kind, state.logs.length]);
 
-  const activeDevice: UnifiedDevice | null = useMemo(() => {
-    if (nav.kind === "device") {
-      return devices.find((d) => d.key === nav.key) ?? null;
-    }
-    return devices.find((d) => d.online) ?? devices[0] ?? null;
-  }, [devices, nav]);
-
   const connectUnified = (
     dev: UnifiedDevice,
     profileOverride?: StreamProfile
@@ -277,133 +306,62 @@ export function App() {
     return "局域网 / IP 直连";
   };
 
-  const renderHeroCard = (dev: UnifiedDevice) => {
-    const connecting = state.client.connecting;
-    return (
-      <div className="hero-card">
-        <div
-          className="hero-banner-wrap"
-          onClick={() => {
-            if (!connecting) connectUnified(dev);
-          }}
-        >
-          <img
-            src={heroBannerUrl}
-            alt="远程桌面预览"
-            className={`hero-banner-img ${dev.online ? "" : "offline"}`}
-          />
-          <div className="hero-scrim" />
-          <div className="hero-route-badge">{routeBadgeFor(dev)}</div>
-          <button
-            type="button"
-            className={`hero-cta ${connecting ? "connecting" : ""}`}
-            disabled={connecting}
-          >
-            <Play size={14} fill="currentColor" />
-            <span>
-              {connecting
-                ? "正在建立连接..."
-                : dev.online
-                  ? "立即远程控制"
-                  : "尝试发起连接"}
-            </span>
-          </button>
-        </div>
-
-        <div className="hero-actions">
-          <button
-            type="button"
-            className="hero-action-btn"
-            disabled={connecting}
-            onClick={() => connectUnified(dev, "gaming")}
-          >
-            <Gamepad2 size={15} />
-            <span>游戏高刷</span>
-          </button>
-          <button
-            type="button"
-            className="hero-action-btn"
-            disabled={connecting}
-            onClick={() => connectUnified(dev, "office")}
-          >
-            <Monitor size={15} />
-            <span>办公清晰</span>
-          </button>
-          <button
-            type="button"
-            className={`hero-action-btn ${state.config.forceRelay ? "highlight" : ""}`}
-            onClick={() => {
-              const next = !state.config.forceRelay;
-              updateConfig({ forceRelay: next });
-              showToast(
-                next
-                  ? "已切换为强制公网加密中继"
-                  : "已切换为智能 P2P 优先 + 自动中继"
-              );
-            }}
-          >
-            <Globe size={15} />
-            <span>{state.config.forceRelay ? "中继已强制" : "智能P2P"}</span>
-          </button>
-          <button
-            type="button"
-            className="hero-action-btn"
-            onClick={() =>
-              copyWithToast(dev.deviceId || dev.directAddr || dev.name)
-            }
-          >
-            <Copy size={14} />
-            <span>复制标识</span>
-          </button>
-        </div>
-      </div>
-    );
+  const setForceRelay = (next: boolean) => {
+    updateConfig({ forceRelay: next });
+    showToast(next ? "已强制走公网加密中继" : "已改为优先 P2P，失败自动中继");
   };
 
+  const refreshPeers = () => {
+    sendNativeAction({ type: "refreshPeers", silent: false });
+    showToast("正在同步公网在线设备...");
+  };
+
+  const renderConnectionError = () =>
+    state.client.lastError && (
+      <div className="status-banner error">
+        <AlertTriangle size={14} />
+        <span>连接失败: {state.client.lastError}</span>
+      </div>
+    );
+
   const renderDeviceDetail = (dev: UnifiedDevice) => {
-    const meta = dev.deviceId
-      ? `${platformName(dev.platform)} · 设备号 ${dev.deviceId}`
-      : dev.directAddr
-        ? `${platformName(dev.platform)} · ${dev.directAddr}`
-        : platformName(dev.platform);
-
+    const connecting = state.client.connecting;
+    const ident = dev.deviceId || dev.directAddr || dev.name;
     return (
-      <div className="content-limit">
-        <div className="device-header">
-          <div className="device-header-left">
-            <span className={`status-pill ${dev.online ? "online" : "offline"}`}>
-              {dev.online ? "在线" : "离线"}
-            </span>
-            <h1 className="device-title">{dev.name}</h1>
+      <div className="device-view">
+        <section className={`hero ${dev.online ? "" : "offline"}`}>
+          <Wallpaper seed={seedOf(dev)} platform={dev.platform} />
+          <span className="hero-status">
+            <span className={`dot ${dev.online ? "online" : "offline"}`} />
+            {dev.online ? "在线" : "离线"}
+          </span>
+          <div className="hero-foot">
+            <div className="hero-text">
+              <h1 className="hero-name">{dev.name}</h1>
+              <div className="hero-meta selectable">
+                {platformName(dev.platform)}
+                {ident !== dev.name && ` · ${ident}`}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-bolt"
+              disabled={connecting}
+              onClick={() => connectUnified(dev)}
+            >
+              <Zap size={17} fill="currentColor" strokeWidth={1.5} />
+              <span>
+                {connecting
+                  ? "正在连接..."
+                  : dev.online
+                    ? "远程控制"
+                    : "尝试连接"}
+              </span>
+            </button>
           </div>
-          <div className="device-header-right">
-            <span className="device-meta">{meta}</span>
-            {dev.savedId && (
-              <button
-                type="button"
-                className="btn-secondary sm"
-                onClick={() => {
-                  sendNativeAction({
-                    type: "removeSavedDevice",
-                    payload: { id: dev.savedId! },
-                  });
-                  setNav({ kind: "allDevices" });
-                }}
-              >
-                移除
-              </button>
-            )}
-          </div>
-        </div>
+        </section>
 
-        {renderHeroCard(dev)}
-
-        {state.client.lastError && (
-          <div className="status-banner error">
-            <AlertTriangle size={14} />
-            <span>连接失败: {state.client.lastError}</span>
-          </div>
-        )}
+        {renderConnectionError()}
         {state.client.connected && (
           <div className="status-banner ok">
             <span className="dot online" />
@@ -414,60 +372,67 @@ export function App() {
           </div>
         )}
 
-        <div className="section-label">快速启动</div>
-        <div className="quick-grid">
-          {state.host.supported && (
-            <div className="card compact quick-host-card">
-              <div>
-                <div className="quick-host-title">本机被控服务</div>
-                <div className="quick-host-id selectable">
-                  设备号: {state.host.deviceId}
-                </div>
-                {state.host.running ? (
-                  <div className="quick-host-sub ok">
-                    运行中 · 端口 :{state.host.boundPort} · 已连入{" "}
-                    {state.host.connectedClients} 台
-                  </div>
-                ) : state.permissions.required &&
-                  (!state.permissions.screenRecording ||
-                    !state.permissions.accessibility) ? (
-                  <div className="quick-host-sub warn">
-                    未开启 · 请确认已授权屏幕录制与辅助功能
-                  </div>
-                ) : (
-                  <div className="quick-host-sub">
-                    未开启 · 开启后手机/电脑可随时连本机
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                className={`btn-primary sm ${state.host.running ? "danger" : ""}`}
-                onClick={() => sendNativeAction({ type: "toggleHost" })}
-              >
-                {state.host.running ? "停止" : "开启"}
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="add-dashed-card"
-            onClick={openAddModal}
-          >
-            <span className="add-dashed-circle">
-              <Plus size={18} />
-            </span>
-            <span>添加设备</span>
-          </button>
+        <div className="mode-grid">
+          {PROFILES.map(({ value, label, hint, Icon }) => (
+            <button
+              key={value}
+              type="button"
+              className="mode-btn"
+              disabled={connecting}
+              title={`以「${label}」模式连接`}
+              onClick={() => connectUnified(dev, value)}
+            >
+              <Icon size={18} />
+              <span className="mode-text">
+                <span className="mode-label">
+                  {label}
+                  {dev.profile === value && (
+                    <span className="mode-default">默认</span>
+                  )}
+                </span>
+                <span className="mode-hint">{hint}</span>
+              </span>
+            </button>
+          ))}
         </div>
 
-        {state.host.lastError && (
-          <div className="status-banner error">
-            <AlertTriangle size={14} />
-            <span>本机被控错误: {state.host.lastError}</span>
-          </div>
-        )}
+        <div className="device-strip">
+          <span className="strip-route">{routeBadgeFor(dev)}</span>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={state.config.forceRelay}
+              onChange={(e) => setForceRelay(e.target.checked)}
+            />
+            <span>强制中继</span>
+          </label>
+          <button
+            type="button"
+            className="icon-btn"
+            title="复制设备标识"
+            aria-label="复制设备标识"
+            onClick={() => copyWithToast(ident)}
+          >
+            <Copy size={15} />
+          </button>
+          {dev.savedId && (
+            <button
+              type="button"
+              className="icon-btn danger"
+              title="从收藏中移除"
+              aria-label="从收藏中移除"
+              onClick={() => {
+                sendNativeAction({
+                  type: "removeSavedDevice",
+                  payload: { id: dev.savedId! },
+                });
+                setNav({ kind: "allDevices" });
+              }}
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
+        </div>
       </div>
     );
   };
@@ -475,42 +440,19 @@ export function App() {
   const renderAllDevices = () => {
     const onlineCount = devices.filter((d) => d.online).length;
     return (
-      <div className="content-limit">
-        {/* Mobile featured hero preview card */}
-        {activeDevice && (
-          <div className="mobile-only" style={{ flexDirection: "column", marginBottom: 18 }}>
-            <div className="device-header" style={{ marginBottom: 10 }}>
-              <div className="device-header-left">
-                <span
-                  className={`status-pill ${activeDevice.online ? "online" : "offline"}`}
-                >
-                  {activeDevice.online ? "在线" : "离线"}
-                </span>
-                <h2 className="device-title" style={{ fontSize: 19 }}>
-                  {activeDevice.name}
-                </h2>
-              </div>
-            </div>
-            {renderHeroCard(activeDevice)}
-          </div>
-        )}
-
+      <div>
         <div className="page-header">
-          <h1 className="page-title">全部设备</h1>
-          <button
-            type="button"
-            className="btn-primary sm"
-            onClick={openAddModal}
-          >
+          <div>
+            <h1 className="page-title">全部设备</h1>
+            <p className="page-subtitle">
+              {onlineCount} 台在线，共 {devices.length} 台
+            </p>
+          </div>
+          <button type="button" className="btn-primary" onClick={openAddModal}>
             <Plus size={15} />
             <span>添加设备</span>
           </button>
         </div>
-
-        <p className="page-subtitle">
-          当前公网服务器: {state.config.relayAddr || "未配置"} · 在线{" "}
-          {onlineCount} 台 / 共 {devices.length} 台
-        </p>
 
         {state.discoveryError && (
           <div className="warn-box">
@@ -518,71 +460,53 @@ export function App() {
             <span>同步公网在线设备失败: {state.discoveryError}</span>
           </div>
         )}
+        {renderConnectionError()}
 
         {devices.length === 0 ? (
           <div className="card empty-card">
-            <Monitor size={32} color="#949ca9" />
-            <div className="empty-card-title">暂无在线或已保存设备</div>
+            <Monitor size={30} />
+            <div className="empty-card-title">还没有设备</div>
             <p className="empty-card-sub">
-              在其他设备开启 RCS 被控端，或点击右上角「添加设备」手动保存。
+              在另一台电脑上打开 RCS 并开启被控，它会自动出现在这里。
             </p>
           </div>
         ) : (
-          <div className="device-list">
-            {devices.map((dev) => {
-              const sub = dev.deviceId
-                ? `设备号: ${dev.deviceId}`
-                : dev.directAddr || "";
-              const isSelectedMobile = activeDevice?.key === dev.key;
-              return (
-                <div
-                  key={dev.key}
-                  className={`device-row-card ${isSelectedMobile ? "selected-mobile" : ""}`}
+          <div className="device-grid">
+            {devices.map((dev) => (
+              <div
+                key={dev.key}
+                className={`device-card ${dev.online ? "" : "offline"}`}
+              >
+                <button
+                  type="button"
+                  className="device-card-open"
                   onClick={() => setNav({ kind: "device", key: dev.key })}
                 >
-                  <span
-                    className={`icon-badge lg ${dev.online ? "" : "offline"}`}
-                  >
-                    <PlatformIcon platform={dev.platform} size={18} />
+                  <span className="device-card-screen">
+                    <Wallpaper seed={seedOf(dev)} platform={dev.platform} />
                   </span>
-                  <div className="device-row-info">
-                    <div className="device-row-title-line">
-                      <span className="device-row-name">{dev.name}</span>
-                      <span
-                        className={`status-pill compact ${dev.online ? "online" : "offline"}`}
-                      >
-                        {dev.online ? "在线" : "离线"}
-                      </span>
-                    </div>
-                    <div className="device-row-sub">
-                      {platformName(dev.platform)} · {sub}
-                    </div>
-                  </div>
-                  <div className="device-row-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary sm desktop-only"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setNav({ kind: "device", key: dev.key });
-                      }}
-                    >
-                      详情
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary sm"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        connectUnified(dev);
-                      }}
-                    >
-                      远控
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+                  <span className="device-card-name">
+                    <span
+                      className={`dot ${dev.online ? "online" : "offline"}`}
+                    />
+                    <span className="ellipsis">{dev.name}</span>
+                  </span>
+                  <span className="device-card-sub ellipsis">
+                    {dev.deviceId || dev.directAddr || platformName(dev.platform)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="device-card-connect"
+                  title={`连接 ${dev.name}`}
+                  aria-label={`连接 ${dev.name}`}
+                  disabled={state.client.connecting}
+                  onClick={() => connectUnified(dev)}
+                >
+                  <Zap size={16} fill="currentColor" strokeWidth={1.5} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -590,11 +514,11 @@ export function App() {
   };
 
   const renderAssist = () => (
-    <div className="content-limit-sm stack-14">
+    <div className="stack-14">
       <div>
         <h1 className="page-title">远程协助</h1>
         <p className="page-subtitle" style={{ marginBottom: 0 }}>
-          通过 9 位设备号跨公网直连或中继协助他人，无需 Tailscale
+          用 9 位设备号跨公网连接，不需要额外组网
         </p>
       </div>
 
@@ -602,10 +526,15 @@ export function App() {
         <div className="card">
           <div className="assist-id-top">
             <div>
-              <div className="form-label">本机识别码（让别人连我）</div>
+              <div className="form-label">本机设备号</div>
               <div className="assist-id-line">
                 <span className="assist-id-value selectable">
-                  {state.host.deviceId}
+                  {state.host.deviceId.split("-").map((part, i) => (
+                    <span key={i} className="id-group">
+                      {i > 0 && <span className="id-sep">-</span>}
+                      {part}
+                    </span>
+                  ))}
                 </span>
                 <button
                   type="button"
@@ -627,8 +556,7 @@ export function App() {
 
             <button
               type="button"
-              className={`btn-primary ${state.host.running ? "danger" : "success"}`}
-              style={{ minWidth: 108, height: 40 }}
+              className={state.host.running ? "btn-secondary" : "btn-primary"}
               onClick={() => sendNativeAction({ type: "toggleHost" })}
             >
               {state.host.running ? "停止被控" : "开启被控"}
@@ -690,7 +618,7 @@ export function App() {
         <h2 className="card-title">控制远程设备</h2>
         <div className="form-grid">
           <div className="form-row narrow-label">
-            <span className="form-label">对方设备号:</span>
+            <span className="form-label">对方设备号</span>
             <input
               className="text-input mono"
               placeholder="输入 9 位设备号，如 482-915-307"
@@ -699,7 +627,7 @@ export function App() {
             />
           </div>
           <div className="form-row narrow-label">
-            <span className="form-label">连接密码:</span>
+            <span className="form-label">连接密码</span>
             <input
               className="text-input"
               type="password"
@@ -709,20 +637,14 @@ export function App() {
             />
           </div>
           <div className="form-row narrow-label">
-            <span className="form-label">串流模式:</span>
+            <span className="form-label">串流模式</span>
             <div className="chip-group">
-              {(
-                [
-                  ["office", "办公清晰"],
-                  ["balanced", "均衡"],
-                  ["gaming", "游戏高刷"],
-                ] as [StreamProfile, string][]
-              ).map(([val, label]) => (
+              {PROFILES.map(({ value, label }) => (
                 <button
-                  key={val}
+                  key={value}
                   type="button"
-                  className={`chip-btn ${assistProfile === val ? "active" : ""}`}
-                  onClick={() => setAssistProfile(val)}
+                  className={`chip-btn ${assistProfile === value ? "active" : ""}`}
+                  onClick={() => setAssistProfile(value)}
                 >
                   {label}
                 </button>
@@ -742,7 +664,7 @@ export function App() {
           <div style={{ marginTop: 4 }}>
             <button
               type="button"
-              className="btn-primary"
+              className="btn-bolt"
               disabled={state.client.connecting || !assistDeviceId.trim()}
               onClick={() => {
                 if (!state.config.relayAddr.trim()) {
@@ -761,7 +683,7 @@ export function App() {
                 });
               }}
             >
-              {state.client.connecting ? "正在连接..." : "立即发起远程协助"}
+              {state.client.connecting ? "正在连接..." : "开始协助"}
             </button>
           </div>
         </div>
@@ -778,7 +700,7 @@ export function App() {
           />
           <button
             type="button"
-            className="btn-primary sm"
+            className="btn-primary"
             disabled={state.client.connecting || !directAddr.trim()}
             onClick={() =>
               sendNativeAction({
@@ -798,17 +720,12 @@ export function App() {
         </div>
       </div>
 
-      {state.client.lastError && (
-        <div className="status-banner error">
-          <AlertTriangle size={14} />
-          <span>连接失败: {state.client.lastError}</span>
-        </div>
-      )}
+      {renderConnectionError()}
     </div>
   );
 
   const renderFavorites = () => (
-    <div className="content-limit">
+    <div>
       <div className="page-header">
         <h1 className="page-title">收藏设备</h1>
         <button
@@ -823,10 +740,10 @@ export function App() {
 
       {state.savedDevices.length === 0 ? (
         <div className="card empty-card">
-          <Star size={30} color="#949ca9" />
+          <Star size={30} />
           <div className="empty-card-title">还没有收藏设备</div>
           <p className="empty-card-sub">
-            点击右上角「新增收藏」，保存常用电脑的 9 位设备号或局域网 IP。
+            把常用电脑的设备号或局域网 IP 存下来，下次一键连接。
           </p>
         </div>
       ) : (
@@ -840,8 +757,11 @@ export function App() {
                   : `直连 ${sd.address}`;
             return (
               <div key={sd.id} className="device-row-card">
-                <span className="icon-badge lg">
-                  <PlatformIcon platform={sd.platform} size={17} />
+                <span className="device-row-thumb">
+                  <Wallpaper
+                    seed={seedOf({ ...sd, directAddr: sd.address })}
+                    platform={sd.platform}
+                  />
                 </span>
                 <div className="device-row-info">
                   <div className="device-row-name">{sd.name}</div>
@@ -889,14 +809,14 @@ export function App() {
   );
 
   const renderSettings = () => (
-    <div className="content-limit-sm stack-14">
+    <div className="stack-14">
       <h1 className="page-title">设置</h1>
 
       <div className="card">
         <h2 className="card-title">网络与公网穿透</h2>
         <div className="form-grid">
           <div className="form-row">
-            <span className="form-label">公网信令/中继服务器:</span>
+            <span className="form-label">公网信令/中继服务器</span>
             <input
               className="text-input mono"
               placeholder="1.13.141.84:29600"
@@ -905,7 +825,7 @@ export function App() {
             />
           </div>
           <div className="form-row">
-            <span className="form-label">共享连接密码 (Token):</span>
+            <span className="form-label">共享连接密码 (Token)</span>
             <input
               className="text-input"
               value={state.config.token}
@@ -913,7 +833,7 @@ export function App() {
             />
           </div>
           <div className="form-row">
-            <span className="form-label">本机客户端名称:</span>
+            <span className="form-label">本机客户端名称</span>
             <input
               className="text-input"
               value={state.config.clientName}
@@ -923,7 +843,7 @@ export function App() {
           {state.host.supported && (
             <>
               <div className="form-row">
-                <span className="form-label">本地 QUIC 端口 (UDP):</span>
+                <span className="form-label">本地 QUIC 端口 (UDP)</span>
                 <input
                   className="text-input mono"
                   style={{ maxWidth: 140 }}
@@ -940,7 +860,7 @@ export function App() {
               </div>
               {state.platform === "macos" && (
                 <div className="form-row">
-                  <span className="form-label">本机被控显示名称:</span>
+                  <span className="form-label">本机被控显示名称</span>
                   <input
                     className="text-input"
                     disabled={state.host.running}
@@ -960,7 +880,7 @@ export function App() {
           {state.host.supported && (
             <>
               <div className="form-row">
-                <span className="form-label">被控目标帧率:</span>
+                <span className="form-label">被控目标帧率</span>
                 <div className="chip-group">
                   {[30, 60, 90, 120].map((fps) => (
                     <button
@@ -976,7 +896,7 @@ export function App() {
                 </div>
               </div>
               <div className="form-row">
-                <span className="form-label">被控视频码率:</span>
+                <span className="form-label">被控视频码率</span>
                 <div className="slider-row">
                   <input
                     type="range"
@@ -995,7 +915,7 @@ export function App() {
                 </div>
               </div>
               <div className="form-row">
-                <span className="form-label">被控音频采集:</span>
+                <span className="form-label">被控音频采集</span>
                 <label className="check-row">
                   <input
                     type="checkbox"
@@ -1012,7 +932,7 @@ export function App() {
           )}
 
           <div className="form-row">
-            <span className="form-label">主控远程声音:</span>
+            <span className="form-label">主控远程声音</span>
             <label className="check-row">
               <input
                 type="checkbox"
@@ -1027,7 +947,7 @@ export function App() {
 
           {state.platform !== "windows" && (
             <div className="form-row">
-              <span className="form-label">键盘映射:</span>
+              <span className="form-label">键盘映射</span>
               <label className="check-row">
                 <input
                   type="checkbox"
@@ -1043,7 +963,7 @@ export function App() {
 
           {state.host.supported && (
             <div className="form-row">
-              <span className="form-label">启动行为:</span>
+              <span className="form-label">启动行为</span>
               <label className="check-row">
                 <input
                   type="checkbox"
@@ -1151,7 +1071,7 @@ export function App() {
       </div>
       <div className="terminal-box selectable">
         {state.logs.length === 0 ? (
-          <div style={{ color: "#6b7280" }}>暂无日志</div>
+          <div className="terminal-empty">暂无日志</div>
         ) : (
           state.logs.map((line, i) => <div key={i}>{line}</div>)
         )}
@@ -1179,179 +1099,154 @@ export function App() {
     }
   };
 
+  const permissionMissing =
+    state.permissions.required &&
+    (!state.permissions.screenRecording || !state.permissions.accessibility);
+
+  const navRow = (
+    kind: "allDevices" | "assist" | "favorites" | "settings" | "logs",
+    label: string,
+    Icon: typeof Monitor
+  ) => (
+    <button
+      type="button"
+      className={`sidebar-row ${nav.kind === kind ? "selected" : ""}`}
+      onClick={() => setNav({ kind })}
+    >
+      <Icon size={16} />
+      <span className="ellipsis">{label}</span>
+    </button>
+  );
+
   return (
     <div className="app-shell">
-      {/* Top Bar */}
+      {/* 手机端顶栏；桌面端品牌与操作都在侧栏 */}
       <header className="topbar">
-        <div className="topbar-brand">
-          <img src={brandLogoUrl} alt="RCS" className="brand-logo" />
-          <span className="brand-title">RCS 远程</span>
+        <div className="brand">
+          <img src={brandLogoUrl} alt="" className="brand-logo" />
+          <span>RCS 远程</span>
         </div>
-
-        <div className="topbar-actions">
-          {state.host.supported && (
-            <button
-              type="button"
-              className={`host-pill desktop-only ${state.host.running ? "running" : "stopped"}`}
-              onClick={() => sendNativeAction({ type: "toggleHost" })}
-            >
-              <span
-                className={`dot ${state.host.running ? "online" : "offline"}`}
-              />
-              <span>
-                {state.host.running
-                  ? "本机被控运行中（点击停止）"
-                  : "开启本机被控"}
-              </span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            className="topbar-btn"
-            disabled={state.isRefreshing}
-            onClick={() => {
-              sendNativeAction({ type: "refreshPeers", silent: false });
-              showToast("正在同步公网在线设备...");
-            }}
-          >
-            <RefreshCw
-              size={13}
-              className={state.isRefreshing ? "spin" : ""}
-            />
-            <span>{state.isRefreshing ? "刷新中..." : "刷新"}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`topbar-ghost-btn desktop-only ${nav.kind === "logs" ? "active" : ""}`}
-            onClick={() => setNav({ kind: "logs" })}
-          >
-            日志
-          </button>
-        </div>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="刷新设备"
+          disabled={state.isRefreshing}
+          onClick={refreshPeers}
+        >
+          <RefreshCw size={17} className={state.isRefreshing ? "spin" : ""} />
+        </button>
       </header>
 
-      {/* Main Workspace */}
       <div className="app-body">
-        {/* Desktop Sidebar */}
         <aside className="sidebar">
-          <div className="sidebar-scroll">
-            <button
-              type="button"
-              className="sidebar-section-header"
-              onClick={() => setMyDevicesExpanded((v) => !v)}
-            >
-              <span className="sidebar-section-left">
-                <Monitor size={14} color="#6b7280" />
-                <span>我的设备</span>
-              </span>
-              {myDevicesExpanded ? (
-                <ChevronUp size={14} color="#949ca9" />
-              ) : (
-                <ChevronDown size={14} color="#949ca9" />
-              )}
-            </button>
-
-            {myDevicesExpanded && (
-              <div className="sidebar-list">
-                {devices.map((dev) => {
-                  const selected =
-                    nav.kind === "device" && nav.key === dev.key;
-                  return (
-                    <button
-                      key={dev.key}
-                      type="button"
-                      className={`sidebar-row ${selected ? "selected" : ""}`}
-                      onClick={() => setNav({ kind: "device", key: dev.key })}
-                    >
-                      <span className="sidebar-dot-slot">
-                        {dev.online && <span className="dot online" />}
-                      </span>
-                      <span
-                        className={`icon-badge ${dev.online ? "" : "offline"}`}
-                      >
-                        <PlatformIcon platform={dev.platform} size={11} />
-                      </span>
-                      <span className="sidebar-row-label">{dev.name}</span>
-                    </button>
-                  );
-                })}
-
-                <button
-                  type="button"
-                  className={`sidebar-row ${nav.kind === "allDevices" ? "selected" : ""}`}
-                  onClick={() => setNav({ kind: "allDevices" })}
-                >
-                  <span className="sidebar-dot-slot" />
-                  <span className="icon-badge">
-                    <LayoutGrid size={11} />
-                  </span>
-                  <span className="sidebar-row-label">全部设备</span>
-                </button>
-              </div>
-            )}
-
-            <div className="sidebar-spacer" />
-
-            <button
-              type="button"
-              className="sidebar-section-header"
-              onClick={() => setAssistExpanded((v) => !v)}
-            >
-              <span className="sidebar-section-left">
-                <Users size={14} color="#6b7280" />
-                <span>远程协助</span>
-              </span>
-              {assistExpanded ? (
-                <ChevronUp size={14} color="#949ca9" />
-              ) : (
-                <ChevronDown size={14} color="#949ca9" />
-              )}
-            </button>
-
-            {assistExpanded && (
-              <div className="sidebar-list">
-                <button
-                  type="button"
-                  className={`sidebar-row ${nav.kind === "assist" ? "selected" : ""}`}
-                  onClick={() => setNav({ kind: "assist" })}
-                >
-                  <span className="sidebar-dot-slot" />
-                  <span className="icon-badge">
-                    <Link2 size={11} />
-                  </span>
-                  <span className="sidebar-row-label">开始协助</span>
-                </button>
-
-                <button
-                  type="button"
-                  className={`sidebar-row ${nav.kind === "favorites" ? "selected" : ""}`}
-                  onClick={() => setNav({ kind: "favorites" })}
-                >
-                  <span className="sidebar-dot-slot" />
-                  <span className="icon-badge">
-                    <Star size={11} />
-                  </span>
-                  <span className="sidebar-row-label">收藏设备</span>
-                </button>
-              </div>
-            )}
+          <div className="brand">
+            <img src={brandLogoUrl} alt="" className="brand-logo" />
+            <span>RCS 远程</span>
           </div>
 
-          <div className="sidebar-bottom">
+          <nav className="sidebar-nav">
+            {navRow("allDevices", "全部设备", LayoutGrid)}
+            {navRow("assist", "远程协助", Link2)}
+            {navRow("favorites", "收藏设备", Star)}
+          </nav>
+
+          <div className="sidebar-heading">
+            <span>我的设备</span>
             <button
               type="button"
-              className={`sidebar-row ${nav.kind === "settings" ? "selected" : ""}`}
-              onClick={() => setNav({ kind: "settings" })}
+              className="icon-btn"
+              title="刷新"
+              aria-label="刷新设备"
+              disabled={state.isRefreshing}
+              onClick={refreshPeers}
             >
-              <span className="sidebar-dot-slot" />
-              <Settings
-                size={15}
-                color={nav.kind === "settings" ? "#2563eb" : "#6b7280"}
+              <RefreshCw
+                size={14}
+                className={state.isRefreshing ? "spin" : ""}
               />
-              <span className="sidebar-row-label">设置</span>
             </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title="添加设备"
+              aria-label="添加设备"
+              onClick={openAddModal}
+            >
+              <Plus size={16} />
+            </button>
+          </div>
+
+          <div className="sidebar-devices">
+            {devices.length === 0 && (
+              <div className="sidebar-empty">暂无设备</div>
+            )}
+            {devices.map((dev) => (
+              <button
+                key={dev.key}
+                type="button"
+                className={`sidebar-row ${nav.kind === "device" && nav.key === dev.key ? "selected" : ""}`}
+                onClick={() => setNav({ kind: "device", key: dev.key })}
+              >
+                <DeviceTile
+                  seed={seedOf(dev)}
+                  platform={dev.platform}
+                  online={dev.online}
+                />
+                <span className="ellipsis grow">{dev.name}</span>
+                {dev.online && <span className="dot online" />}
+              </button>
+            ))}
+          </div>
+
+          {state.host.supported && (
+            <div className={`host-panel ${state.host.running ? "on" : ""}`}>
+              <div className="host-panel-top">
+                <span>允许控制本机</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={state.host.running}
+                  aria-label="允许控制本机"
+                  className="switch"
+                  onClick={() => sendNativeAction({ type: "toggleHost" })}
+                />
+              </div>
+              <button
+                type="button"
+                className="host-panel-id"
+                title="复制本机设备号"
+                onClick={() =>
+                  copyWithToast(state.host.deviceId, "已复制本机设备号")
+                }
+              >
+                {state.host.deviceId}
+                <Copy size={13} />
+              </button>
+              {state.host.lastError ? (
+                <div className="host-panel-sub error" title={state.host.lastError}>
+                  {state.host.lastError}
+                </div>
+              ) : permissionMissing ? (
+                <button
+                  type="button"
+                  className="host-panel-sub warn"
+                  onClick={() => setNav({ kind: "assist" })}
+                >
+                  缺少系统权限，去处理
+                </button>
+              ) : (
+                <div className="host-panel-sub">
+                  {state.host.running
+                    ? `已连入 ${state.host.connectedClients} 台`
+                    : "开启后其他设备可连接本机"}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="sidebar-foot">
+            {navRow("settings", "设置", Settings)}
+            {navRow("logs", "日志", FileText)}
           </div>
         </aside>
 

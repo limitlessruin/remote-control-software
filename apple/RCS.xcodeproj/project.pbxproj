@@ -51,6 +51,7 @@
 		867A841055822C8A6B4355AB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F9F7679CA9D43A81706ECDC /* Security.framework */; };
 		8770BB351A9315D42F0FDBDC /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */; };
 		892235E22837B7FEBCE33072 /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0AABB0D2026E366997D6B98 /* VideoToolbox.framework */; };
+		8A3B5275747EB95BEA0DF71A /* MainWindowSizing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B14AAA89AC59B7FCF5F3FDC8 /* MainWindowSizing.swift */; };
 		8A76CA195D0D4C3C40AF1BAF /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BD0C05E81148530D37419CA /* ContentView.swift */; };
 		900A0D0C9E7577A9B9C6AECD /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 159AB8E597B698E031C135CD /* AVFoundation.framework */; };
 		93645B966D5926FEF2DC4A5E /* libRcsAppleCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 09840C39DC07F4153133D3B7 /* libRcsAppleCore.a */; };
@@ -58,6 +59,7 @@
 		994036DF104A08E8F72C965F /* index.html in Resources */ = {isa = PBXBuildFile; fileRef = 5E2EE3BD2497D75B78B0D825 /* index.html */; };
 		9F0BC09C1C85690C5ABB31E8 /* CGEventInputInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15946F99ADA330E5809BC3DF /* CGEventInputInjector.swift */; };
 		9F6A24094AB4333E0EE09D34 /* RcsClientController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AEBDA558F9C764A32FF467C /* RcsClientController.swift */; };
+		AE59DEFACC001DC91237837E /* MainWindowSizing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B14AAA89AC59B7FCF5F3FDC8 /* MainWindowSizing.swift */; };
 		AF30DEDA0A4A537AAC54B59A /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BD0C05E81148530D37419CA /* ContentView.swift */; };
 		B24BED327EE926C2B415D70B /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D6C57514F24BAFA0B92A3948 /* MetalKit.framework */; };
 		B50F6EDACECE0C675C30AB4C /* rcs_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */; };
@@ -151,6 +153,7 @@
 		946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacInputCaptureView.swift; sourceTree = "<group>"; };
 		A7075C2047CA7C84A4FA6782 /* RCSMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RCSMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AF15C4E39CCE82EE82166453 /* WebUIView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebUIView.swift; sourceTree = "<group>"; };
+		B14AAA89AC59B7FCF5F3FDC8 /* MainWindowSizing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowSizing.swift; sourceTree = "<group>"; };
 		BA98444D7906B586B09A5D2A /* H264VideoToolboxDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264VideoToolboxDecoder.swift; sourceTree = "<group>"; };
 		C39C2EE20679E54C1647E59F /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		C73E3F8704AF3C592E7F7170 /* rcs_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rcs_ffi.swift; sourceTree = "<group>"; };
@@ -276,6 +279,7 @@
 				3BD0C05E81148530D37419CA /* ContentView.swift */,
 				61F773364466540BFB1885E4 /* IOSInputCaptureView.swift */,
 				946B7D5AFF0FF1877A5A7E87 /* MacInputCaptureView.swift */,
+				B14AAA89AC59B7FCF5F3FDC8 /* MainWindowSizing.swift */,
 				612162D8A4CA62633B6F204B /* RcsApp.swift */,
 				C8AA13D0299E9C2E9CF48E57 /* RcsAppStore.swift */,
 				FDF934768FE8668B5DD3623B /* StreamSessionView.swift */,
@@ -613,6 +617,7 @@
 				AF30DEDA0A4A537AAC54B59A /* ContentView.swift in Sources */,
 				37777F9C28E75402A4A9511A /* IOSInputCaptureView.swift in Sources */,
 				FCB930AF4ED4D00CD8E1B863 /* MacInputCaptureView.swift in Sources */,
+				AE59DEFACC001DC91237837E /* MainWindowSizing.swift in Sources */,
 				347D1F6FC7B2507F70231B16 /* RcsApp.swift in Sources */,
 				D1A64BF2B489D1054C0473E6 /* RcsAppStore.swift in Sources */,
 				6C16599604F30BD98E9C1ACD /* StreamSessionView.swift in Sources */,
@@ -635,6 +640,7 @@
 				8A76CA195D0D4C3C40AF1BAF /* ContentView.swift in Sources */,
 				6435F88EDCBE1F67CD178C14 /* IOSInputCaptureView.swift in Sources */,
 				4C4F4ECACF956C9AFC69BCF7 /* MacInputCaptureView.swift in Sources */,
+				8A3B5275747EB95BEA0DF71A /* MainWindowSizing.swift in Sources */,
 				3E16ECC6494B0E839A8F5C31 /* RcsApp.swift in Sources */,
 				2526519288E95BB0079B1A88 /* RcsAppStore.swift in Sources */,
 				63B160809FB3E7C029391E56 /* StreamSessionView.swift in Sources */,

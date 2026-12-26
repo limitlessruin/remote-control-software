@@ -29,13 +29,14 @@ struct RcsApp: App {
         WindowGroup("RCS 远程") {
             #if os(macOS)
             ContentView(client: clientController, store: appStore, host: hostController)
-                .frame(minWidth: 860, minHeight: 580)
             #else
             ContentView(client: clientController, store: appStore)
             #endif
         }
         #if os(macOS)
-        .defaultSize(width: 1020, height: 680)
+        .defaultSize(MainWindowMetrics.homeSize)
+        // 窗口能否缩放由内容决定：主界面固定尺寸，串流画面可自由缩放和全屏。
+        .windowResizability(.contentSize)
         #endif
     }
 }

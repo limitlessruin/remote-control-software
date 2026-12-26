@@ -13,6 +13,12 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, WindowBuilder};
 use wry::WebViewBuilder;
 
+/// 主界面固定尺寸（逻辑像素），与 macOS 端 `MainWindowMetrics.homeSize` 保持一致。
+const HOME_WIDTH: f64 = 1000.0;
+const HOME_HEIGHT: f64 = 640.0;
+/// 为标题栏和任务栏预留的高度。
+const SCREEN_CHROME_HEIGHT: f64 = 90.0;
+
 const UI_HTML: &str = include_str!("../../../../ui/dist/index.html");
 
 #[derive(Debug)]
@@ -158,6 +164,12 @@ struct IncomingPayload {
     text: Option<String>,
 }
 
+fn home_scale(screen: LogicalSize<f64>) -> f64 {
+    (screen.width / HOME_WIDTH)
+        .min((screen.height - SCREEN_CHROME_HEIGHT) / HOME_HEIGHT)
+        .clamp(0.5, 1.0)
+}
+
 pub struct RcsApp {
     config: AppConfig,
     force_relay: bool,
@@ -175,10 +187,17 @@ impl RcsApp {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
 
+        // 主界面不可缩放、不可最大化；全屏只属于独立的串流窗口。
+        // 小屏或高 DPI 下放不下时，窗口与页面等比缩小。
+        let scale = event_loop
+            .primary_monitor()
+            .map(|m| home_scale(m.size().to_logical(m.scale_factor())))
+            .unwrap_or(1.0);
         let mut builder = WindowBuilder::new()
             .with_title("RCS 远程")
-            .with_inner_size(LogicalSize::new(1020.0, 680.0))
-            .with_min_inner_size(LogicalSize::new(860.0, 580.0));
+            .with_inner_size(LogicalSize::new(HOME_WIDTH * scale, HOME_HEIGHT * scale))
+            .with_resizable(false)
+            .with_maximizable(false);
         if let Some(icon) = load_app_icon() {
             builder = builder.with_window_icon(Some(icon));
         }
@@ -194,6 +213,9 @@ impl RcsApp {
             })
             .build(&window)
             .map_err(|e| anyhow::anyhow!("初始化 WebView2 失败（请确认已安装 Microsoft Edge WebView2 Runtime）: {e}"))?;
+        if scale < 1.0 {
+            let _ = webview.zoom(scale);
+        }
 
         let mut app = Self::new(logs, proxy.clone());
 
