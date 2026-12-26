@@ -280,6 +280,12 @@ async fn run_host_async(
             ev = server.next_event() => {
                 match ev {
                     Some(HostEvent::ClientConnected { peer_addr, client_name, profile }) => {
+                        let sender = media_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Some(jpeg)) = tokio::task::spawn_blocking(crate::wallpaper::thumbnail).await {
+                                let _ = sender.send_wallpaper(peer_addr, &jpeg).await;
+                            }
+                        });
                         let label = format!("{client_name} ({peer_addr})");
                         logs.info(format!("主控端已连接: {label}, 模式={profile:?}"));
                         if let Ok(mut st) = status.lock() {

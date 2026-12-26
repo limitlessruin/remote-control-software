@@ -806,6 +806,8 @@ public protocol RcsHostProtocol : AnyObject {
     
     func pushVideoFrame(codec: FfiMediaCodec, isKeyframe: Bool, timestampUs: UInt64, data: Data) 
     
+    func sendWallpaper(peerAddr: String, jpeg: Data)
+
     func stop() 
     
 }
@@ -932,6 +934,14 @@ open func pushVideoFrame(codec: FfiMediaCodec, isKeyframe: Bool, timestampUs: UI
 }
 }
     
+open func sendWallpaper(peerAddr: String, jpeg: Data) {try! rustCall() {
+    uniffi_rcs_ffi_fn_method_rcshost_send_wallpaper(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerAddr),
+        FfiConverterData.lower(jpeg),$0
+    )
+}
+}
+
 open func stop() {try! rustCall() {
     uniffi_rcs_ffi_fn_method_rcshost_stop(self.uniffiClonePointer(),$0
     )
@@ -2052,6 +2062,8 @@ extension RcsError: Foundation.LocalizedError {
 
 public protocol RcsClientCallback : AnyObject {
     
+    func onWallpaper(jpeg: Data)
+
     func onVideoFrame(frame: FfiVideoFrame) 
     
     func onAudioFrame(frame: FfiAudioFrame) 
@@ -2076,6 +2088,30 @@ fileprivate struct UniffiCallbackInterfaceRcsClientCallback {
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
     static var vtable: UniffiVTableCallbackInterfaceRcsClientCallback = UniffiVTableCallbackInterfaceRcsClientCallback(
+        onWallpaper: { (
+            uniffiHandle: UInt64,
+            jpeg: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceRcsClientCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onWallpaper(
+                     jpeg: try FfiConverterData.lift(jpeg)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
         onVideoFrame: { (
             uniffiHandle: UInt64,
             frame: RustBuffer,
@@ -2571,6 +2607,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_method_rcshost_push_video_frame() != 42475) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_method_rcshost_send_wallpaper() != 40052) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_method_rcshost_stop() != 50019) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2586,16 +2625,19 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay() != 63216) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_video_frame() != 26140) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_wallpaper() != 10068) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_audio_frame() != 37148) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_video_frame() != 63360) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_clipboard_text() != 25645) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_audio_frame() != 54088) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_disconnected() != 843) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_clipboard_text() != 38375) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_disconnected() != 512) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcshostcallback_on_client_connected() != 29446) {

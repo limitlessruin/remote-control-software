@@ -286,6 +286,7 @@ pub fn list_online_peers(relay_addr: String, token: String) -> Result<Vec<FfiPee
 
 #[uniffi::export(callback_interface)]
 pub trait RcsClientCallback: Send + Sync {
+    fn on_wallpaper(&self, jpeg: Vec<u8>);
     fn on_video_frame(&self, frame: FfiVideoFrame);
     fn on_audio_frame(&self, frame: FfiAudioFrame);
     fn on_clipboard_text(&self, text: String);
@@ -464,8 +465,16 @@ impl RcsClient {
 
         rt.spawn(async move {
             let mut stats_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+            let mut preview = Box::pin(session.receive_wallpaper());
+            let mut awaiting_preview = true;
             loop {
                 tokio::select! {
+                    result = &mut preview, if awaiting_preview => {
+                        awaiting_preview = false;
+                        if let Ok(jpeg) = result {
+                            callback.on_wallpaper(jpeg);
+                        }
+                    }
                     ev = session.next_event() => {
                         match ev {
                             Some(ClientEvent::VideoFrame(frame)) => {
@@ -673,6 +682,15 @@ impl RcsHost {
 
     pub fn client_count(&self) -> u32 {
         self.rt.block_on(self.media_tx.client_count()) as u32
+    }
+
+    pub fn send_wallpaper(&self, peer_addr: String, jpeg: Vec<u8>) {
+        if let Ok(peer) = peer_addr.parse() {
+            let tx = self.media_tx.clone();
+            self.rt.spawn(async move {
+                let _ = tx.send_wallpaper(peer, &jpeg).await;
+            });
+        }
     }
 
     pub fn push_video_frame(

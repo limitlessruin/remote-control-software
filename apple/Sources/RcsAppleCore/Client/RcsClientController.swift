@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreVideo
 import Foundation
+import ImageIO
 import RcsFFI
 import SwiftUI
 
@@ -8,6 +9,22 @@ import SwiftUI
 import AppKit
 #elseif os(iOS)
 import UIKit
+#endif
+
+#if os(iOS)
+public enum WallpaperCache {
+    public static var recentKeys: [String] {
+        UserDefaults.standard.stringArray(forKey: "rcs.recentKeys") ?? []
+    }
+
+    public static func url(for key: String) -> URL? {
+        guard !key.isEmpty, key.utf8.count <= 96 else { return nil }
+        let directory = URL.applicationSupportDirectory.appending(path: "Wallpapers")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let filename = key.utf8.map { String(format: "%02x", $0) }.joined()
+        return directory.appending(path: filename + ".jpg")
+    }
+}
 #endif
 
 public extension FfiConnectionRoute {
@@ -70,6 +87,19 @@ public enum RcsProfileChoice: String, CaseIterable, Identifiable {
 }
 
 private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable {
+    var wallpaperKey: String?
+
+    func onWallpaper(jpeg: Data) {
+        #if os(iOS)
+        guard let key = wallpaperKey, let url = WallpaperCache.url(for: key),
+              let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width <= 1280,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height <= 1280,
+              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else { return }
+        try? jpeg.write(to: url, options: .atomic)
+        #endif
+    }
     var onVideo: ((FfiVideoFrame) -> Void)?
     var onAudio: ((FfiAudioFrame) -> Void)?
     var onClipboard: ((String) -> Void)?
@@ -208,7 +238,8 @@ public final class RcsClientController: ObservableObject {
         serverAddr: String,
         token: String,
         clientName: String,
-        profile: RcsProfileChoice
+        profile: RcsProfileChoice,
+        wallpaperKey: String? = nil
     ) {
         disconnect()
         let trimmedAddr = serverAddr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,7 +248,7 @@ public final class RcsClientController: ObservableObject {
             return
         }
 
-        startConnection(profile: profile) { bridge in
+        startConnection(profile: profile, key: wallpaperKey ?? "addr:" + trimmedAddr) { bridge in
             try RcsClient.connect(
                 serverAddr: trimmedAddr,
                 token: token,
@@ -234,7 +265,8 @@ public final class RcsClientController: ObservableObject {
         token: String,
         clientName: String? = nil,
         profile: RcsProfileChoice,
-        forceRelay: Bool = false
+        forceRelay: Bool = false,
+        wallpaperKey: String? = nil
     ) {
         disconnect()
         let trimmedRelay = relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -251,7 +283,7 @@ public final class RcsClientController: ObservableObject {
         let trimmedName = clientName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedName = trimmedName.isEmpty ? Self.defaultClientName() : trimmedName
 
-        startConnection(profile: profile) { bridge in
+        startConnection(profile: profile, key: wallpaperKey ?? "id:" + trimmedDeviceId) { bridge in
             try RcsClient.connectViaRelay(
                 relayAddr: trimmedRelay,
                 targetDeviceId: trimmedDeviceId,
@@ -266,6 +298,7 @@ public final class RcsClientController: ObservableObject {
 
     private func startConnection(
         profile: RcsProfileChoice,
+        key: String,
         connector: @escaping @Sendable (RcsClientCallback) throws -> RcsClient
     ) {
         state = .connecting
@@ -273,6 +306,7 @@ public final class RcsClientController: ObservableObject {
         frameStore.clear()
 
         let bridge = ClientCallbackBridge()
+        bridge.wallpaperKey = key
         let decoderRef = decoder
         let audioRef = audioPlayer
 
@@ -324,6 +358,10 @@ public final class RcsClientController: ObservableObject {
                         return
                     }
                     self.client = connectedClient
+                    #if os(iOS)
+                    let recent = WallpaperCache.recentKeys.filter { $0 != key }
+                    UserDefaults.standard.set(Array(([key] + recent).prefix(20)), forKey: "rcs.recentKeys")
+                    #endif
                     self.state = .connected(info)
                     self.audioPlayer.start()
                     self.gamepadMonitor.start()

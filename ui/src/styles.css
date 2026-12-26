@@ -568,6 +568,7 @@ p {
 .hero .wallpaper {
   position: absolute;
   inset: 0;
+  object-fit: cover;
 }
 
 /* 底部压暗，保证长设备名压在亮色图形上仍可读 */

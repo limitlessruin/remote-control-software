@@ -14,6 +14,7 @@ import UIKit
 // MARK: - Wire DTOs matching ui/src/types.ts
 
 private struct BridgeStatePayload: Encodable {
+    var recentKeys: [String] = []
     let platform: String
     let config: BridgeConfig
     let onlinePeers: [BridgePeer]
@@ -93,6 +94,7 @@ private struct IncomingMessage: Decodable {
 
 private struct IncomingPayload: Decodable {
     // connect
+    let wallpaperKey: String?
     let deviceId: String?
     let directAddr: String?
     let token: String?
@@ -243,6 +245,14 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private func handle(_ action: IncomingMessage) {
         let p = action.payload
         switch action.type {
+        #if os(iOS)
+        case "getWallpaper":
+            guard let key = p?.id, let url = WallpaperCache.url(for: key),
+                  let data = try? Data(contentsOf: url),
+                  let args = try? JSONEncoder().encode([key, data.base64EncodedString()]),
+                  let json = String(data: args, encoding: .utf8) else { return }
+            webView?.evaluateJavaScript("window.__rcsOnWallpaper?.(...\(json))")
+        #endif
         case "getState":
             pushStateToWeb()
 
@@ -271,7 +281,8 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                         token: devToken,
                         clientName: store.resolvedClientName,
                         profile: profile,
-                        forceRelay: useForceRelay
+                        forceRelay: useForceRelay,
+                        wallpaperKey: p?.wallpaperKey
                     )
                     return
                 }
@@ -282,7 +293,8 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                     serverAddr: addr,
                     token: devToken,
                     clientName: store.resolvedClientName,
-                    profile: profile
+                    profile: profile,
+                    wallpaperKey: p?.wallpaperKey
                 )
             } else {
                 store.logError("缺少公网服务器或直连地址")
@@ -420,6 +432,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private func buildPayload() -> BridgeStatePayload {
         #if os(macOS)
         let platformStr = "macos"
+        let recentKeys: [String] = []
         let hostPayload = BridgeHostStatus(
             supported: true,
             running: host.isRunning,
@@ -439,6 +452,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         )
         #else
         let platformStr = "ios"
+        let recentKeys = WallpaperCache.recentKeys
         let hostPayload = BridgeHostStatus(
             supported: false,
             running: false,
@@ -478,6 +492,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         }()
 
         return BridgeStatePayload(
+            recentKeys: recentKeys,
             platform: platformStr,
             config: BridgeConfig(
                 relayAddr: store.relayAddr,
