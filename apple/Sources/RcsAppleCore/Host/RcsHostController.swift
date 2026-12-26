@@ -2,6 +2,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ImageIO
 import RcsFFI
 import SwiftUI
 
@@ -74,6 +75,35 @@ public final class RcsHostController: ObservableObject {
     private var encodedFrameCount: UInt64 = 0
     private var lastFpsTick: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var statsTimer: Timer?
+
+    private func sendWallpaper(to peer: String) {
+        guard let screen = NSScreen.screens.first,
+              let url = NSWorkspace.shared.desktopImageURL(for: screen),
+              url.isFileURL, let host else { return }
+        Task {
+            let jpeg = await Task.detached(priority: .utility) { () -> Data? in
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 1280
+                ]
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                else { return nil }
+                let data = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(
+                    data as CFMutableData, "public.jpeg" as CFString, 1, nil
+                ) else { return nil }
+                let quality = [kCGImageDestinationLossyCompressionQuality: 0.76]
+                CGImageDestinationAddImage(destination, image, quality as CFDictionary)
+                guard CGImageDestinationFinalize(destination) else { return nil }
+                return data as Data
+            }.value
+            if let jpeg, self.host === host {
+                host.sendWallpaper(peerAddr: peer, jpeg: jpeg)
+            }
+        }
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.deviceId = Self.loadOrGenerateDeviceId(defaults: defaults)
@@ -150,6 +180,7 @@ public final class RcsHostController: ObservableObject {
                     enc.forceNextKeyframe()
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        self.sendWallpaper(to: peerAddr)
                         self.connectedClients.removeAll { $0.peerAddr == peerAddr }
                         self.connectedClients.append(
                             ConnectedClientPeer(peerAddr: peerAddr, clientName: clientName, profile: profile)

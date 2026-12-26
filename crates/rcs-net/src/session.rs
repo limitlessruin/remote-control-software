@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -116,6 +117,22 @@ pub struct HostMediaSender {
 }
 
 impl HostMediaSender {
+    // A separate stream keeps optional previews out of the control protocol.
+    pub async fn send_wallpaper(&self, peer: SocketAddr, jpeg: &[u8]) -> Result<()> {
+        if jpeg.is_empty() || jpeg.len() > MAX_WALLPAPER_BYTES {
+            return Err(anyhow!("invalid wallpaper size"));
+        }
+        let conn = self.clients.read().await.iter()
+            .find(|client| client.conn.remote_address() == peer)
+            .map(|client| client.conn.clone())
+            .context("wallpaper recipient disconnected")?;
+        let mut stream = conn.open_uni().await?;
+        stream.write_all(b"RCS-WP1").await?;
+        stream.write_all(jpeg).await?;
+        stream.finish()?;
+        Ok(())
+    }
+
     pub async fn client_count(&self) -> usize {
         self.clients.read().await.len()
     }
@@ -436,6 +453,19 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    pub fn receive_wallpaper(&self) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send + 'static {
+        let conn = self.conn.clone();
+        async move {
+            let mut stream = conn.accept_uni().await?;
+            let mut header = [0; 7];
+            stream.read_exact(&mut header).await?;
+            if &header != b"RCS-WP1" {
+                return Err(anyhow!("unknown preview format"));
+            }
+            Ok(stream.read_to_end(MAX_WALLPAPER_BYTES).await?)
+        }
+    }
+
     /// Connects directly to a known host `SocketAddr` (LAN / Tailscale / Port-forwarded public IP).
     pub async fn connect(
         server_addr: SocketAddr,
@@ -931,6 +961,12 @@ mod tests {
             }
         }
         assert!(got_input);
+
+        let peer = media_tx.clients.read().await[0].conn.remote_address();
+        media_tx.send_wallpaper(peer, b"preview").await.unwrap();
+        let preview = tokio::time::timeout(Duration::from_secs(2), client.receive_wallpaper())
+            .await.unwrap().unwrap();
+        assert_eq!(preview, b"preview");
 
         let fake_h264 = vec![0x67u8; 4500];
         media_tx

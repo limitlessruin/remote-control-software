@@ -279,6 +279,13 @@ typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod3)(uint64_t, RustBu
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD4
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD4
+typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod4)(uint64_t, RustBuffer, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_HOST_CALLBACK_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_HOST_CALLBACK_METHOD0
 typedef void (*UniffiCallbackInterfaceRcsHostCallbackMethod0)(uint64_t, RustBuffer, RustBuffer, RustBuffer, void* _Nonnull, 
@@ -317,10 +324,11 @@ typedef void (*UniffiCallbackInterfaceRcsHostCallbackMethod4)(uint64_t, RustBuff
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK
 typedef struct UniffiVTableCallbackInterfaceRcsClientCallback {
-    UniffiCallbackInterfaceRcsClientCallbackMethod0 _Nonnull onVideoFrame;
-    UniffiCallbackInterfaceRcsClientCallbackMethod1 _Nonnull onAudioFrame;
-    UniffiCallbackInterfaceRcsClientCallbackMethod2 _Nonnull onClipboardText;
-    UniffiCallbackInterfaceRcsClientCallbackMethod3 _Nonnull onDisconnected;
+    UniffiCallbackInterfaceRcsClientCallbackMethod0 _Nonnull onWallpaper;
+    UniffiCallbackInterfaceRcsClientCallbackMethod1 _Nonnull onVideoFrame;
+    UniffiCallbackInterfaceRcsClientCallbackMethod2 _Nonnull onAudioFrame;
+    UniffiCallbackInterfaceRcsClientCallbackMethod3 _Nonnull onClipboardText;
+    UniffiCallbackInterfaceRcsClientCallbackMethod4 _Nonnull onDisconnected;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceRcsClientCallback;
 
@@ -435,6 +443,11 @@ void uniffi_rcs_ffi_fn_method_rcshost_push_audio_frame(void*_Nonnull ptr, RustBu
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_PUSH_VIDEO_FRAME
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_PUSH_VIDEO_FRAME
 void uniffi_rcs_ffi_fn_method_rcshost_push_video_frame(void*_Nonnull ptr, RustBuffer codec, int8_t is_keyframe, uint64_t timestamp_us, RustBuffer data, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_SEND_WALLPAPER
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_SEND_WALLPAPER
+void uniffi_rcs_ffi_fn_method_rcshost_send_wallpaper(void*_Nonnull ptr, RustBuffer peer_addr, RustBuffer jpeg, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_STOP
@@ -815,6 +828,12 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcshost_push_video_frame(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_SEND_WALLPAPER
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_SEND_WALLPAPER
+uint16_t uniffi_rcs_ffi_checksum_method_rcshost_send_wallpaper(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_STOP
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_STOP
 uint16_t uniffi_rcs_ffi_checksum_method_rcshost_stop(void
@@ -843,6 +862,12 @@ uint16_t uniffi_rcs_ffi_checksum_constructor_rcshost_start(void
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_RCSHOST_START_WITH_RELAY
 uint16_t uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay(void
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_WALLPAPER
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_WALLPAPER
+uint16_t uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_wallpaper(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_VIDEO_FRAME

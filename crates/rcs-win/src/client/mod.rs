@@ -23,6 +23,7 @@ pub enum ClientTarget {
 
 #[derive(Debug, Clone)]
 pub struct ClientConnectParams {
+    pub wallpaper_key: Option<String>,
     pub target: ClientTarget,
     pub token: String,
     pub profile: StreamProfile,
@@ -31,6 +32,7 @@ pub struct ClientConnectParams {
 
 #[derive(Debug, Clone, Default)]
 pub struct ClientLiveStatus {
+    pub wallpaper_revision: u64,
     pub connecting: bool,
     pub connected: bool,
     pub host_name: String,
@@ -89,6 +91,10 @@ pub fn run_blocking_session(
 
     let client_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Client".into());
 
+    let wallpaper_key = params.wallpaper_key.unwrap_or_else(|| match &params.target {
+        ClientTarget::Direct(addr) => format!("addr:{addr}"),
+        ClientTarget::RelayDevice { device_id, .. } => format!("id:{device_id}"),
+    });
     let mut session = match params.target {
         ClientTarget::Direct(addr_str) => {
             let addr: SocketAddr = addr_str.parse().with_context(|| {
@@ -121,6 +127,21 @@ pub fn run_blocking_session(
         }
     };
 
+    let preview = session.receive_wallpaper();
+    let preview_status = status.clone();
+    rt.spawn(async move {
+        let Ok(Ok(jpeg)) = tokio::time::timeout(Duration::from_secs(20), preview).await else {
+            return;
+        };
+        let saved = tokio::task::spawn_blocking(move || {
+            crate::wallpaper::store(&wallpaper_key, &jpeg)
+        }).await;
+        if let Ok(Ok(())) = saved {
+            if let Ok(mut st) = preview_status.lock() {
+                st.wallpaper_revision += 1;
+            }
+        }
+    });
     let host_name = session.ack.host_name.clone();
     let route_label = session.route.label().to_string();
     let width = session.ack.width;

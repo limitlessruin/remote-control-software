@@ -75,6 +75,8 @@ export interface RcsConfig {
 }
 
 export interface RcsAppState {
+  recentKeys?: string[];
+  wallpaperRevision?: number;
   platform: PlatformKind;
   config: RcsConfig;
   onlinePeers: PeerInfo[];
@@ -88,12 +90,14 @@ export interface RcsAppState {
 }
 
 export type NativeAction =
+  | { type: "getWallpaper"; payload: { id: string } }
   | { type: "getState" }
   | { type: "refreshPeers"; silent?: boolean }
   | { type: "toggleHost" }
   | {
       type: "connect";
       payload: {
+        wallpaperKey?: string | null;
         deviceId?: string | null;
         directAddr?: string | null;
         token: string;

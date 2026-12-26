@@ -35,6 +35,7 @@ struct RelayDiscoveryState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeStatePayload {
+    wallpaper_revision: u64,
     platform: &'static str,
     config: BridgeConfig,
     online_peers: Vec<BridgePeer>,
@@ -133,6 +134,7 @@ struct IncomingMessage {
 #[serde(rename_all = "camelCase")]
 struct IncomingPayload {
     // connect
+    wallpaper_key: Option<String>,
     device_id: Option<String>,
     direct_addr: Option<String>,
     token: Option<String>,
@@ -293,6 +295,13 @@ impl RcsApp {
         let p = msg.payload.unwrap_or_default();
 
         match msg.kind.as_str() {
+            "getWallpaper" => {
+                if let Some(key) = p.id {
+                    let jpeg = crate::wallpaper::load(&key);
+                    let args = serde_json::json!([key, jpeg]);
+                    let _ = webview.evaluate_script(&format!("window.__rcsOnWallpaper?.(...{args})"));
+                }
+            }
             "getState" => {
                 self.push_state_if_changed(webview, true);
             }
@@ -360,6 +369,7 @@ impl RcsApp {
 
                 self.client.launch(
                     ClientConnectParams {
+                        wallpaper_key: p.wallpaper_key,
                         target,
                         token,
                         profile: profile.into(),
@@ -555,6 +565,7 @@ impl RcsApp {
             std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string());
 
         let payload = BridgeStatePayload {
+            wallpaper_revision: client_st.wallpaper_revision,
             platform: "windows",
             config: BridgeConfig {
                 relay_addr: self.config.relay_addr.clone(),

@@ -10,6 +10,8 @@ mod host;
 mod log_store;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod wallpaper;
 
 #[cfg(not(windows))]
 fn main() {
@@ -113,6 +115,7 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| saved.relay_addr.clone());
         return client::run_blocking_session(
             client::ClientConnectParams {
+                wallpaper_key: None,
                 target: client::ClientTarget::RelayDevice {
                     relay_addr,
                     device_id,
@@ -130,6 +133,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(target) = args.connect {
         return client::run_blocking_session(
             client::ClientConnectParams {
+                wallpaper_key: None,
                 target: client::ClientTarget::Direct(target),
                 token: args.token,
                 profile,

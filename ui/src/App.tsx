@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import brandLogoUrl from "./assets/icon_64.png";
 import heroBannerUrl from "./assets/hero_banner.jpg";
+import { MobileHome } from "./MobileHome";
 import { DEFAULT_STATE, sendNativeAction } from "./bridge";
 import type {
   RcsAppState,
@@ -66,6 +67,7 @@ function PlatformIcon({
 
 export function App() {
   const [state, setState] = useState<RcsAppState>(DEFAULT_STATE);
+  const mobile = state.platform === "ios";
   const [nav, setNav] = useState<NavView>({ kind: "allDevices" });
   const [myDevicesExpanded, setMyDevicesExpanded] = useState(true);
   const [assistExpanded, setAssistExpanded] = useState(true);
@@ -126,20 +128,28 @@ export function App() {
     }
   }, [state.config.hostPort, state.config.token]);
 
+  const showLocalDeviceInfo = state.platform !== "windows";
+
   const devices: UnifiedDevice[] = useMemo(() => {
     const list: UnifiedDevice[] = [];
     const matchedSaved = new Set<string>();
 
+    const isLocalDeviceId = (deviceId?: string | null) =>
+      Boolean(deviceId) && deviceId === state.host.deviceId;
+    const isLocalAddress = (address: string) =>
+      /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\]):/i.test(address.trim());
+    const savedDevices = showLocalDeviceInfo
+      ? state.savedDevices
+      : state.savedDevices.filter(
+          (sd) => !isLocalDeviceId(sd.deviceId) && !isLocalAddress(sd.address)
+        );
+
     for (const peer of state.onlinePeers) {
-      const isSelf =
-        state.host.supported &&
-        Boolean(state.host.deviceId) &&
-        peer.deviceId === state.host.deviceId;
-      const saved = state.savedDevices.find(
-        (sd) =>
-          sd.deviceId === peer.deviceId ||
-          sd.name.toLowerCase() === peer.name.toLowerCase()
-      );
+      const isSelf = state.host.supported && isLocalDeviceId(peer.deviceId);
+      if (!showLocalDeviceInfo && isLocalDeviceId(peer.deviceId)) continue;
+      const saved = savedDevices.find((sd) => sd.deviceId === peer.deviceId) ??
+        savedDevices.find((sd) => !sd.deviceId && !matchedSaved.has(sd.id) &&
+          sd.name.toLowerCase() === peer.name.toLowerCase());
       if (saved) matchedSaved.add(saved.id);
 
       list.push({
@@ -157,7 +167,7 @@ export function App() {
       });
     }
 
-    for (const sd of state.savedDevices) {
+    for (const sd of savedDevices) {
       if (matchedSaved.has(sd.id)) continue;
       const isLoopback = sd.address.startsWith("127.0.0.1:");
       list.push({
@@ -175,10 +185,11 @@ export function App() {
     }
 
     return list;
-  }, [state.onlinePeers, state.savedDevices, state.host, state.config.token]);
+  }, [state.onlinePeers, state.savedDevices, state.host, state.config.token, showLocalDeviceInfo]);
 
   // Auto-select first online/saved device once on startup
   useEffect(() => {
+    if (mobile) return;
     if (!autoSelectedOnce.current && devices.length > 0 && nav.kind === "allDevices") {
       autoSelectedOnce.current = true;
       const preferred =
@@ -198,7 +209,7 @@ export function App() {
         setNav({ kind: "allDevices" });
       }
     }
-  }, [devices, nav]);
+  }, [devices, nav, mobile]);
 
   useEffect(() => {
     if (nav.kind === "logs") {
@@ -213,6 +224,27 @@ export function App() {
     return devices.find((d) => d.online) ?? devices[0] ?? null;
   }, [devices, nav]);
 
+  const wallpaperKeyFor = (dev: UnifiedDevice) => {
+    const saved = state.savedDevices.find((sd) => sd.id === dev.savedId);
+    if (saved?.address && !saved.deviceId) return `addr:${saved.address.trim()}`;
+    if (dev.deviceId) return `id:${dev.deviceId.trim()}`;
+    return dev.directAddr ? `addr:${dev.directAddr.trim()}` : null;
+  };
+  const wallpaperKey = activeDevice ? wallpaperKeyFor(activeDevice) : null;
+  const [wallpaper, setWallpaper] = useState<{ key: string; url: string } | null>(null);
+  useEffect(() => {
+    if (state.platform !== "windows" || !wallpaperKey) return;
+    window.__rcsOnWallpaper = (key, jpeg) => {
+      if (key === wallpaperKey) {
+        setWallpaper(jpeg ? { key, url: `data:image/jpeg;base64,${jpeg}` } : null);
+      }
+    };
+    sendNativeAction({ type: "getWallpaper", payload: { id: wallpaperKey } });
+    return () => {
+      window.__rcsOnWallpaper = undefined;
+    };
+  }, [state.platform, wallpaperKey, state.wallpaperRevision]);
+
   const connectUnified = (
     dev: UnifiedDevice,
     profileOverride?: StreamProfile
@@ -221,6 +253,7 @@ export function App() {
       type: "connect",
       payload: {
         deviceId: dev.deviceId ?? null,
+        wallpaperKey: wallpaperKeyFor(dev),
         directAddr: dev.directAddr ?? null,
         token: dev.token || state.config.token,
         profile: profileOverride ?? dev.profile,
@@ -279,6 +312,7 @@ export function App() {
 
   const renderHeroCard = (dev: UnifiedDevice) => {
     const connecting = state.client.connecting;
+    const preview = wallpaper?.key === wallpaperKey ? wallpaper.url : null;
     return (
       <div className="hero-card">
         <div
@@ -288,8 +322,9 @@ export function App() {
           }}
         >
           <img
-            src={heroBannerUrl}
-            alt="远程桌面预览"
+            src={preview || heroBannerUrl}
+            alt={preview ? `${dev.name} 上次同步的壁纸` : "默认设备封面"}
+            onError={() => setWallpaper(null)}
             className={`hero-banner-img ${dev.online ? "" : "offline"}`}
           />
           <div className="hero-scrim" />
@@ -416,7 +451,7 @@ export function App() {
 
         <div className="section-label">快速启动</div>
         <div className="quick-grid">
-          {state.host.supported && (
+          {showLocalDeviceInfo && state.host.supported && (
             <div className="card compact quick-host-card">
               <div>
                 <div className="quick-host-title">本机被控服务</div>
@@ -462,7 +497,7 @@ export function App() {
           </button>
         </div>
 
-        {state.host.lastError && (
+        {showLocalDeviceInfo && state.host.lastError && (
           <div className="status-banner error">
             <AlertTriangle size={14} />
             <span>本机被控错误: {state.host.lastError}</span>
@@ -634,6 +669,13 @@ export function App() {
               {state.host.running ? "停止被控" : "开启被控"}
             </button>
           </div>
+
+          {!showLocalDeviceInfo && state.host.lastError && (
+            <div className="status-banner error">
+              <AlertTriangle size={14} />
+              <span>本机被控错误: {state.host.lastError}</span>
+            </div>
+          )}
 
           {state.permissions.required && (
             <>
@@ -1182,6 +1224,19 @@ export function App() {
   return (
     <div className="app-shell">
       {/* Top Bar */}
+      {mobile ? (
+        <MobileHome
+          state={state}
+          devices={devices}
+          cacheKey={wallpaperKeyFor}
+          connect={connectUnified}
+          addDevice={openAddModal}
+          settings={renderSettings}
+          favorites={renderFavorites}
+          logs={renderLogs}
+          advanced={renderAssist}
+        />
+      ) : <>
       <header className="topbar">
         <div className="topbar-brand">
           <img src={brandLogoUrl} alt="RCS" className="brand-logo" />
@@ -1189,7 +1244,7 @@ export function App() {
         </div>
 
         <div className="topbar-actions">
-          {state.host.supported && (
+          {showLocalDeviceInfo && state.host.supported && (
             <button
               type="button"
               className={`host-pill desktop-only ${state.host.running ? "running" : "stopped"}`}
@@ -1394,6 +1449,7 @@ export function App() {
           <span>设置</span>
         </button>
       </nav>
+      </>}
 
       {/* Add Device Modal */}
       {showAddModal && (

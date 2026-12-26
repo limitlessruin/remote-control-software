@@ -14,11 +14,13 @@ declare global {
     };
     __rcsOnState?: (state: RcsAppState | string) => void;
     __rcsOnToast?: (message: string) => void;
+    __rcsOnWallpaper?: (key: string, jpeg: string | null) => void;
   }
 }
 
 export const DEFAULT_STATE: RcsAppState = {
-  platform: "macos",
+  platform: typeof navigator !== "undefined" && /iPhone|iPad|iPod/.test(navigator.userAgent)
+    ? "ios" : "macos",
   config: {
     relayAddr: "1.13.141.84:29600",
     token: "dev-secret",
