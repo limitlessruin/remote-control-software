@@ -281,7 +281,7 @@ typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod3)(uint64_t, RustBu
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD4
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD4
-typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod4)(uint64_t, RustBuffer, void* _Nonnull,
+typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod4)(uint64_t, RustBuffer, void* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -450,9 +450,19 @@ void uniffi_rcs_ffi_fn_method_rcshost_push_video_frame(void*_Nonnull ptr, RustBu
 void uniffi_rcs_ffi_fn_method_rcshost_send_wallpaper(void*_Nonnull ptr, RustBuffer peer_addr, RustBuffer jpeg, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_SET_MAX_VIDEO_BITRATE_KBPS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_SET_MAX_VIDEO_BITRATE_KBPS
+void uniffi_rcs_ffi_fn_method_rcshost_set_max_video_bitrate_kbps(void*_Nonnull ptr, uint32_t kbps, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_STOP
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_STOP
 void uniffi_rcs_ffi_fn_method_rcshost_stop(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
+uint32_t uniffi_rcs_ffi_fn_method_rcshost_video_bitrate_kbps(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_INIT_CALLBACK_VTABLE_RCSCLIENTCALLBACK
@@ -831,12 +841,24 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcshost_push_video_frame(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_SEND_WALLPAPER
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_SEND_WALLPAPER
 uint16_t uniffi_rcs_ffi_checksum_method_rcshost_send_wallpaper(void
-
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_SET_MAX_VIDEO_BITRATE_KBPS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_SET_MAX_VIDEO_BITRATE_KBPS
+uint16_t uniffi_rcs_ffi_checksum_method_rcshost_set_max_video_bitrate_kbps(void
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_STOP
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_STOP
 uint16_t uniffi_rcs_ffi_checksum_method_rcshost_stop(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
+uint16_t uniffi_rcs_ffi_checksum_method_rcshost_video_bitrate_kbps(void
     
 );
 #endif
@@ -867,7 +889,7 @@ uint16_t uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_WALLPAPER
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_WALLPAPER
 uint16_t uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_wallpaper(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_VIDEO_FRAME

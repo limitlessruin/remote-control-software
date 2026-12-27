@@ -806,9 +806,20 @@ public protocol RcsHostProtocol : AnyObject {
     
     func pushVideoFrame(codec: FfiMediaCodec, isKeyframe: Bool, timestampUs: UInt64, data: Data) 
     
-    func sendWallpaper(peerAddr: String, jpeg: Data)
-
+    func sendWallpaper(peerAddr: String, jpeg: Data) 
+    
+    /**
+     * Sets the highest video bitrate and lets slower connections use less.
+     * The encoder has to follow `video_bitrate_kbps`.
+     */
+    func setMaxVideoBitrateKbps(kbps: UInt32) 
+    
     func stop() 
+    
+    /**
+     * The bitrate the encoder should use now, or 0 before a maximum is set.
+     */
+    func videoBitrateKbps()  -> UInt32
     
 }
 
@@ -941,11 +952,32 @@ open func sendWallpaper(peerAddr: String, jpeg: Data) {try! rustCall() {
     )
 }
 }
-
+    
+    /**
+     * Sets the highest video bitrate and lets slower connections use less.
+     * The encoder has to follow `video_bitrate_kbps`.
+     */
+open func setMaxVideoBitrateKbps(kbps: UInt32) {try! rustCall() {
+    uniffi_rcs_ffi_fn_method_rcshost_set_max_video_bitrate_kbps(self.uniffiClonePointer(),
+        FfiConverterUInt32.lower(kbps),$0
+    )
+}
+}
+    
 open func stop() {try! rustCall() {
     uniffi_rcs_ffi_fn_method_rcshost_stop(self.uniffiClonePointer(),$0
     )
 }
+}
+    
+    /**
+     * The bitrate the encoder should use now, or 0 before a maximum is set.
+     */
+open func videoBitrateKbps() -> UInt32 {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+    uniffi_rcs_ffi_fn_method_rcshost_video_bitrate_kbps(self.uniffiClonePointer(),$0
+    )
+})
 }
     
 
@@ -2062,8 +2094,8 @@ extension RcsError: Foundation.LocalizedError {
 
 public protocol RcsClientCallback : AnyObject {
     
-    func onWallpaper(jpeg: Data)
-
+    func onWallpaper(jpeg: Data) 
+    
     func onVideoFrame(frame: FfiVideoFrame) 
     
     func onAudioFrame(frame: FfiAudioFrame) 
@@ -2104,7 +2136,7 @@ fileprivate struct UniffiCallbackInterfaceRcsClientCallback {
                 )
             }
 
-
+            
             let writeReturn = { () }
             uniffiTraitInterfaceCall(
                 callStatus: uniffiCallStatus,
@@ -2610,7 +2642,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_method_rcshost_send_wallpaper() != 40052) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_method_rcshost_set_max_video_bitrate_kbps() != 44201) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_method_rcshost_stop() != 50019) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_rcshost_video_bitrate_kbps() != 39056) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect() != 48810) {

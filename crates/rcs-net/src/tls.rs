@@ -1,3 +1,4 @@
+use crate::quic_rate::MediaRateConfig;
 use anyhow::{Context, Result};
 use quinn::{ClientConfig, ServerConfig, TransportConfig, VarInt};
 use rcs_protocol::ALPN_RCS;
@@ -7,7 +8,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub fn build_low_latency_transport() -> Arc<TransportConfig> {
+fn low_latency_transport() -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     transport.keep_alive_interval(Some(Duration::from_secs(3)));
@@ -15,7 +16,7 @@ pub fn build_low_latency_transport() -> Arc<TransportConfig> {
     transport.datagram_send_buffer_size(8 * 1024 * 1024);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(16));
     transport.max_concurrent_uni_streams(VarInt::from_u32(16));
-    Arc::new(transport)
+    transport
 }
 
 /// Generates a self-signed TLS 1.3 server configuration for direct/Tailscale P2P QUIC sessions.
@@ -41,7 +42,10 @@ pub fn make_server_config() -> Result<ServerConfig> {
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
         .context("quinn server crypto")?;
     let mut server_config = ServerConfig::with_crypto(Arc::new(quic_crypto));
-    server_config.transport_config(build_low_latency_transport());
+    // The host sends the media, so its sending rate follows the bandwidth estimate.
+    let mut transport = low_latency_transport();
+    transport.congestion_controller_factory(Arc::new(MediaRateConfig::default()));
+    server_config.transport_config(Arc::new(transport));
     Ok(server_config)
 }
 
@@ -107,6 +111,6 @@ pub fn make_client_config() -> Result<ClientConfig> {
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
         .context("quinn client crypto")?;
     let mut client_config = ClientConfig::new(Arc::new(quic_crypto));
-    client_config.transport_config(build_low_latency_transport());
+    client_config.transport_config(Arc::new(low_latency_transport()));
     Ok(client_config)
 }

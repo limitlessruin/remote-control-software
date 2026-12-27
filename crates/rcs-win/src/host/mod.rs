@@ -137,6 +137,22 @@ impl HostController {
     }
 }
 
+/// Windows timers tick every 15.6 ms by default, too coarse to pace packets.
+struct FineTimer;
+
+impl FineTimer {
+    fn new() -> Self {
+        unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+        Self
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host_async(
     capturer: capture::DxgiCapturer,
@@ -185,12 +201,13 @@ async fn run_host_async(
 
     let keyframe_requested = Arc::new(AtomicBool::new(true));
     let media_tx = server.media_sender();
+    // The configured bitrate is the upper limit; slower connections get less.
+    media_tx.set_max_video_bitrate(params.bitrate_kbps);
     let rt_handle = tokio::runtime::Handle::current();
 
     let audio_thread = if params.audio_enabled {
         Some(audio::spawn_wasapi_loopback(
             media_tx.clone(),
-            rt_handle.clone(),
             running.clone(),
         ))
     } else {
@@ -219,12 +236,31 @@ async fn run_host_async(
         let frame_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
         let mut last_send = Instant::now();
         let mut last_keyframe = Instant::now();
+        let mut current_kbps = bitrate_kbps;
+        let mut can_adapt = true;
+        let _timer = FineTimer::new();
 
         while vid_running.load(Ordering::Relaxed) {
             let active_clients = vid_rt.block_on(vid_tx.client_count());
             if active_clients == 0 {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
+            }
+
+            if can_adapt {
+                if let Some(kbps) = vid_rt.block_on(vid_tx.video_bitrate_kbps()) {
+                    if kbps.abs_diff(current_kbps) > current_kbps / 25 {
+                        match encoder.set_bitrate(kbps) {
+                            Ok(()) => current_kbps = kbps,
+                            Err(err) => {
+                                can_adapt = false;
+                                vid_logs.warn(format!(
+                                    "编码器不支持动态码率，网络变差时将丢帧: {err:#}"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
 
             let force_kf = vid_kf.swap(false, Ordering::AcqRel)

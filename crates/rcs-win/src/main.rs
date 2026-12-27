@@ -4,10 +4,14 @@
 mod client;
 #[cfg(windows)]
 mod config;
+#[cfg(any(windows, test))]
+mod downmix;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod log_store;
+#[cfg(any(windows, test))]
+mod resample;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]

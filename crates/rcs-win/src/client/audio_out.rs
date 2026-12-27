@@ -1,3 +1,4 @@
+use crate::resample::{from_i16, to_i16, Resampler, Stereo};
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,8 @@ use windows::Win32::System::Com::{
 const WAVE_FORMAT_EXTENSIBLE: u32 = 0xFFFE;
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+const STREAM_RATE: u32 = 48_000;
 
 pub struct AudioPlayer {
     queue: Arc<Mutex<VecDeque<i16>>>,
@@ -84,7 +87,9 @@ unsafe fn render_inner(queue: Arc<Mutex<VecDeque<i16>>>, running: Arc<AtomicBool
         false
     };
 
-    let channels = fmt.nChannels as usize;
+    let channels = fmt.nChannels.max(1) as usize;
+    let mut resampler = Resampler::new(STREAM_RATE, fmt.nSamplesPerSec);
+    let mut ready: VecDeque<Stereo> = VecDeque::new();
     let bits = fmt.wBitsPerSample;
 
     audio_client.Initialize(
@@ -109,43 +114,42 @@ unsafe fn render_inner(queue: Arc<Mutex<VecDeque<i16>>>, running: Arc<AtomicBool
             continue;
         }
         let data_ptr = render_client.GetBuffer(avail)?;
-        let mut q = queue.lock().unwrap();
-
-        if is_float && bits == 32 {
-            let out =
-                std::slice::from_raw_parts_mut(data_ptr as *mut f32, avail as usize * channels);
-            for frame in 0..avail as usize {
-                let l = q.pop_front().unwrap_or(0) as f32 / 32768.0;
-                let r = q.pop_front().unwrap_or(0) as f32 / 32768.0;
-                let base = frame * channels;
-                out[base] = l;
-                if channels >= 2 {
-                    out[base + 1] = r;
-                }
-                for ch in 2..channels {
-                    out[base + ch] = 0.0;
-                }
-            }
-        } else if bits == 16 {
-            let out =
-                std::slice::from_raw_parts_mut(data_ptr as *mut i16, avail as usize * channels);
-            for frame in 0..avail as usize {
-                let l = q.pop_front().unwrap_or(0);
-                let r = q.pop_front().unwrap_or(0);
-                let base = frame * channels;
-                out[base] = l;
-                if channels >= 2 {
-                    out[base + 1] = r;
-                }
-                for ch in 2..channels {
-                    out[base + ch] = 0;
-                }
+        let frames = avail as usize;
+        {
+            let mut q = queue.lock().unwrap();
+            while ready.len() < frames && !q.is_empty() {
+                // 1 ms at a time, so that the rest stays in the queue, which limits the delay.
+                let n = q.len().min(96);
+                let mut samples = q.drain(..n);
+                let stereo = std::iter::from_fn(|| Some([samples.next()?, samples.next()?].map(from_i16)));
+                resampler.process(stereo, &mut ready);
             }
         }
-        drop(q);
+        // Silence if nothing has arrived in time.
+        let mut next = || ready.pop_front().unwrap_or_default();
+
+        if is_float && bits == 32 {
+            let out = std::slice::from_raw_parts_mut(data_ptr as *mut f32, frames * channels);
+            for frame in out.chunks_exact_mut(channels) {
+                write_frame(frame, next());
+            }
+        } else if bits == 16 {
+            let out = std::slice::from_raw_parts_mut(data_ptr as *mut i16, frames * channels);
+            for frame in out.chunks_exact_mut(channels) {
+                write_frame(frame, next().map(to_i16));
+            }
+        }
         render_client.ReleaseBuffer(avail, 0)?;
     }
 
     let _ = audio_client.Stop();
     Ok(())
+}
+
+/// Uses the first two channels and leaves the others silent.
+fn write_frame<T: Copy + Default>(frame: &mut [T], stereo: [T; 2]) {
+    frame.fill(T::default());
+    for (out, sample) in frame.iter_mut().zip(stereo) {
+        *out = sample;
+    }
 }

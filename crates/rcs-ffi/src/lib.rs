@@ -684,6 +684,19 @@ impl RcsHost {
         self.rt.block_on(self.media_tx.client_count()) as u32
     }
 
+    /// Sets the highest video bitrate and lets slower connections use less.
+    /// The encoder has to follow `video_bitrate_kbps`.
+    pub fn set_max_video_bitrate_kbps(&self, kbps: u32) {
+        self.media_tx.set_max_video_bitrate(kbps);
+    }
+
+    /// The bitrate the encoder should use now, or 0 before a maximum is set.
+    pub fn video_bitrate_kbps(&self) -> u32 {
+        self.rt
+            .block_on(self.media_tx.video_bitrate_kbps())
+            .unwrap_or(0)
+    }
+
     pub fn send_wallpaper(&self, peer_addr: String, jpeg: Vec<u8>) {
         if let Ok(peer) = peer_addr.parse() {
             let tx = self.media_tx.clone();
@@ -708,10 +721,7 @@ impl RcsHost {
     }
 
     pub fn push_audio_frame(&self, codec: FfiMediaCodec, timestamp_us: u64, data: Vec<u8>) {
-        let tx = self.media_tx.clone();
-        self.rt.spawn(async move {
-            tx.send_audio_frame(codec.into(), timestamp_us, &data).await;
-        });
+        self.media_tx.send_audio_frame(codec.into(), timestamp_us, data);
     }
 
     pub fn broadcast_clipboard(&self, text: String) {

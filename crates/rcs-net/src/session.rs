@@ -1,4 +1,7 @@
+use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
+use crate::media_link::MediaLink;
+use crate::opus::{AudioReceiver, Encoder, FRAME_BYTES};
 use crate::relay_client::{
     detect_lan_addrs, read_relay_msg, resolve_socket_addr, spawn_host_relay_agent, write_relay_msg,
     HostRelayRegistration,
@@ -10,18 +13,20 @@ use bytes::Bytes;
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
 use rcs_protocol::{
     ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
-    StreamProfile, PROTOCOL_VERSION,
+    StreamProfile, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
 };
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
+/// How often a client reports the arrival of media packets.
+const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -48,14 +53,21 @@ pub fn now_micros() -> u64 {
 }
 
 pub async fn write_control(send: &mut SendStream, msg: &ControlMessage) -> Result<()> {
-    let payload = msg.to_bytes()?;
+    write_frame(send, &msg.to_bytes()?).await
+}
+
+async fn write_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
     let len = payload.len() as u32;
     send.write_all(&len.to_be_bytes()).await?;
-    send.write_all(&payload).await?;
+    send.write_all(payload).await?;
     Ok(())
 }
 
 pub async fn read_control(recv: &mut RecvStream) -> Result<ControlMessage> {
+    Ok(ControlMessage::from_bytes(&read_frame(recv).await?)?)
+}
+
+async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -64,7 +76,7 @@ pub async fn read_control(recv: &mut RecvStream) -> Result<ControlMessage> {
     }
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf).await?;
-    Ok(ControlMessage::from_bytes(&buf)?)
+    Ok(buf)
 }
 
 #[derive(Debug, Clone)]
@@ -107,16 +119,98 @@ pub enum HostEvent {
 struct ActiveClient {
     conn: Connection,
     control_tx: Arc<Mutex<SendStream>>,
+    /// Set if the client reports arrivals. Other clients get media at a fixed bitrate.
+    link: Option<MediaLink>,
+    /// Gets Opus instead of PCM.
+    opus: bool,
+}
+
+/// Audio waiting to be encoded: codec, timestamp and data.
+type AudioInput = (MediaCodec, u64, Vec<u8>);
+
+/// Encodes and sends audio in the order it was captured, which Opus depends on.
+async fn run_audio(mut input: mpsc::Receiver<AudioInput>, clients: Arc<RwLock<Vec<ActiveClient>>>) {
+    let mut encoder: Option<Encoder> = None;
+    let mut pending = Vec::new();
+    let (mut frame_id, mut opus_id) = (0u32, 0u32);
+    while let Some((codec, timestamp_us, data)) = input.recv().await {
+        let clients = clients.read().await;
+        let packets = |codec, id, data: &[u8]| {
+            fragment_media_frame_default(MediaKind::Audio, codec, false, id, timestamp_us, data)
+        };
+        let has = |opus| clients.iter().any(|c| c.opus == opus);
+        let encode = codec == MediaCodec::PcmS16Le48kStereo;
+        if !encode || has(false) {
+            frame_id = frame_id.wrapping_add(1);
+            let packets = packets(codec, frame_id, &data);
+            for client in clients.iter().filter(|c| !encode || !c.opus) {
+                client.send(&packets, |link| link.push_audio(&packets));
+            }
+        }
+        if !encode {
+            continue;
+        }
+        if !has(true) {
+            encoder = None;
+            pending.clear();
+            continue;
+        }
+        pending.extend_from_slice(&data);
+        let whole = pending.len() / FRAME_BYTES * FRAME_BYTES;
+        for pcm in pending.drain(..whole).as_slice().chunks_exact(FRAME_BYTES) {
+            let Some(frame) = encoder.get_or_insert_with(Encoder::new).encode(pcm) else {
+                continue;
+            };
+            opus_id = opus_id.wrapping_add(1);
+            let packets = packets(MediaCodec::Opus48kStereo, opus_id, &frame);
+            for client in clients.iter().filter(|c| c.opus) {
+                client.send(&packets, |link| link.push_audio(&packets));
+            }
+        }
+    }
+}
+
+impl ActiveClient {
+    fn send(&self, packets: &[Bytes], push: impl Fn(&MediaLink)) {
+        if let Some(link) = &self.link {
+            push(link);
+            return;
+        }
+        for pkt in packets {
+            if let Err(err) = self.conn.send_datagram(pkt.clone()) {
+                debug!("send_datagram error to {}: {err}", self.conn.remote_address());
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct HostMediaSender {
     clients: Arc<RwLock<Vec<ActiveClient>>>,
     video_frame_id: Arc<AtomicU32>,
-    audio_frame_id: Arc<AtomicU32>,
+    audio_tx: mpsc::Sender<AudioInput>,
+    max_video_kbps: Arc<AtomicU32>,
 }
 
 impl HostMediaSender {
+    /// Sets the highest video bitrate and turns bandwidth adaptation on for clients that
+    /// connect from now on. The encoder has to follow [`Self::video_bitrate_kbps`].
+    pub fn set_max_video_bitrate(&self, kbps: u32) {
+        self.max_video_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    /// The bitrate the encoder should use now. All clients share one encoder, so the slowest
+    /// connection decides, unless nothing is heard from it. None until a maximum has been set.
+    pub async fn video_bitrate_kbps(&self) -> Option<u32> {
+        let max = self.max_video_kbps.load(Ordering::Relaxed);
+        let clients = self.clients.read().await;
+        let links = || clients.iter().filter_map(|c| c.link.as_ref());
+        let heard = links().filter(|l| l.is_heard()).filter_map(MediaLink::video_kbps).min();
+        let slowest = heard.or_else(|| links().filter_map(MediaLink::video_kbps).min());
+        (max > 0).then(|| slowest.unwrap_or(max).min(max))
+    }
+
     // A separate stream keeps optional previews out of the control protocol.
     pub async fn send_wallpaper(&self, peer: SocketAddr, jpeg: &[u8]) -> Result<()> {
         if jpeg.is_empty() || jpeg.len() > MAX_WALLPAPER_BYTES {
@@ -153,20 +247,13 @@ impl HostMediaSender {
             timestamp_us,
             data,
         );
-        self.broadcast_datagrams(&packets).await;
+        self.broadcast_datagrams(&packets, |link| link.push_video(&packets, is_keyframe)).await;
     }
 
-    pub async fn send_audio_frame(&self, codec: MediaCodec, timestamp_us: u64, data: &[u8]) {
-        let frame_id = self.audio_frame_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let packets = fragment_media_frame_default(
-            MediaKind::Audio,
-            codec,
-            false,
-            frame_id,
-            timestamp_us,
-            data,
-        );
-        self.broadcast_datagrams(&packets).await;
+    /// Queues captured audio. PCM is encoded for every client that can decode Opus. Call this
+    /// in capture order. If the queue is half a second behind, the audio is left out.
+    pub fn send_audio_frame(&self, codec: MediaCodec, timestamp_us: u64, data: Vec<u8>) {
+        let _ = self.audio_tx.try_send((codec, timestamp_us, data));
     }
 
     pub async fn broadcast_clipboard(&self, text: String) {
@@ -177,18 +264,13 @@ impl HostMediaSender {
         }
     }
 
-    async fn broadcast_datagrams(&self, packets: &[Bytes]) {
+    async fn broadcast_datagrams(&self, packets: &[Bytes], push: impl Fn(&MediaLink)) {
         let clients = self.clients.read().await;
         if clients.is_empty() {
             return;
         }
         for client in clients.iter() {
-            for pkt in packets {
-                if let Err(err) = client.conn.send_datagram(pkt.clone()) {
-                    debug!("send_datagram error to {}: {err}", client.conn.remote_address());
-                    break;
-                }
-            }
+            client.send(packets, &push);
         }
     }
 }
@@ -253,11 +335,15 @@ impl HostServer {
         let clients: Arc<RwLock<Vec<ActiveClient>>> = Arc::new(RwLock::new(Vec::new()));
         let (events_tx, events_rx) = mpsc::channel(512);
 
+        let (audio_tx, audio_rx) = mpsc::channel(50);
+        tokio::spawn(run_audio(audio_rx, clients.clone()));
         let media_sender = HostMediaSender {
             clients: clients.clone(),
             video_frame_id: Arc::new(AtomicU32::new(0)),
-            audio_frame_id: Arc::new(AtomicU32::new(0)),
+            audio_tx,
+            max_video_kbps: Arc::new(AtomicU32::new(0)),
         };
+        let max_video_kbps = media_sender.max_video_kbps.clone();
 
         let accept_endpoint = endpoint.clone();
         tokio::spawn(async move {
@@ -266,8 +352,11 @@ impl HostServer {
                 let cfg = config.clone();
                 let clients_ref = clients.clone();
                 let ev_tx = events_tx.clone();
+                let max_kbps = max_video_kbps.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_incoming(incoming, cfg, clients_ref, ev_tx).await {
+                    if let Err(err) =
+                        handle_incoming(incoming, cfg, clients_ref, ev_tx, max_kbps).await
+                    {
                         warn!("client session ended with error: {err:#}");
                     }
                 });
@@ -309,12 +398,14 @@ async fn handle_incoming(
     config: HostServerConfig,
     clients: Arc<RwLock<Vec<ActiveClient>>>,
     events_tx: mpsc::Sender<HostEvent>,
+    max_video_kbps: Arc<AtomicU32>,
 ) -> Result<()> {
     let conn = incoming.await.context("accept QUIC connection")?;
     let peer_addr = conn.remote_address();
     let (mut send, mut recv) = conn.accept_bi().await.context("accept control stream")?;
 
-    let first = read_control(&mut recv).await.context("read Hello")?;
+    let first = read_frame(&mut recv).await.context("read Hello")?;
+    let (first, features) = ControlMessage::from_bytes_with_features(&first)?;
     let hello = match first {
         ControlMessage::Hello(h) => h,
         other => {
@@ -338,6 +429,7 @@ async fn handle_incoming(
         return Err(anyhow!("rejected client {peer_addr}: bad token or version"));
     }
 
+    let opus = features & FEATURE_OPUS_AUDIO != 0;
     let ack = HelloAck {
         accepted: true,
         reason: None,
@@ -346,7 +438,7 @@ async fn handle_incoming(
         height: config.height,
         fps: config.fps,
         video_codec: config.video_codec,
-        audio_codec: config.audio_codec,
+        audio_codec: config.audio_codec.map(|c| if opus { MediaCodec::Opus48kStereo } else { c }),
     };
     write_control(&mut send, &ControlMessage::HelloAck(ack))
         .await
@@ -354,9 +446,18 @@ async fn handle_incoming(
 
     let control_tx = Arc::new(Mutex::new(send));
     let conn_id = conn.stable_id();
+    let adaptive = features & FEATURE_MEDIA_FEEDBACK != 0 && max_video_kbps.load(Ordering::Relaxed) > 0;
+    let link = adaptive.then(|| {
+        let ev_tx = events_tx.clone();
+        MediaLink::spawn(conn.clone(), max_video_kbps, opus, move || {
+            let _ = ev_tx.try_send(HostEvent::RequestKeyFrame);
+        })
+    });
     clients.write().await.push(ActiveClient {
         conn: conn.clone(),
         control_tx: control_tx.clone(),
+        link,
+        opus,
     });
 
     info!("Client {} ({}) connected", hello.client_name, peer_addr);
@@ -680,7 +781,9 @@ impl ClientSession {
             profile,
             want_audio: true,
         };
-        write_control(&mut send, &ControlMessage::Hello(hello)).await?;
+        let hello = ControlMessage::Hello(hello)
+            .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO)?;
+        write_frame(&mut send, &hello).await?;
 
         let ack = match read_control(&mut recv).await? {
             ControlMessage::HelloAck(ack) => ack,
@@ -734,13 +837,30 @@ impl ClientSession {
         tokio::spawn(async move {
             let mut video_reassembler = FrameReassembler::new(8);
             let mut audio_reassembler = FrameReassembler::new(8);
+            let mut audio_receiver = AudioReceiver::default();
             let mut consecutive_drops: u64 = 0;
+            let mut recorder = ArrivalRecorder::default();
+            let epoch = Instant::now();
+            let mut report = tokio::time::interval(FEEDBACK_INTERVAL);
+            report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             loop {
-                match dg_conn.read_datagram().await {
+                let received = tokio::select! {
+                    received = dg_conn.read_datagram() => received,
+                    _ = report.tick() => {
+                        for r in recorder.take_reports() {
+                            let _ = dg_conn.send_datagram(r);
+                        }
+                        continue;
+                    }
+                };
+                match received {
                     Ok(datagram) => {
                         if datagram.is_empty() {
                             continue;
+                        }
+                        if let Some(seq) = sequence_of(&datagram) {
+                            recorder.receive(seq, epoch.elapsed().as_micros() as i64);
                         }
                         let kind_byte = datagram[0];
                         if kind_byte == MediaKind::Video as u8 {
@@ -750,10 +870,16 @@ impl ClientSession {
                                     consecutive_drops += res.dropped_frames;
                                     if consecutive_drops >= 3 {
                                         consecutive_drops = 0;
-                                        let mut tx = dg_ctrl.lock().await;
-                                        let _ =
-                                            write_control(&mut tx, &ControlMessage::RequestKeyFrame)
-                                                .await;
+                                        // Waiting here would delay arrival times.
+                                        let ctrl = dg_ctrl.clone();
+                                        tokio::spawn(async move {
+                                            let mut tx = ctrl.lock().await;
+                                            let _ = write_control(
+                                                &mut tx,
+                                                &ControlMessage::RequestKeyFrame,
+                                            )
+                                            .await;
+                                        });
                                     }
                                 }
                                 if let Some(frame) = res.frame {
@@ -766,7 +892,9 @@ impl ClientSession {
                             if let Ok(res) = audio_reassembler.push_datagram(datagram) {
                                 if let Some(frame) = res.frame {
                                     a_rx.fetch_add(1, Ordering::Relaxed);
-                                    let _ = dg_events.try_send(ClientEvent::AudioFrame(frame));
+                                    for frame in audio_receiver.receive(frame) {
+                                        let _ = dg_events.try_send(ClientEvent::AudioFrame(frame));
+                                    }
                                 }
                             }
                         }
@@ -910,6 +1038,99 @@ mod tests {
     };
     use std::collections::HashMap;
     use tokio::net::{TcpListener, UdpSocket};
+
+    /// Connects with the given feature bits and returns the audio codec of the handshake and of
+    /// the first 20 audio datagrams, and their total payload.
+    async fn audio_seen_by(addr: SocketAddr, features: Option<u32>) -> (Option<MediaCodec>, Vec<u8>, usize) {
+        let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(make_client_config().unwrap());
+        let conn = endpoint.connect(addr, "rcs.local").unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = ControlMessage::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: "t".into(),
+            client_name: "c".into(),
+            profile: StreamProfile::Balanced,
+            want_audio: true,
+            preferred_fps: 60,
+            preferred_bitrate_kbps: 12_000,
+            preferred_codec: MediaCodec::H264AnnexB,
+        });
+        let hello = match features {
+            Some(f) => hello.to_bytes_with_features(f).unwrap(),
+            None => hello.to_bytes().unwrap(),
+        };
+        write_frame(&mut send, &hello).await.unwrap();
+        let ControlMessage::HelloAck(ack) = read_control(&mut recv).await.unwrap() else { panic!() };
+        let (mut codecs, mut bytes) = (Vec::new(), 0);
+        while codecs.len() < 20 {
+            let wait = Duration::from_secs(5);
+            let d = tokio::time::timeout(wait, conn.read_datagram()).await.expect("no audio").unwrap();
+            codecs.push(d[1]);
+            bytes += usize::from(u16::from_be_bytes([d[20], d[21]]));
+        }
+        codecs.dedup();
+        (ack.audio_codec, codecs, bytes)
+    }
+
+    #[tokio::test]
+    async fn opus_only_goes_to_clients_that_know_it() {
+        let server = HostServer::bind(HostServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            token: "t".into(),
+            host_name: "h".into(),
+            width: 1280,
+            height: 720,
+            fps: 60,
+            video_codec: MediaCodec::H264AnnexB,
+            audio_codec: Some(MediaCodec::PcmS16Le48kStereo),
+            relay_addr: None,
+            device_id: None,
+            platform: None,
+        })
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let media = server.media_sender();
+        let sound = media.clone();
+        let sender = tokio::spawn(async move {
+            // 7 ms at a time: Opus frames must not depend on how the host cuts its audio.
+            let mut clock = tokio::time::interval(Duration::from_millis(7));
+            for n in 0u32.. {
+                clock.tick().await;
+                let pcm: Vec<u8> = (0..336u32)
+                    .flat_map(|i| {
+                        let t = f64::from(n * 336 + i) / 48_000.0;
+                        let v = ((t * 440.0 * std::f64::consts::TAU).sin() * 8000.0) as i16;
+                        [v.to_le_bytes(), v.to_le_bytes()].concat()
+                    })
+                    .collect();
+                sound.send_audio_frame(MediaCodec::PcmS16Le48kStereo, u64::from(n) * 7000, pcm);
+            }
+        });
+        let mut client =
+            ClientSession::connect(addr, "t".into(), "c".into(), StreamProfile::Balanced).await.unwrap();
+        let (old, new) =
+            tokio::join!(audio_seen_by(addr, None), audio_seen_by(addr, Some(FEATURE_OPUS_AUDIO)));
+        assert_eq!((old.0, old.1), (Some(MediaCodec::PcmS16Le48kStereo), vec![10]));
+        assert_eq!((new.0, new.1), (Some(MediaCodec::Opus48kStereo), vec![11]));
+        assert!(new.2 < 20 * 200, "{} bytes in 20 Opus frames", new.2);
+
+        // The application gets PCM either way.
+        let mut pcm = Vec::new();
+        while pcm.len() < 48_480 {
+            let event = tokio::time::timeout(Duration::from_secs(5), client.next_event()).await;
+            if let ClientEvent::AudioFrame(f) = event.expect("no audio").expect("disconnected") {
+                assert_eq!((f.codec, f.data.len()), (MediaCodec::PcmS16Le48kStereo, 1920));
+                pcm.extend(f.data.chunks_exact(4).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            }
+        }
+        sender.abort();
+        pcm.drain(..480); // the codec needs a moment to start
+        let ups = pcm.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+        let loudest = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        println!("one second: {ups} Hz, peak {loudest}");
+        assert!((438..=442).contains(&ups) && (7_500..8_600).contains(&loudest));
+    }
 
     #[tokio::test]
     async fn loopback_quic_session_media_and_input() {

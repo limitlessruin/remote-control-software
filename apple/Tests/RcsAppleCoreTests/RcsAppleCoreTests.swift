@@ -106,6 +106,7 @@ final class RcsAppleCoreTests: XCTestCase {
                 receivedFrame = frame
                 videoExpectation.fulfill()
             }
+            func onWallpaper(jpeg: Data) {}
             func onAudioFrame(frame: FfiAudioFrame) {}
             func onClipboardText(text: String) {}
             func onDisconnected(reason: String) {}
@@ -257,6 +258,79 @@ final class RcsAppleCoreTests: XCTestCase {
 
         encoder.invalidate()
         decoder.invalidate()
+    }
+    #endif
+
+    #if os(macOS)
+    func testEncoderFollowsBitrateChanges() throws {
+        let fps = 60
+        guard let encoder = try? H264VideoToolboxEncoder(width: 1280, height: 720, fps: 60, bitrateKbps: 10_000) else {
+            throw XCTSkip("no H.264 hardware encoder")
+        }
+        let lock = NSLock()
+        var bytes = 0
+        var keyframes = 0
+        let count: (Data, Bool, UInt64) -> Void = { data, isKeyframe, _ in
+            lock.lock()
+            bytes += data.count
+            keyframes += isKeyframe ? 1 : 0
+            lock.unlock()
+        }
+        // Random tiles cost a lot at full quality but can still be compressed to any bitrate used here.
+        let pictures = try (0..<6).map { seed in try Self.tiles(width: 1280, height: 720, seed: UInt32(seed + 1)) }
+        var frame = 0
+        /// Encodes three seconds and returns the bitrate of the last two.
+        func measure(_ encoder: H264VideoToolboxEncoder) -> Double {
+            encoder.onEncodedFrame = count
+            for i in 0..<(3 * fps) {
+                if i == fps {
+                    lock.lock(); bytes = 0; lock.unlock()
+                }
+                encoder.encode(
+                    pixelBuffer: pictures[frame % pictures.count],
+                    presentationTimeStamp: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps))
+                )
+                frame += 1
+                Thread.sleep(forTimeInterval: 1.0 / Double(fps))
+            }
+            lock.lock(); defer { lock.unlock() }
+            return Double(bytes) * 8 / 2 / 1000
+        }
+        let before = measure(encoder)
+        encoder.setBitrate(kbps: 3_000)
+        let low = measure(encoder)
+        encoder.setBitrate(kbps: 10_000)
+        let after = measure(encoder)
+        // An encoder that had the low bitrate from the start shows what these pictures allow.
+        let reference = measure(try H264VideoToolboxEncoder(width: 1280, height: 720, fps: 60, bitrateKbps: 3_000))
+        print("encoder output: \(Int(before)) -> \(Int(low)) -> \(Int(after)) kbps, \(Int(reference)) with 3000 from the start, \(keyframes) keyframes")
+        XCTAssertLessThan(low, before * 0.7)
+        XCTAssertLessThan(low, reference * 1.2)
+        XCTAssertGreaterThan(after, low * 1.4)
+        encoder.invalidate()
+    }
+
+    private static func tiles(width: Int, height: Int, seed: UInt32) throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+        let picture = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(picture, [])
+        defer { CVPixelBufferUnlockBaseAddress(picture, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(picture)).assumingMemoryBound(to: UInt32.self)
+        let rowPixels = CVPixelBufferGetBytesPerRow(picture) / 4
+        var x = seed &* 2_654_435_761
+        for top in Swift.stride(from: 0, to: height, by: 16) {
+            for left in Swift.stride(from: 0, to: width, by: 16) {
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5
+                for row in top..<min(top + 16, height) {
+                    for column in left..<min(left + 16, width) {
+                        base[row * rowPixels + column] = x
+                    }
+                }
+            }
+        }
+        return picture
     }
     #endif
 }

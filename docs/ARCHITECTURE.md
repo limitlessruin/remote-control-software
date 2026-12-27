@@ -21,9 +21,9 @@
    * 单包二进制头（固定 22 字节，Big-Endian，零序列化开销）：
      ```
      Offset  Size  Field
-     0       1     kind        (1 = Video, 2 = Audio)
+     0       1     kind        (1 = Video, 2 = Audio, 3 = Padding, 0x10 = 到达反馈，格式见 1.1)
      1       1     codec       (1 = H264 Annex-B, 2 = HEVC Annex-B, 10 = PCM s16le 48kHz stereo, 11 = Opus)
-     2       1     flags       (bit0 = KeyFrame/IDR, bit1 = EndOfFrame)
+     2       1     flags       (bit0 = KeyFrame/IDR, bit1 = EndOfFrame, bit2 = 载荷后附带传输序号)
      3       1     reserved    (0)
      4       4     frame_id    (u32 递增帧序号)
      8       8     timestamp_us(u64 采集时间戳，微秒)
@@ -31,10 +31,32 @@
      18      2     frag_count  (u16 本帧总分片数)
      20      2     payload_len (u16 分片有效载荷字节数)
      22      N     payload     (原始编码分片数据)
+     22+N    2     sequence    (u16 传输序号，仅当 flags bit2 置位)
      ```
    * **分片与重组策略**：
      * 默认单分片 payload 上限为 `1100` 字节（适配 QUIC 1200+ MTU 与 Tailscale WireGuard 1280 MTU，避免 IP 层二次分片！）。
      * 接收端维护滑动窗口（保留最近 8 帧的重组槽位）；旧帧不完整直接丢弃，**永不阻塞新帧**；当连续丢帧或 IDR 丢失时，通过 Control Stream 发送 `RequestKeyFrame`。
+
+### 1.1 带宽自适应
+
+发送端根据接收端的到达反馈估计带宽，并让编码器跟随。实现位于 `crates/rcs-net/src`：`bandwidth/`（估计与探测，不碰网络和时钟）、`feedback.rs`（报文）、`media_link.rs`（每个客户端一个发送队列）、`quic_rate.rs`（代替 CUBIC 决定 QUIC 窗口）。
+
+* **协商**：客户端在 `Hello` 的 bincode 之后追加 `"RCSF"` + `u32` 特性位（bit0 = 会发送到达反馈，bit1 = 能解码 Opus）。旧主机忽略多余字节。
+* **启用条件**：客户端声明了该特性，且主机在客户端连接之前调用过 `HostMediaSender::set_max_video_bitrate`。否则保持原有行为：固定码率、不带序号。
+* **反馈**：客户端每 50 ms 用 Datagram 报告一次（Big-Endian）：
+  ```
+  Offset  Size  Field
+  0       1     kind        (0x10)
+  1       1     reserved    (0)
+  2       2     base        (u16 第一项对应的传输序号)
+  4       2     count       (u16 项数，最多 500)
+  6       8     first       (u64 首个到达时间，单位 50 微秒，接收端时钟)
+  14      2×N   delta       (i16 与上一个已到达包的时间差，单位 50 微秒；-32768 = 未到达)
+  ```
+* **探测**：连接建立、码率恢复、静止后重新运动以及长时间未探测时，用一小段更高速率的数据测试余量；没有画面可发时用 Padding（kind 3）填充，接收端只记录到达、不解码。
+* **编码器**：主机每帧读取 `video_bitrate_kbps()`，变化超过 4% 时更新编码器。所有客户端共用一个编码器，因此以最慢的客户端为准；超过约 1 秒没有反馈的客户端不参与比较。
+* **排队**：单向延迟持续高出基线 50 ms 以上时视为链路已满，目标降到实际送达速率以下，并暂时按目标的 75% 编码和发送，直到队列排空。
+* **积压**：待发视频超过 0.4 秒时丢弃新帧，排空后请求关键帧。音频始终优先。
 
 ## 2. 跨平台媒体格式契约（核心互通标准）
 
@@ -44,8 +66,12 @@
   * 每个 **IDR 关键帧（`flags & 0x01 != 0`）必须内联携带 SPS 与 PPS**（以 `00 00 00 01` start code 分隔），确保客户端任意时刻接入或丢包恢复后都能立即解码。
 * **视频编码（Phase 2 扩展）**：**HEVC (H.265) Annex-B**（VPS/SPS/PPS 内联于 IDR），用于 4K 120fps 与高压缩比场景。
 * **音频格式**：
-  * Phase 1 快速打通：`PCM s16le 48kHz Stereo`（每包 10ms = 480 samples = 1920 bytes，或 5ms = 960 bytes，单 Datagram 直达，延迟极低；局域网/Tailscale 仅需 1.5 Mbps）。
-  * Phase 2 公网优化：`Opus 48kHz Stereo`（64~128 kbps）。
+  * 网络上传输 `Opus 48kHz Stereo`：每帧 10 ms，128 kbps（含包头约 200 kbps），低延迟模式（额外 2.5 ms），单 Datagram。编解码都在 `crates/rcs-net/src/opus.rs`，平台代码只处理 PCM。
+  * 主机交出、客户端收到的都是 `PCM s16le 48kHz Stereo`（每块 10 ms = 480 samples = 1920 bytes）。
+  * Windows 声卡不是 48 kHz 时，采集和播放两侧都由 `crates/rcs-win/src/resample.rs` 转换采样率。
+  * Windows 被控端是多声道输出时，由 `crates/rcs-win/src/downmix.rs` 混成立体声：中置和环绕声道各降 3 dB，低音炮声道不混入，过载时短暂降低音量。
+  * 没有声明 Opus 特性的旧客户端仍收到 PCM（约 1.6 Mbps）；同一主机可同时服务两种客户端，帧序号各自独立。
+  * 客户端根据帧序号发现丢包，不超过 50 ms 的缺口由解码器补偿。
 
 ## 3. 键鼠与输入坐标契约
 

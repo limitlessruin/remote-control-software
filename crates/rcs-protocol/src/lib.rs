@@ -11,6 +11,18 @@ pub const MEDIA_HEADER_LEN: usize = 22;
 
 pub const MEDIA_FLAG_KEYFRAME: u8 = 0x01;
 pub const MEDIA_FLAG_END_OF_FRAME: u8 = 0x02;
+/// A big-endian u16 transport sequence number follows the payload.
+pub const MEDIA_FLAG_SEQUENCED: u8 = 0x04;
+
+/// Datagram kinds besides [`MediaKind`]. Receivers skip kinds they do not know.
+pub const MEDIA_KIND_PADDING: u8 = 3;
+pub const MEDIA_KIND_FEEDBACK: u8 = 0x10;
+
+/// The client reports the arrival time of every sequenced datagram.
+pub const FEATURE_MEDIA_FEEDBACK: u32 = 1;
+/// The client can decode Opus. Other clients get PCM.
+pub const FEATURE_OPUS_AUDIO: u32 = 2;
+const FEATURE_MAGIC: [u8; 4] = *b"RCSF";
 
 /// First byte 0x01 guarantees zero collision with QUIC v1/v2 packets (whose first byte has bit 6 or bit 7 set).
 pub const MAGIC_PROBE: [u8; 4] = [0x01, b'R', b'C', b'P'];
@@ -347,6 +359,26 @@ impl ControlMessage {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         Ok(bincode::deserialize(bytes)?)
     }
+
+    /// Appends feature bits behind the message. Peers that do not know them ignore the extra bytes.
+    pub fn to_bytes_with_features(&self, features: u32) -> Result<Vec<u8>, ProtocolError> {
+        let mut out = self.to_bytes()?;
+        out.extend_from_slice(&FEATURE_MAGIC);
+        out.extend_from_slice(&features.to_be_bytes());
+        Ok(out)
+    }
+
+    pub fn from_bytes_with_features(bytes: &[u8]) -> Result<(Self, u32), ProtocolError> {
+        let msg = Self::from_bytes(bytes)?;
+        let rest = bytes.get(bincode::serialized_size(&msg)? as usize..).unwrap_or_default();
+        let features = match rest.split_first_chunk::<4>() {
+            Some((magic, bits)) if *magic == FEATURE_MAGIC && bits.len() >= 4 => {
+                u32::from_be_bytes([bits[0], bits[1], bits[2], bits[3]])
+            }
+            _ => 0,
+        };
+        Ok((msg, features))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +569,22 @@ mod tests {
         let bytes = msg.to_bytes().unwrap();
         let decoded = ControlMessage::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn features_are_optional_in_both_directions() {
+        let msg = ControlMessage::ClipboardText("hi".into());
+        let extended = msg.to_bytes_with_features(FEATURE_MEDIA_FEEDBACK).unwrap();
+        // An old peer reads the extended message, and a new peer reads the plain one.
+        assert_eq!(ControlMessage::from_bytes(&extended).unwrap(), msg);
+        assert_eq!(
+            ControlMessage::from_bytes_with_features(&msg.to_bytes().unwrap()).unwrap(),
+            (msg.clone(), 0)
+        );
+        assert_eq!(
+            ControlMessage::from_bytes_with_features(&extended).unwrap(),
+            (msg, FEATURE_MEDIA_FEEDBACK)
+        );
     }
 
     #[test]

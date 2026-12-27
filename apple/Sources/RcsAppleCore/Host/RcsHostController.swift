@@ -218,6 +218,9 @@ public final class RcsHostController: ObservableObject {
                     callback: bridge
                 )
 
+                // The configured bitrate is the upper limit; slower connections get less.
+                rcsHost.setMaxVideoBitrateKbps(kbps: UInt32(max(500, bitrateKbps)))
+
                 enc.onEncodedFrame = { [weak self] annexB, isKeyframe, tsUs in
                     rcsHost.pushVideoFrame(
                         codec: .h264AnnexB,
@@ -232,6 +235,7 @@ public final class RcsHostController: ObservableObject {
                 }
 
                 scHost.onVideoPixelBuffer = { pixelBuffer, pts in
+                    enc.setBitrate(kbps: Int32(clamping: rcsHost.videoBitrateKbps()))
                     enc.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
                 }
 

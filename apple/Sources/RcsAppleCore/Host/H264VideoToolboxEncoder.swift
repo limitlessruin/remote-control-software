@@ -14,7 +14,7 @@ public final class H264VideoToolboxEncoder: @unchecked Sendable {
     private let width: Int32
     private let height: Int32
     private let fps: Int32
-    private let bitrateKbps: Int32
+    private var bitrateKbps: Int32
     private var forceKeyframeNext = true
 
     public init(width: Int32, height: Int32, fps: Int32, bitrateKbps: Int32) throws {
@@ -71,20 +71,7 @@ public final class H264VideoToolboxEncoder: @unchecked Sendable {
             value: NSNumber(value: 2.0)
         )
 
-        let avgBitrateBps = Int64(self.bitrateKbps) * 1000
-        VTSessionSetProperty(
-            created,
-            key: kVTCompressionPropertyKey_AverageBitRate,
-            value: NSNumber(value: avgBitrateBps)
-        )
-        // Soft peak data rate limit (bytes per second, window = 1.0s)
-        let bytesPerSec = Double(avgBitrateBps) * 1.25 / 8.0
-        let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1.0)]
-        VTSessionSetProperty(
-            created,
-            key: kVTCompressionPropertyKey_DataRateLimits,
-            value: limits as CFArray
-        )
+        Self.apply(bitrateKbps: self.bitrateKbps, to: created)
 
         VTCompressionSessionPrepareToEncodeFrames(created)
         self.session = created
@@ -92,6 +79,32 @@ public final class H264VideoToolboxEncoder: @unchecked Sendable {
 
     deinit {
         invalidate()
+    }
+
+    private static func apply(bitrateKbps: Int32, to session: VTCompressionSession) {
+        let avgBitrateBps = Int64(bitrateKbps) * 1000
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: avgBitrateBps)
+        )
+        // Soft peak data rate limit (bytes per second, window = 1.0s)
+        let bytesPerSec = Double(avgBitrateBps) * 1.25 / 8.0
+        let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1.0)]
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: limits as CFArray
+        )
+    }
+
+    /// Follows the bandwidth estimate. Changes below 4% are not worth disturbing the encoder.
+    public func setBitrate(kbps: Int32) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session, kbps > 0, abs(kbps - bitrateKbps) > bitrateKbps / 25 else { return }
+        bitrateKbps = kbps
+        Self.apply(bitrateKbps: kbps, to: session)
     }
 
     public func forceNextKeyframe() {

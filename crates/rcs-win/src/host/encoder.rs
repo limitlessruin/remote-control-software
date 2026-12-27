@@ -192,6 +192,18 @@ impl MfH264Encoder {
         }
     }
 
+    /// Changes the bitrate while encoding. Fails if the encoder has no such control.
+    pub fn set_bitrate(&self, bitrate_kbps: u32) -> Result<()> {
+        let api = self.codec_api.as_ref().context("encoder has no ICodecAPI")?;
+        unsafe {
+            api.SetValue(
+                &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                &VARIANT::from(bitrate_kbps.saturating_mul(1000)),
+            )
+            .context("set mean bitrate")
+        }
+    }
+
     pub fn encode_bgra(
         &mut self,
         bgra: &[u8],
