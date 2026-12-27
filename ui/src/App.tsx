@@ -24,6 +24,7 @@ import {
 import brandLogoUrl from "./assets/icon_64.png";
 import { MobileHome } from "./MobileHome";
 import { DEFAULT_STATE, sendNativeAction } from "./bridge";
+import { Licenses } from "./Licenses";
 import { Wallpaper, paletteFor } from "./Wallpaper";
 import { DeviceBrowser } from "./DeviceBrowser";
 import { ConnectDialog, type Attempt, type ConnectPayload } from "./ConnectDialog";
@@ -1171,6 +1172,8 @@ export function App() {
         </span>
         <span style={{ color: "var(--text-muted)" }}>›</span>
       </button>
+
+      <Licenses />
     </div>
   );
 

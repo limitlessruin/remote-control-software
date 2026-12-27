@@ -32,6 +32,12 @@ npm install
 npm run build   # 生成 ui/dist/index.html 并同步到 apple/Resources/WebUI/index.html
 ```
 
+更改 Rust 或前端依赖后，先更新第三方版权声明再构建前端（`npm ci` 之后执行；全文显示在应用的「设置 → 第三方软件许可」）：
+
+```bash
+python3 scripts/third-party-licenses.py   # 生成 THIRD_PARTY_LICENSES.txt，加 --check 只检查是否过期
+```
+
 ### 2. 编译 Windows（`RCS.exe`）
 
 ```powershell
