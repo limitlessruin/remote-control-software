@@ -222,6 +222,10 @@ async fn run_host_async(
     let target_fps = params.fps.clamp(15, 240);
     let bitrate_kbps = params.bitrate_kbps;
 
+    let bounds = Arc::new(Mutex::new(capturer.bounds));
+    let video_bounds = bounds.clone();
+    let switch = Arc::new(AtomicBool::new(false));
+    let switch_requested = switch.clone();
     let video_thread = std::thread::spawn(move || {
         let mut capturer = capturer;
         let mut encoder = match encoder::MfH264Encoder::new(width, height, target_fps, bitrate_kbps)
@@ -247,6 +251,18 @@ async fn run_host_async(
                 continue;
             }
 
+            if switch_requested.swap(false, Ordering::AcqRel) {
+                match capturer.next_display() {
+                    Ok(Some(next)) => {
+                        capturer = next;
+                        *video_bounds.lock().unwrap() = capturer.bounds;
+                        vid_kf.store(true, Ordering::Release);
+                        vid_logs.info(format!("切换显示器 {}×{}", capturer.width, capturer.height));
+                    }
+                    Ok(None) => vid_logs.info("没有其他可用显示器".to_string()),
+                    Err(err) => vid_logs.warn(format!("切换显示器失败 {err:#}")),
+                }
+            }
             if can_adapt {
                 if let Some(kbps) = vid_rt.block_on(vid_tx.video_bitrate_kbps()) {
                     if kbps.abs_diff(current_kbps) > current_kbps / 25 {
@@ -336,8 +352,11 @@ async fn run_host_async(
                             st.connected_clients.retain(|c| !c.contains(&needle));
                         }
                     }
+                    Some(HostEvent::Input(rcs_protocol::InputEvent::NextDisplay)) => {
+                        switch.store(true, Ordering::Release);
+                    }
                     Some(HostEvent::Input(ev)) => {
-                        input::inject_input(&ev);
+                        input::inject_input(&ev, *bounds.lock().unwrap());
                     }
                     Some(HostEvent::RequestKeyFrame) => {
                         keyframe_requested.store(true, Ordering::Release);

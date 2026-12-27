@@ -9,11 +9,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 
-pub fn inject_input(event: &InputEvent) {
+pub fn inject_input(event: &InputEvent, screen: windows::Win32::Foundation::RECT) {
     match event {
         InputEvent::MouseMoveAbsolute { x, y } => {
-            let nx = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-            let ny = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            };
+            let map = |v: f32, first: i32, end: i32, origin, size| unsafe {
+                let pixel = first + (v.clamp(0.0, 1.0) * (end - first - 1) as f32).round() as i32;
+                let offset = pixel - GetSystemMetrics(origin);
+                ((offset as f64 + 0.5) * 65536.0 / GetSystemMetrics(size).max(1) as f64)
+                    .clamp(0.0, 65535.0) as i32
+            };
+            let nx = map(*x, screen.left, screen.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN);
+            let ny = map(*y, screen.top, screen.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN);
             send_mouse(
                 nx,
                 ny,
@@ -52,6 +61,7 @@ pub fn inject_input(event: &InputEvent) {
                 send_key(vk, *pressed);
             }
         }
+        InputEvent::NextDisplay => {}
         InputEvent::Gamepad(_) => {
             // Phase 2: ViGEmBus virtual Xbox 360 / DualShock 4 controller injection
         }

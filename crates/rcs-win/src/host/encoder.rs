@@ -421,24 +421,33 @@ fn scan_h264_nals(data: &[u8], cached_sps_pps: &mut Vec<u8>) -> (bool, bool) {
 pub fn bgra_to_nv12(
     bgra: &[u8],
     src_w: usize,
-    _src_h: usize,
+    src_h: usize,
     w: usize,
     h: usize,
     nv12: &mut [u8],
 ) {
+    // Sample the selected display directly into NV12. No second full-size BGRA frame.
+    let same_size = src_w == w && src_h == h;
     let y_size = w * h;
     let (y_plane, uv_plane) = nv12.split_at_mut(y_size);
     let src_stride = src_w * 4;
 
     for row in (0..h).step_by(2) {
-        let row0 = &bgra[row * src_stride..row * src_stride + w * 4];
-        let row1 = &bgra[(row + 1) * src_stride..(row + 1) * src_stride + w * 4];
+        let rows = |y: usize| {
+            let start = if same_size { y } else { y * src_h / h } * src_stride;
+            &bgra[start..start + src_stride]
+        };
+        let row0 = rows(row);
+        let row1 = rows(row + 1);
         let (y0_out, y1_out) = y_plane[row * w..(row + 2) * w].split_at_mut(w);
         let uv_out = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
 
         for col in (0..w).step_by(2) {
-            let p00 = col * 4;
-            let p01 = p00 + 4;
+            let (p00, p01) = if same_size {
+                (col * 4, (col + 1) * 4)
+            } else {
+                (col * src_w / w * 4, (col + 1) * src_w / w * 4)
+            };
 
             let b00 = row0[p00] as i32;
             let g00 = row0[p00 + 1] as i32;
@@ -471,6 +480,30 @@ pub fn bgra_to_nv12(
             let v = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
             uv_out[col] = u;
             uv_out[col + 1] = v;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bgra_to_nv12;
+
+    #[test]
+    fn switch_display_keeps_the_negotiated_canvas() {
+        for (sw, sh) in [(2, 2), (4, 4), (6, 8), (7, 3)] {
+            let mut src = vec![0; sw * sh * 4];
+            for (index, pixel) in src.chunks_exact_mut(4).enumerate() {
+                pixel.fill((index * 4) as u8);
+            }
+            let mut dst = [0; 24];
+            bgra_to_nv12(&src, sw, sh, 4, 4, &mut dst);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let sample = ((y * sh / 4) * sw + x * sw / 4) * 4;
+                    assert_eq!(dst[4 * y + x] as usize, 16 + (220 * sample + 128) / 256);
+                }
+            }
+            assert_eq!(&dst[16..], &[128; 8]);
         }
     }
 }

@@ -176,6 +176,7 @@ pub enum FfiInputEvent {
     MouseWheel { dx: i32, dy: i32 },
     Key { hid_usage: u16, pressed: bool },
     Gamepad { state: FfiGamepadState },
+    NextDisplay,
 }
 
 impl From<FfiInputEvent> for InputEvent {
@@ -189,6 +190,7 @@ impl From<FfiInputEvent> for InputEvent {
             },
             FfiInputEvent::MouseWheel { dx, dy } => Self::MouseWheel { dx, dy },
             FfiInputEvent::Key { hid_usage, pressed } => Self::Key { hid_usage, pressed },
+            FfiInputEvent::NextDisplay => Self::NextDisplay,
             FfiInputEvent::Gamepad { state } => Self::Gamepad(state.into()),
         }
     }
@@ -205,6 +207,7 @@ impl From<InputEvent> for FfiInputEvent {
             },
             InputEvent::MouseWheel { dx, dy } => Self::MouseWheel { dx, dy },
             InputEvent::Key { hid_usage, pressed } => Self::Key { hid_usage, pressed },
+            InputEvent::NextDisplay => Self::NextDisplay,
             InputEvent::Gamepad(state) => Self::Gamepad {
                 state: state.into(),
             },
@@ -254,6 +257,7 @@ pub struct FfiAudioFrame {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSessionInfo {
+    pub can_switch_display: bool,
     pub host_name: String,
     pub width: u32,
     pub height: u32,
@@ -446,6 +450,7 @@ impl RcsClient {
         callback: Box<dyn RcsClientCallback>,
     ) -> Arc<Self> {
         let info = FfiSessionInfo {
+            can_switch_display: session.can_switch_display,
             host_name: session.ack.host_name.clone(),
             width: session.ack.width,
             height: session.ack.height,

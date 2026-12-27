@@ -43,7 +43,7 @@ fn total_for(video_kbps: u32, opus: bool) -> i64 {
 #[derive(Default)]
 struct Queue {
     audio: VecDeque<Bytes>,
-    video: VecDeque<Bytes>,
+    video: VecDeque<(Bytes, Instant)>,
     video_bytes: i64,
     /// Frames were left out, so nothing can be decoded before the next keyframe.
     broken: bool,
@@ -92,6 +92,7 @@ impl MediaLink {
             control,
             opus,
             epoch: Instant::now(),
+            idle: true,
             budget: 0.0,
             refilled: 0,
             ticked: 0,
@@ -128,7 +129,8 @@ impl MediaLink {
             return;
         }
         q.video_bytes += packets.iter().map(|p| wire(p.len())).sum::<i64>();
-        q.video.extend(packets.iter().cloned());
+        let queued = Instant::now();
+        q.video.extend(packets.iter().cloned().map(|p| (p, queued)));
         drop(q);
         self.shared.wake.notify_one();
     }
@@ -140,12 +142,31 @@ impl MediaLink {
 
     /// The video bitrate this client can take.
     pub fn video_kbps(&self) -> Option<u32> {
-        (!self.shared.closed.load(Ordering::Relaxed))
-            .then(|| (self.shared.video_bps.load(Ordering::Relaxed) / 1000) as u32)
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pacing = self.shared.pacing_bps.load(Ordering::Relaxed);
+        let scale = self.shared.queue.lock().unwrap().encoder_scale(Instant::now(), pacing);
+        let target = self.shared.video_bps.load(Ordering::Relaxed);
+        let scaled = (target as f64 * scale) as u64;
+        Some((scaled.max(target.min(MIN_VIDEO_BPS as u64)) / 1000) as u32)
     }
 }
 
 impl Queue {
+    // Give the oldest frame 100 ms including its remaining transmission time.
+    // Reduce new encoder input instead of exceeding the congestion controller's rate.
+    fn encoder_scale(&self, now: Instant, pacing: u64) -> f64 {
+        let Some((_, queued)) = self.video.front() else { return 1.0 };
+        let remaining = (0.100 - now.duration_since(*queued).as_secs_f64()).max(0.0);
+        let backlog = self.backlog(pacing);
+        if backlog <= remaining {
+            1.0
+        } else {
+            (remaining / backlog).max(0.5)
+        }
+    }
+
     /// Seconds until the waiting video has left.
     fn backlog(&self, pacing_bps: u64) -> f64 {
         self.video_bytes as f64 * 8.0 / (pacing_bps.max(1) as f64)
@@ -155,7 +176,7 @@ impl Queue {
         if let Some(p) = self.audio.pop_front() {
             return Some((p, true));
         }
-        let p = self.video.pop_front()?;
+        let (p, _) = self.video.pop_front()?;
         self.video_bytes -= wire(p.len());
         Some((p, false))
     }
@@ -167,6 +188,7 @@ struct Pump {
     control: BandwidthControl,
     opus: bool,
     epoch: Instant,
+    idle: bool,
     budget: f64, // bits
     refilled: Micros,
     ticked: Micros,
@@ -256,10 +278,11 @@ impl Pump {
             let now = self.now();
             let rate = self.shared.pacing_bps.load(Ordering::Relaxed) as f64;
             let mut q = self.shared.queue.lock().unwrap();
-            let next = q.audio.front().or(q.video.front()).map(|p| wire(p.len()));
+            let next = q.audio.front().or_else(|| q.video.front().map(|(p, _)| p)).map(|p| wire(p.len()));
             // Unused time is not saved up beyond a small burst. While packets wait, a longer
             // span makes up for coarse timers.
-            let burst = if next.is_some() { 0.02 } else { 0.005 };
+            let burst = if self.idle || next.is_none() { 0.0 } else { 0.02 };
+            self.idle = next.is_none();
             self.budget = (self.budget + rate * (now - self.refilled) as f64 / 1e6).min(rate * burst);
             self.refilled = now;
 
@@ -286,7 +309,7 @@ impl Pump {
             }
             // Audio never waits; it is small and late audio is audible. During a probe other
             // packets would compete with it and spoil the result.
-            if next.is_none() || self.control.probing().is_some() || (q.audio.is_empty() && self.budget <= 0.0) {
+            if next.is_none() || self.control.probing().is_some() || (q.audio.is_empty() && self.budget < 0.0) {
                 let wait = match next {
                     Some(_) => Duration::from_secs_f64((-self.budget / rate.max(1.0)).clamp(0.001, 0.02)),
                     None => Duration::from_micros((self.ticked + TICK - now).clamp(1_000, TICK) as u64),
@@ -307,5 +330,27 @@ impl Pump {
         if audio {
             self.audio.0 += wire(packet.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_video_reduces_encoder_input_until_drained() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        let rate = 800_000;
+        let data = Bytes::from_static(b"frame");
+        q.video_bytes = wire(data.len());
+        q.video.push_back((data, now));
+        assert_eq!(q.encoder_scale(now, rate), 1.0);
+        assert_eq!(q.encoder_scale(now + Duration::from_millis(110), rate), 0.5);
+        q.audio.push_back(Bytes::from_static(b"audio"));
+        assert!(q.pop().unwrap().1);
+        assert!(!q.pop().unwrap().1);
+        assert_eq!(q.video_bytes, 0);
+        assert_eq!(q.encoder_scale(now + Duration::from_millis(110), rate), 1.0);
     }
 }

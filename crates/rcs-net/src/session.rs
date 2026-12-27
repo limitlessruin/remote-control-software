@@ -13,13 +13,13 @@ use bytes::Bytes;
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
 use rcs_protocol::{
     ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
-    StreamProfile, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
+    StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
 };
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::net::TcpStream;
+
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
@@ -116,7 +116,13 @@ pub enum HostEvent {
     },
 }
 
+// Zero clears the client override. Keep the host and network ceilings independent.
+fn requested_limit(kbps: u32) -> u32 {
+    if kbps == 0 { u32::MAX } else { kbps.max(500) }
+}
+
 struct ActiveClient {
+    requested_kbps: u32,
     conn: Connection,
     control_tx: Arc<Mutex<SendStream>>,
     /// Set if the client reports arrivals. Other clients get media at a fixed bitrate.
@@ -208,7 +214,12 @@ impl HostMediaSender {
         let links = || clients.iter().filter_map(|c| c.link.as_ref());
         let heard = links().filter(|l| l.is_heard()).filter_map(MediaLink::video_kbps).min();
         let slowest = heard.or_else(|| links().filter_map(MediaLink::video_kbps).min());
-        (max > 0).then(|| slowest.unwrap_or(max).min(max))
+        let requested = clients.iter()
+            .filter(|c| c.link.as_ref().is_none_or(MediaLink::is_heard) || heard.is_none())
+            .map(|c| c.requested_kbps)
+            .min()
+            .unwrap_or(max);
+        (max > 0).then(|| slowest.unwrap_or(max).min(max).min(requested))
     }
 
     // A separate stream keeps optional previews out of the control protocol.
@@ -287,6 +298,10 @@ impl HostServer {
         let server_config = make_server_config()?;
         let udp_sock: Arc<RcsUdpSocket> = make_host_socket(config.bind_addr)
             .with_context(|| format!("bind UDP host socket on {}", config.bind_addr))?;
+        #[cfg(target_os = "macos")]
+        if let Some(relay) = &config.relay_addr {
+            udp_sock.bind_interface(relay)?;
+        }
         let actual_port = udp_sock.local_addr_direct()?.port();
 
         let endpoint = Endpoint::new_with_abstract_socket(
@@ -440,7 +455,9 @@ async fn handle_incoming(
         video_codec: config.video_codec,
         audio_codec: config.audio_codec.map(|c| if opus { MediaCodec::Opus48kStereo } else { c }),
     };
-    write_control(&mut send, &ControlMessage::HelloAck(ack))
+    let reply = ControlMessage::HelloAck(ack)
+        .to_bytes_with_features(features & FEATURE_DISPLAY_SWITCH)?;
+    write_frame(&mut send, &reply)
         .await
         .context("send HelloAck")?;
 
@@ -454,6 +471,7 @@ async fn handle_incoming(
         })
     });
     clients.write().await.push(ActiveClient {
+        requested_kbps: requested_limit(hello.preferred_bitrate_kbps),
         conn: conn.clone(),
         control_tx: control_tx.clone(),
         link,
@@ -500,6 +518,11 @@ async fn handle_incoming(
                 bitrate_kbps,
                 profile,
             }) => {
+                if let Some(active) = clients.write().await.iter_mut()
+                    .find(|c| c.conn.stable_id() == conn_id)
+                {
+                    active.requested_kbps = requested_limit(bitrate_kbps);
+                }
                 let _ = events_tx
                     .send(HostEvent::UpdateConfig {
                         fps,
@@ -545,6 +568,7 @@ pub struct ClientSession {
     conn: Connection,
     control_tx: Arc<Mutex<SendStream>>,
     pub ack: HelloAck,
+    pub can_switch_display: bool,
     pub route: ConnectionRoute,
     rtt_us: Arc<AtomicU64>,
     video_rx_count: Arc<AtomicU64>,
@@ -614,8 +638,10 @@ impl ClientSession {
     ) -> Result<Self> {
         let tcp_addr = resolve_socket_addr(relay_addr).await?;
         let udp_sock = make_client_socket()?;
+        #[cfg(target_os = "macos")]
+        udp_sock.bind_interface(relay_addr)?;
         let local_port = udp_sock.local_addr_direct()?.port();
-        let client_lan_addrs = detect_lan_addrs(local_port);
+        let client_lan_addrs = if force_relay { Vec::new() } else { detect_lan_addrs(local_port) };
 
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -625,19 +651,24 @@ impl ClientSession {
         )?;
         endpoint.set_default_client_config(make_client_config()?);
 
-        // Step 1: Connect signaling TCP and ask for ConnectOffer
-        let mut stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(tcp_addr))
-            .await
-            .context("connect to public relay server timed out")??;
-        let _ = stream.set_nodelay(true);
-
-        // Quick STUN probe using default UDP port (tcp_port + 1) best-effort before requesting offer
+        // NAT discovery and TCP setup are independent. Fail fast on a TCP error.
         let guessed_udp = SocketAddr::new(tcp_addr.ip(), tcp_addr.port().saturating_add(1));
-        let client_public_addr = udp_sock
-            .probe_public_addr(guessed_udp)
-            .await
-            .ok()
-            .map(|a| a.to_string());
+        let (mut stream, client_public_addr) = tokio::try_join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(6), crate::relay_client::connect_tcp(tcp_addr, relay_addr))
+                    .await
+                    .context("connect to public relay server timed out")?
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                if force_relay {
+                    return Ok(None);
+                }
+                let addr = udp_sock.probe_public_addr(guessed_udp).await.ok();
+                Ok(addr.map(|a| a.to_string()))
+            }
+        )?;
+        let _ = stream.set_nodelay(true);
 
         write_relay_msg(
             &mut stream,
@@ -707,8 +738,7 @@ impl ClientSession {
                     punch_sock.send_punch_burst(&punch_targets, session_id).await;
                 });
 
-                // Give host 150ms to fire its own hole-punch burst, then race direct QUIC connects
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                // QUIC Initial packets also open NAT mappings. Let retries overlap the burst.
                 if let Some((conn, route)) = race_direct_connect(&endpoint, &candidates).await {
                     info!("Session {session_id}: connected directly via {}", route.label());
                     return Self::finish_handshake(
@@ -736,7 +766,7 @@ impl ClientSession {
             endpoint.connect(vaddr, "rcs.local").context("start relayed QUIC connect")?,
         )
         .await
-        .context("relayed QUIC connection timed out")?
+        .with_context(|| format!("中继握手超时，信令已连通，请检查双方到 {relay_udp_addr} 的 UDP 路由"))?
         .context("relayed QUIC handshake failed")?;
 
         info!(
@@ -782,10 +812,11 @@ impl ClientSession {
             want_audio: true,
         };
         let hello = ControlMessage::Hello(hello)
-            .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO)?;
+            .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO | FEATURE_DISPLAY_SWITCH)?;
         write_frame(&mut send, &hello).await?;
 
-        let ack = match read_control(&mut recv).await? {
+        let (reply, features) = ControlMessage::from_bytes_with_features(&read_frame(&mut recv).await?)?;
+        let ack = match reply {
             ControlMessage::HelloAck(ack) => ack,
             other => return Err(anyhow!("unexpected handshake response: {other:?}")),
         };
@@ -838,7 +869,9 @@ impl ClientSession {
             let mut video_reassembler = FrameReassembler::new(8);
             let mut audio_reassembler = FrameReassembler::new(8);
             let mut audio_receiver = AudioReceiver::default();
-            let mut consecutive_drops: u64 = 0;
+            let mut last_frame: Option<u32> = None;
+            let mut broken = false;
+            let mut asked: Option<std::time::Instant> = None;
             let mut recorder = ArrivalRecorder::default();
             let epoch = Instant::now();
             let mut report = tokio::time::interval(FEEDBACK_INTERVAL);
@@ -867,26 +900,29 @@ impl ClientSession {
                             if let Ok(res) = video_reassembler.push_datagram(datagram) {
                                 if res.dropped_frames > 0 {
                                     v_drop.fetch_add(res.dropped_frames, Ordering::Relaxed);
-                                    consecutive_drops += res.dropped_frames;
-                                    if consecutive_drops >= 3 {
-                                        consecutive_drops = 0;
-                                        // Waiting here would delay arrival times.
-                                        let ctrl = dg_ctrl.clone();
-                                        tokio::spawn(async move {
-                                            let mut tx = ctrl.lock().await;
-                                            let _ = write_control(
-                                                &mut tx,
-                                                &ControlMessage::RequestKeyFrame,
-                                            )
-                                            .await;
-                                        });
-                                    }
+                                    broken = true;
                                 }
                                 if let Some(frame) = res.frame {
-                                    consecutive_drops = 0;
+                                    // Later frames build on a missing one, until the next keyframe.
+                                    if frame.is_keyframe {
+                                        broken = false;
+                                    } else if last_frame.is_some_and(|id| frame.frame_id != id.wrapping_add(1)) {
+                                        broken = true;
+                                    }
+                                    last_frame = Some(frame.frame_id);
                                     v_rx.fetch_add(1, Ordering::Relaxed);
                                     let _ = dg_events.try_send(ClientEvent::VideoFrame(frame));
                                 }
+                            }
+                            // Keyframes are large, so a lossy link must not ask for them constantly.
+                            if broken && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                                asked = Some(std::time::Instant::now());
+                                // Waiting here would delay arrival times.
+                                let ctrl = dg_ctrl.clone();
+                                tokio::spawn(async move {
+                                    let mut tx = ctrl.lock().await;
+                                    let _ = write_control(&mut tx, &ControlMessage::RequestKeyFrame).await;
+                                });
                             }
                         } else if kind_byte == MediaKind::Audio as u8 {
                             if let Ok(res) = audio_reassembler.push_datagram(datagram) {
@@ -937,6 +973,7 @@ impl ClientSession {
             conn,
             control_tx,
             ack,
+            can_switch_display: features & FEATURE_DISPLAY_SWITCH != 0,
             route,
             rtt_us,
             video_rx_count,
@@ -947,6 +984,9 @@ impl ClientSession {
     }
 
     pub async fn send_input(&self, event: InputEvent) -> Result<()> {
+        if matches!(event, InputEvent::NextDisplay) && !self.can_switch_display {
+            return Err(anyhow!("host does not support switching displays"));
+        }
         let mut tx = self.control_tx.lock().await;
         write_control(&mut tx, &ControlMessage::Input(event)).await
     }
@@ -1182,6 +1222,20 @@ mod tests {
             }
         }
         assert!(got_input);
+        assert!(client.can_switch_display);
+        client.send_input(InputEvent::NextDisplay).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), server.next_event()).await.unwrap();
+        assert!(matches!(event, Some(HostEvent::Input(InputEvent::NextDisplay))));
+
+        // This client connected before adaptation was enabled, isolating the explicit caps.
+        media_tx.set_max_video_bitrate(25_000);
+        assert_eq!(media_tx.video_bitrate_kbps().await, Some(20_000));
+        for (requested, expected) in [(4000, 4000), (1, 500), (0, 25_000), (30_000, 25_000)] {
+            client.update_config(60, requested, StreamProfile::Balanced).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(2), server.next_event()).await.unwrap();
+            assert!(matches!(event, Some(HostEvent::UpdateConfig { .. })));
+            assert_eq!(media_tx.video_bitrate_kbps().await, Some(expected));
+        }
 
         let peer = media_tx.clients.read().await[0].conn.remote_address();
         media_tx.send_wallpaper(peer, b"preview").await.unwrap();

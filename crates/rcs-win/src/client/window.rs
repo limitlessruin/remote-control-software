@@ -28,7 +28,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
+pub enum QuickAction {
+    Limit(u32),
+    Refresh,
+    ToggleAudio,
+}
+
 struct WindowState {
+    can_switch: bool,
+    quick_tx: UnboundedSender<QuickAction>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     input_tx: UnboundedSender<InputEvent>,
     gaming_lock: bool,
@@ -81,6 +89,8 @@ pub fn run_window_loop(
     init_w: u32,
     init_h: u32,
     input_tx: UnboundedSender<InputEvent>,
+    can_switch: bool,
+    quick_tx: UnboundedSender<QuickAction>,
     on_ready: impl FnOnce(ClientWindowHandle) + Send + 'static,
 ) -> Result<()> {
     unsafe {
@@ -124,6 +134,8 @@ pub fn run_window_loop(
             WindowState {
                 latest_frame: latest_frame.clone(),
                 input_tx,
+                can_switch,
+                quick_tx,
                 gaming_lock: false,
             },
         );
@@ -294,8 +306,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u16;
-            if vk == 0x78 {
-                toggle_gaming_lock(hwnd, key);
+            if matches!(vk, 0x77 | 0x78) {
+                if lparam.0 & (1 << 30) == 0 {
+                    if vk == 0x77 {
+                        show_controls(hwnd, key);
+                    } else {
+                        toggle_gaming_lock(hwnd, key);
+                    }
+                }
                 return LRESULT(0);
             }
             if let Some(hid) = win_vk_to_hid(vk) {
@@ -311,7 +329,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = (wparam.0 & 0xFFFF) as u16;
-            if vk == 0x78 {
+            if matches!(vk, 0x77 | 0x78) {
                 return LRESULT(0);
             }
             if let Some(hid) = win_vk_to_hid(vk) {
@@ -338,6 +356,58 @@ unsafe extern "system" fn wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// TrackPopupMenu runs a nested message loop. Never hold the window map lock here.
+unsafe fn show_controls(hwnd: HWND, key: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, MF_SEPARATOR, MF_STRING,
+        TPM_RETURNCMD, TPM_NONOTIFY,
+    };
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let locked = windows_map().lock().unwrap().get(&key).is_some_and(|s| s.gaming_lock);
+    if locked {
+        toggle_gaming_lock(hwnd, key);
+    }
+    for (id, label) in [
+        (1, "自动码率（主机上限）"),
+        (2, "省流量 · 4 Mbps"),
+        (3, "办公 · 8 Mbps"),
+        (4, "均衡 · 12 Mbps"),
+        (5, "高清 · 20 Mbps"),
+        (0, ""),
+        (10, "切换到下一台显示器"),
+        (6, "刷新画面"),
+        (7, "切换静音"),
+        (8, "切换指针锁定    F9"),
+        (9, "断开连接"),
+    ] {
+        if id == 10 && !windows_map().lock().unwrap().get(&key).is_some_and(|s| s.can_switch) { continue; }
+        let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(to_wide(label).as_ptr()));
+    }
+    let mut point = POINT { x: 16, y: 16 };
+    let _ = ClientToScreen(hwnd, &mut point);
+    let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, hwnd, None).0;
+    let _ = DestroyMenu(menu);
+    if locked {
+        toggle_gaming_lock(hwnd, key);
+    }
+    let action = match id {
+        1..=5 => QuickAction::Limit([0, 4000, 8000, 12000, 20000][id as usize - 1]),
+        10 => return send_ev(key, InputEvent::NextDisplay),
+        6 => QuickAction::Refresh,
+        7 => QuickAction::ToggleAudio,
+        8 => return toggle_gaming_lock(hwnd, key),
+        9 => {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            return;
+        }
+        _ => return,
+    };
+    if let Some(state) = windows_map().lock().unwrap().get(&key) {
+        let _ = state.quick_tx.send(action);
+    }
 }
 
 unsafe fn toggle_gaming_lock(hwnd: HWND, key: isize) {

@@ -22,6 +22,7 @@ pub const MEDIA_KIND_FEEDBACK: u8 = 0x10;
 pub const FEATURE_MEDIA_FEEDBACK: u32 = 1;
 /// The client can decode Opus. Other clients get PCM.
 pub const FEATURE_OPUS_AUDIO: u32 = 2;
+pub const FEATURE_DISPLAY_SWITCH: u32 = 4;
 const FEATURE_MAGIC: [u8; 4] = *b"RCSF";
 
 /// First byte 0x01 guarantees zero collision with QUIC v1/v2 packets (whose first byte has bit 6 or bit 7 set).
@@ -326,6 +327,7 @@ pub enum InputEvent {
     MouseWheel { dx: i32, dy: i32 },
     Key { hid_usage: u16, pressed: bool },
     Gamepad(GamepadState),
+    NextDisplay,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

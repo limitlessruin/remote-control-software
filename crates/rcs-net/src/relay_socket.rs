@@ -79,6 +79,11 @@ impl RcsUdpSocket {
         }))
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn bind_interface(&self, relay: &str) -> io::Result<()> {
+        crate::relay_client::bind_interface(self.inner.as_ref(), relay)
+    }
+
     pub fn local_addr_direct(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
@@ -120,9 +125,11 @@ impl RcsUdpSocket {
     /// Sends keepalive registration packets to the relay server so it learns our NAT port immediately.
     pub async fn send_relay_reg(&self, session_id: u64, relay_udp_addr: SocketAddr) {
         let reg = encode_relay_reg(session_id, self.local_role);
-        for _ in 0..3 {
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
             let _ = self.inner.send_to(&reg, relay_udp_addr).await;
-            tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
 

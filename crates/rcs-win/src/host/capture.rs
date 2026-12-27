@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 
 pub struct DxgiCapturer {
     monitor_index: u32,
+    pub bounds: windows::Win32::Foundation::RECT,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
@@ -45,11 +46,12 @@ impl DxgiCapturer {
             let device = device.ok_or_else(|| anyhow!("no D3D11 device"))?;
             let context = context.ok_or_else(|| anyhow!("no D3D11 context"))?;
 
-            let (duplication, staging, width, height) =
+            let (duplication, staging, width, height, bounds) =
                 Self::create_duplication(&device, monitor_index)?;
 
             Ok(Self {
                 monitor_index,
+                bounds,
                 device,
                 context,
                 duplication,
@@ -64,7 +66,7 @@ impl DxgiCapturer {
     unsafe fn create_duplication(
         device: &ID3D11Device,
         monitor_index: u32,
-    ) -> Result<(IDXGIOutputDuplication, ID3D11Texture2D, u32, u32)> {
+    ) -> Result<(IDXGIOutputDuplication, ID3D11Texture2D, u32, u32, windows::Win32::Foundation::RECT)> {
         let dxgi_device: IDXGIDevice = device.cast()?;
         let adapter = dxgi_device.GetAdapter()?;
         let output = adapter
@@ -72,6 +74,8 @@ impl DxgiCapturer {
             .with_context(|| format!("monitor index {monitor_index} not found"))?;
         let output1: IDXGIOutput1 = output.cast()?;
         let desc = output.GetDesc()?;
+        let bounds = desc.DesktopCoordinates;
+        anyhow::ensure!(desc.AttachedToDesktop.as_bool(), "screen is detached");
         let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
         let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
 
@@ -97,15 +101,31 @@ impl DxgiCapturer {
         let mut staging = None;
         device.CreateTexture2D(&tex_desc, None, Some(&mut staging))?;
         let staging = staging.ok_or_else(|| anyhow!("CreateTexture2D staging failed"))?;
-        Ok((duplication, staging, width, height))
+        Ok((duplication, staging, width, height, bounds))
+    }
+
+    pub fn next_display(&self) -> Result<Option<Self>> {
+        unsafe {
+            let device: IDXGIDevice = self.device.cast()?;
+            let adapter = device.GetAdapter()?;
+            let count = (0..32).take_while(|&i| adapter.EnumOutputs(i).is_ok()).count() as u32;
+            for step in 1..=count {
+                let index = (self.monitor_index + step) % count;
+                if index != self.monitor_index && adapter.EnumOutputs(index)?.GetDesc()?.AttachedToDesktop.as_bool() {
+                    return Self::new(index).map(Some);
+                }
+            }
+            Ok(None)
+        }
     }
 
     pub fn recreate(&mut self) -> Result<()> {
         unsafe {
-            let (duplication, staging, width, height) =
+            let (duplication, staging, width, height, bounds) =
                 Self::create_duplication(&self.device, self.monitor_index)?;
             self.duplication = duplication;
             self.staging = staging;
+            self.bounds = bounds;
             self.width = width;
             self.height = height;
             self.bgra_buf.resize((width * height * 4) as usize, 0);

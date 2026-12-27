@@ -160,6 +160,9 @@ pub fn run_blocking_session(
         st.last_error = None;
     }
 
+    let (quick_tx, mut quick_rx) = tokio::sync::mpsc::unbounded_channel();
+    let profile = params.profile;
+    let fps = session.ack.fps;
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
     let window_open = Arc::new(AtomicBool::new(true));
     let win_open_worker = window_open.clone();
@@ -167,10 +170,10 @@ pub fn run_blocking_session(
     let audio_enabled = params.audio_enabled;
 
     let init_title =
-        format!("RCS - {host_name} [{route_label}] ({width}x{height}) [F9: 游戏指针锁定]");
+        format!("RCS - {host_name} [{route_label}] ({width}x{height}) [F8: 快捷菜单 · F9: 指针锁定]");
     let host_name_worker = host_name.clone();
     let route_worker = route_label.clone();
-    let window_res = window::run_window_loop(&init_title, width, height, input_tx, move |win_handle| {
+    let window_res = window::run_window_loop(&init_title, width, height, input_tx, session.can_switch_display, quick_tx, move |win_handle| {
         std::thread::spawn(move || {
             let host_name = host_name_worker;
             let mut decoder = match decoder::MfH264Decoder::new(width, height) {
@@ -181,7 +184,7 @@ pub fn run_blocking_session(
                     return;
                 }
             };
-            let audio_player = if audio_enabled {
+            let mut audio_player = if audio_enabled {
                 Some(audio_out::AudioPlayer::start())
             } else {
                 None
@@ -198,6 +201,21 @@ pub fn run_blocking_session(
                     }
                     tokio::select! {
                         _ = tick.tick() => {}
+                        Some(action) = quick_rx.recv() => {
+                            match action {
+                                window::QuickAction::Limit(kbps) => {
+                                    if let Err(err) = session.update_config(fps, kbps, profile).await {
+                                        logs_worker.warn(format!("调整码率失败: {err}"));
+                                    }
+                                }
+                                window::QuickAction::Refresh => { let _ = session.request_keyframe().await; }
+                                window::QuickAction::ToggleAudio => {
+                                    if audio_player.take().is_none() {
+                                        audio_player = Some(audio_out::AudioPlayer::start());
+                                    }
+                                }
+                            }
+                        }
                         Some(inp) = input_rx.recv() => {
                             let _ = session.send_input(inp).await;
                         }
@@ -238,7 +256,7 @@ pub fn run_blocking_session(
                         let s = session.stats();
                         let rtt_ms = s.rtt_us as f64 / 1000.0;
                         let title = format!(
-                            "RCS - {host_name} [{route_worker}] | {frames_in_sec} FPS | RTT {rtt_ms:.1} ms | 丢帧 {} | [F9: 游戏指针锁定]",
+                            "RCS - {host_name} [{route_worker}] | {frames_in_sec} FPS | RTT {rtt_ms:.1} ms | 丢帧 {} | [F8: 快捷菜单 · F9: 指针锁定]",
                             s.video_frames_dropped
                         );
                         win_handle.set_title(&title);

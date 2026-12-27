@@ -33,6 +33,8 @@ pub async fn read_relay_msg<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<R
 
 /// Resolves a `host:port` string (supporting DNS names or IP literals) to a `SocketAddr`.
 pub async fn resolve_socket_addr(addr_str: &str) -> Result<SocketAddr> {
+    #[cfg(target_os = "macos")]
+    let addr_str = addr_str.split_once('@').map_or(addr_str, |(addr, _)| addr);
     if let Ok(sa) = addr_str.parse::<SocketAddr>() {
         return Ok(sa);
     }
@@ -46,9 +48,9 @@ pub async fn resolve_socket_addr(addr_str: &str) -> Result<SocketAddr> {
 /// Queries the public relay server for all currently online devices sharing `token`.
 pub async fn list_online_peers(relay_addr: &str, token: &str) -> Result<Vec<PeerInfo>> {
     let addr = resolve_socket_addr(relay_addr).await?;
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), connect_tcp(addr, relay_addr))
         .await
-        .context("connect to relay server timed out")??;
+        .with_context(|| format!("连接信令服务器 {addr} 超时，请检查 TCP 路由与应用联网权限"))??;
     let _ = stream.set_nodelay(true);
     write_relay_msg(
         &mut stream,
@@ -107,7 +109,7 @@ async fn run_host_relay_once(
     stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let tcp_addr = resolve_socket_addr(&reg.relay_addr).await?;
-    let mut stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(tcp_addr))
+    let mut stream = tokio::time::timeout(Duration::from_secs(6), connect_tcp(tcp_addr, &reg.relay_addr))
         .await
         .context("relay TCP connect timeout")??;
     let _ = stream.set_nodelay(true);
@@ -130,7 +132,9 @@ async fn run_host_relay_once(
     )
     .await?;
 
-    let relay_udp_port = match read_relay_msg(&mut stream).await? {
+    let registration = tokio::time::timeout(Duration::from_secs(6), read_relay_msg(&mut stream))
+        .await.context("relay registration response timed out")??;
+    let relay_udp_port = match registration {
         RelayMessage::Registered {
             accepted: true,
             relay_udp_port,
@@ -173,52 +177,60 @@ async fn run_host_relay_once(
     let mut hb = tokio::time::interval(Duration::from_secs(20));
 
     loop {
-        tokio::select! {
-            _ = &mut *stop_rx => return Ok(()),
-            _ = hb.tick() => {
-                write_relay_msg(
-                    &mut writer,
-                    &RelayMessage::Heartbeat {
-                        device_id: reg.device_id.clone(),
-                    },
-                )
-                .await?;
-            }
-            msg = read_relay_msg(&mut reader) => {
-                match msg? {
-                    RelayMessage::IncomingConnect {
-                        session_id,
-                        client_public_addr,
-                        client_lan_addrs,
-                        relay_udp_port,
-                    } => {
-                        let r_udp = SocketAddr::new(tcp_addr.ip(), relay_udp_port);
-                        let mut targets: Vec<SocketAddr> = Vec::new();
-                        for s in client_lan_addrs {
-                            if let Ok(sa) = s.parse::<SocketAddr>() {
-                                targets.push(sa);
-                            }
-                        }
-                        if let Some(ps) = client_public_addr {
-                            if let Ok(sa) = ps.parse::<SocketAddr>() {
-                                if !targets.contains(&sa) {
+        // Keep partially received frames alive when a heartbeat wins the select.
+        let message = read_relay_msg(&mut reader);
+        tokio::pin!(message);
+        loop {
+            tokio::select! {
+                _ = &mut *stop_rx => return Ok(()),
+                _ = hb.tick() => {
+                    write_relay_msg(
+                        &mut writer,
+                        &RelayMessage::Heartbeat {
+                            device_id: reg.device_id.clone(),
+                        },
+                    )
+                    .await?;
+                }
+                msg = &mut message => {
+                    match msg? {
+                        RelayMessage::IncomingConnect {
+                            session_id,
+                            client_public_addr,
+                            client_lan_addrs,
+                            relay_udp_port,
+                        } => {
+                            let r_udp = SocketAddr::new(tcp_addr.ip(), relay_udp_port);
+                            let mut targets: Vec<SocketAddr> = Vec::new();
+                            for s in client_lan_addrs {
+                                if let Ok(sa) = s.parse::<SocketAddr>() {
                                     targets.push(sa);
                                 }
                             }
+                            if let Some(ps) = client_public_addr {
+                                if let Ok(sa) = ps.parse::<SocketAddr>() {
+                                    if !targets.contains(&sa) {
+                                        targets.push(sa);
+                                    }
+                                }
+                            }
+                            debug!(
+                                "Incoming session {session_id}: punching {:?} + arming relay {r_udp}",
+                                targets
+                            );
+                            let sock_punch = udp_sock.clone();
+                            tokio::spawn(async move {
+                                // Register relay endpoint immediately so fallback is instant if P2P fails
+                                sock_punch.register_relay_route(session_id, r_udp);
+                                tokio::join!(
+                                    sock_punch.send_relay_reg(session_id, r_udp),
+                                    sock_punch.send_punch_burst(&targets, session_id)
+                                );
+                            });
                         }
-                        debug!(
-                            "Incoming session {session_id}: punching {:?} + arming relay {r_udp}",
-                            targets
-                        );
-                        let sock_punch = udp_sock.clone();
-                        tokio::spawn(async move {
-                            // Register relay endpoint immediately so fallback is instant if P2P fails
-                            sock_punch.register_relay_route(session_id, r_udp);
-                            sock_punch.send_relay_reg(session_id, r_udp).await;
-                            sock_punch.send_punch_burst(&targets, session_id).await;
-                        });
+                        _ => {}
                     }
-                    _ => {}
+                    break;
                 }
             }
         }
@@ -245,4 +257,28 @@ pub fn detect_lan_addrs(port: u16) -> Vec<String> {
         }
     }
     addrs
+}
+
+// A macOS relay may opt in to a specific IPv4 interface with host:port@interface.
+// Only the app's sockets are affected. Never silently fall back to another interface.
+#[cfg(target_os = "macos")]
+pub(crate) fn bind_interface(socket: &impl std::os::fd::AsFd, relay: &str) -> std::io::Result<()> {
+    use std::{ffi::CString, io, num::NonZeroU32};
+    let Some((_, name)) = relay.trim().rsplit_once('@') else { return Ok(()) };
+    let name = CString::new(name)?;
+    // SAFETY: name is a live, NUL-terminated C string.
+    let index = NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RCS 网络接口不存在"))?;
+    socket2::SockRef::from(socket).bind_device_by_index_v4(Some(index))
+}
+
+pub(crate) async fn connect_tcp(addr: SocketAddr, relay: &str) -> std::io::Result<TcpStream> {
+    #[cfg(target_os = "macos")]
+    if relay.contains('@') {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        bind_interface(&socket, relay)?;
+        return socket.connect(addr).await;
+    }
+    let _ = relay;
+    TcpStream::connect(addr).await
 }
