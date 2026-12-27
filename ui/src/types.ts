@@ -90,6 +90,7 @@ export interface RcsAppState {
 }
 
 export type NativeAction =
+  | { type: "dragWindow" | "minimizeWindow" | "closeWindow" }
   | { type: "getWallpaper"; payload: { id: string } }
   | { type: "getState" }
   | { type: "refreshPeers"; silent?: boolean }

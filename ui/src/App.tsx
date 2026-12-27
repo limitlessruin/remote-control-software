@@ -8,6 +8,7 @@ import {
   Laptop,
   LayoutGrid,
   Link2,
+  Minus,
   Monitor,
   Plus,
   RefreshCw,
@@ -110,9 +111,44 @@ function DeviceTile({
   );
 }
 
+function Brand() {
+  return (
+    <div className="brand">
+      <img src={brandLogoUrl} alt="" className="brand-logo" draggable={false} />
+      <span>RCS 远程</span>
+    </div>
+  );
+}
+
+function WindowTitleBar() {
+  return (
+    <header className="window-titlebar">
+      <div
+        className="window-drag"
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          sendNativeAction({ type: "dragWindow" });
+        }}
+      >
+        <Brand />
+      </div>
+      <button type="button" aria-label="最小化" title="最小化"
+        onClick={() => sendNativeAction({ type: "minimizeWindow" })}>
+        <Minus size={16} strokeWidth={1.5} />
+      </button>
+      <button type="button" className="window-close" aria-label="关闭窗口" title="关闭"
+        onClick={() => sendNativeAction({ type: "closeWindow" })}>
+        <X size={16} strokeWidth={1.5} />
+      </button>
+    </header>
+  );
+}
+
 export function App() {
   const [state, setState] = useState<RcsAppState>(DEFAULT_STATE);
   const mobile = state.platform === "ios";
+  const windows = state.platform === "windows";
   const [nav, setNav] = useState<NavView>({ kind: "allDevices" });
   const [showAddModal, setShowAddModal] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -1221,7 +1257,7 @@ export function App() {
   );
 
   return (
-    <div className="app-shell">
+    <div className={windows ? "app-shell windows" : "app-shell"}>
       {mobile ? (
         <MobileHome
           state={state}
@@ -1236,29 +1272,24 @@ export function App() {
           advanced={renderAssist}
         />
       ) : <>
-      {/* 窄屏顶栏；桌面端品牌与操作都在侧栏 */}
-      <header className="topbar">
-        <div className="brand">
-          <img src={brandLogoUrl} alt="" className="brand-logo" />
-          <span>RCS 远程</span>
-        </div>
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label="刷新设备"
-          disabled={state.isRefreshing}
-          onClick={refreshPeers}
-        >
-          <RefreshCw size={17} className={state.isRefreshing ? "spin" : ""} />
-        </button>
-      </header>
+      {windows ? <WindowTitleBar /> : (
+        <header className="topbar">
+          <Brand />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="刷新设备"
+            disabled={state.isRefreshing}
+            onClick={refreshPeers}
+          >
+            <RefreshCw size={17} className={state.isRefreshing ? "spin" : ""} />
+          </button>
+        </header>
+      )}
 
       <div className="app-body">
         <aside className="sidebar">
-          <div className="brand">
-            <img src={brandLogoUrl} alt="" className="brand-logo" />
-            <span>RCS 远程</span>
-          </div>
+          {!windows && <Brand />}
 
           <nav className="sidebar-nav">
             {navRow("allDevices", "全部设备", LayoutGrid)}

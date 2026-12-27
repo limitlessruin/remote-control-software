@@ -18,9 +18,15 @@ declare global {
   }
 }
 
+// Wry injects its IPC bridge before React mounts. Show the window controls on the first frame.
+function initialPlatform(): RcsAppState["platform"] {
+  if (typeof window !== "undefined" && window.ipc?.postMessage) return "windows";
+  if (typeof navigator !== "undefined" && /iPhone|iPad|iPod/.test(navigator.userAgent)) return "ios";
+  return "macos";
+}
+
 export const DEFAULT_STATE: RcsAppState = {
-  platform: typeof navigator !== "undefined" && /iPhone|iPad|iPod/.test(navigator.userAgent)
-    ? "ios" : "macos",
+  platform: initialPlatform(),
   config: {
     relayAddr: "1.13.141.84:29600",
     token: "dev-secret",

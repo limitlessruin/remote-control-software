@@ -147,6 +147,69 @@ p {
   padding: 0 8px 14px;
 }
 
+/* Windows 主窗口：标题区与侧栏共用一层底色。 */
+.app-shell.windows {
+  --shell: #edf2f8;
+  --panel: #f9fbfd;
+  --title-height: 46px;
+  background: var(--shell);
+}
+
+.window-titlebar {
+  display: flex;
+  flex: 0 0 var(--title-height);
+}
+
+.window-drag {
+  display: flex;
+  flex: 1;
+  padding-left: 20px;
+  cursor: default;
+}
+
+.window-titlebar .brand {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.window-titlebar .brand-logo {
+  width: 20px;
+  height: 20px;
+}
+
+.window-titlebar button {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  cursor: default;
+  outline-offset: -3px;
+}
+
+.window-titlebar button:hover {
+  background: rgba(18, 26, 58, 0.08);
+}
+
+.window-titlebar .window-close:hover {
+  background: #c42b1c;
+  color: white;
+}
+
+.window-titlebar button:active {
+  opacity: 0.75;
+}
+
+.windows .sidebar {
+  padding-top: 4px;
+}
+
+.windows .main-panel {
+  margin-top: 0;
+}
+
+.windows .modal-backdrop {
+  top: var(--title-height);
+}
+
 .sidebar-nav {
   display: flex;
   flex-direction: column;

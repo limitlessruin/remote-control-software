@@ -10,20 +10,24 @@ use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Icon, WindowBuilder};
+use tao::platform::windows::WindowBuilderExtWindows;
+use tao::window::{Icon, Theme, Window, WindowBuilder};
 use wry::WebViewBuilder;
 
 /// 主界面固定尺寸（逻辑像素），与 macOS 端 `MainWindowMetrics.homeSize` 保持一致。
 const HOME_WIDTH: f64 = 1000.0;
 const HOME_HEIGHT: f64 = 640.0;
-/// 为标题栏和任务栏预留的高度。
+/// Tao 创建无边框窗口时仍会加上系统标题栏尺寸，缩放时需一并预留任务栏空间。
 const SCREEN_CHROME_HEIGHT: f64 = 90.0;
+/// 与 .app-shell.windows 的底色一致，避免 WebView 初始化时闪烁。
+const SHELL_COLOR: (u8, u8, u8, u8) = (237, 242, 248, 255);
 
 const UI_HTML: &str = include_str!("../../../../ui/dist/index.html");
 
 #[derive(Debug)]
 enum UserEvent {
     IpcMessage(String),
+    CloseRequested,
     PushState,
     Toast(String),
     AutoRefreshPeers,
@@ -197,6 +201,10 @@ impl RcsApp {
             .unwrap_or(1.0);
         let mut builder = WindowBuilder::new()
             .with_title("RCS 远程")
+            .with_theme(Some(Theme::Light))
+            .with_background_color(SHELL_COLOR)
+            .with_decorations(false)
+            .with_undecorated_shadow(true)
             .with_inner_size(LogicalSize::new(HOME_WIDTH * scale, HOME_HEIGHT * scale))
             .with_resizable(false)
             .with_maximizable(false);
@@ -209,6 +217,7 @@ impl RcsApp {
 
         let ipc_proxy = proxy.clone();
         let webview = WebViewBuilder::new()
+            .with_background_color(SHELL_COLOR)
             .with_html(UI_HTML)
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.body().clone()));
@@ -246,27 +255,26 @@ impl RcsApp {
                 Event::WindowEvent {
                     event: WindowEvent::CloseRequested,
                     ..
-                } => {
+                }
+                | Event::UserEvent(UserEvent::CloseRequested) => {
                     app.host.stop();
                     app.config.save();
                     *control_flow = ControlFlow::Exit;
                 }
-                Event::UserEvent(user_event) => match user_event {
-                    UserEvent::IpcMessage(raw) => {
-                        app.handle_ipc(&raw, &webview);
+                Event::UserEvent(UserEvent::IpcMessage(raw)) => {
+                    app.handle_ipc(&raw, &window, &webview);
+                }
+                Event::UserEvent(UserEvent::PushState) => {
+                    app.push_state_if_changed(&webview, false);
+                }
+                Event::UserEvent(UserEvent::Toast(msg)) => {
+                    push_toast(&webview, &msg);
+                }
+                Event::UserEvent(UserEvent::AutoRefreshPeers) => {
+                    if !app.config.relay_addr.trim().is_empty() {
+                        app.refresh_online_peers();
                     }
-                    UserEvent::PushState => {
-                        app.push_state_if_changed(&webview, false);
-                    }
-                    UserEvent::Toast(msg) => {
-                        push_toast(&webview, &msg);
-                    }
-                    UserEvent::AutoRefreshPeers => {
-                        if !app.config.relay_addr.trim().is_empty() {
-                            app.refresh_online_peers();
-                        }
-                    }
-                },
+                }
                 _ => {}
             }
         });
@@ -310,13 +318,20 @@ impl RcsApp {
         app
     }
 
-    fn handle_ipc(&mut self, raw: &str, webview: &wry::WebView) {
+    fn handle_ipc(&mut self, raw: &str, window: &Window, webview: &wry::WebView) {
         let Ok(msg) = serde_json::from_str::<IncomingMessage>(raw) else {
             return;
         };
         let p = msg.payload.unwrap_or_default();
 
         match msg.kind.as_str() {
+            "dragWindow" => {
+                let _ = window.drag_window();
+            }
+            "minimizeWindow" => window.set_minimized(true),
+            "closeWindow" => {
+                let _ = self.proxy.send_event(UserEvent::CloseRequested);
+            }
             "getWallpaper" => {
                 if let Some(key) = p.id {
                     let jpeg = crate::wallpaper::load(&key);
