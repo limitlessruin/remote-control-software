@@ -1,10 +1,10 @@
+import { matchesDevice } from "./DeviceOptions";
 import { useState, type ReactNode } from "react";
-import { Search } from "lucide-react";
+import { ChevronDown, LayoutGrid, List, Search } from "lucide-react";
 import type { UnifiedDevice } from "./types";
 
 type Filter = "all" | "online" | "offline";
 
-const squash = (s: string) => s.toLowerCase().replace(/[\s-]/g, "");
 
 /** 设备列表：搜索、状态筛选、按在线/离线分组 */
 export function DeviceBrowser({
@@ -17,10 +17,11 @@ export function DeviceBrowser({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
 
-  const q = squash(query);
-  const matched = devices.filter((d) =>
-    [d.name, d.deviceId, d.directAddr].some((v) => v && squash(v).includes(q))
-  );
+  const [compact, setCompact] = useState(() => {
+    try { return localStorage.getItem("rcs.layout") === "list"; } catch { return false; }
+  });
+  const [collapsed, setCollapsed] = useState({ online: false, offline: false });
+  const matched = devices.filter(d => matchesDevice(d, query));
   const online = matched.filter((d) => d.online);
   const offline = matched.filter((d) => !d.online);
   const groups = [
@@ -60,6 +61,16 @@ export function DeviceBrowser({
             </button>
           ))}
         </div>
+        <div className="layout-switch">
+          {([["卡片", LayoutGrid], ["列表", List]] as const).map(([label, Icon]) => (
+            <button key={label} aria-label={label + "视图"} title={label + "视图"}
+              aria-pressed={compact === (label === "列表")} onClick={() => {
+                setCompact(label === "列表");
+                try { localStorage.setItem("rcs.layout", label === "列表" ? "list" : "grid"); }
+                catch { /* Memory-only mode in restricted WebViews. */ }
+              }}><Icon size={16} /></button>
+          ))}
+        </div>
       </div>
 
       {groups.length === 0 ? (
@@ -68,9 +79,14 @@ export function DeviceBrowser({
         groups.map((g) => (
           <section key={g.id} className="device-group">
             <h2 className="group-title">
-              {g.title} · {g.rows.length}
+              <button aria-expanded={!collapsed[g.id]}
+                onClick={() => setCollapsed({ ...collapsed, [g.id]: !collapsed[g.id] })}>
+                <ChevronDown size={15} /> {g.title}设备 <span>{g.rows.length}</span>
+              </button>
             </h2>
-            <div className="device-grid">{g.rows.map(renderCard)}</div>
+            {!collapsed[g.id] && <div className={compact ? "device-grid rows" : "device-grid"}>
+              {g.rows.map(renderCard)}
+            </div>}
           </section>
         ))
       )}

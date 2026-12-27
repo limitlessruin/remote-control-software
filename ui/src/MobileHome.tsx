@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  Apple, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, FileText, History,
+  Search, Apple, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, FileText, History,
   LayoutGrid, Link2, MonitorSmartphone, Plus, RefreshCw, Settings, Star, UserRound,
 } from "lucide-react";
 import { sendNativeAction } from "./bridge";
 import type { RcsAppState, StreamProfile, UnifiedDevice } from "./types";
+import { matchesDevice, ProfilePicker } from "./DeviceOptions";
 import "./mobile.css";
 
 interface Props {
@@ -12,6 +13,7 @@ interface Props {
   devices: UnifiedDevice[];
   cacheKey: (device: UnifiedDevice) => string | null;
   connect: (device: UnifiedDevice, profile?: StreamProfile) => void;
+  chooseProfile: (device: UnifiedDevice, profile: StreamProfile) => void;
   addDevice: () => void;
   settings: () => ReactNode;
   favorites: () => ReactNode;
@@ -31,6 +33,7 @@ export function MobileHome(props: Props) {
   const { state, devices, cacheKey, connect } = props;
   const [tab, setTab] = useState<Tab>("devices");
   const [page, setPage] = useState<Page | null>(null);
+  const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("全部设备");
   const [menu, setMenu] = useState(false);
   const [collapsed, setCollapsed] = useState({ online: false, offline: false });
@@ -48,7 +51,7 @@ export function MobileHome(props: Props) {
       sendNativeAction({ type: "getWallpaper", payload: { id } });
     }
     return () => { window.__rcsOnWallpaper = undefined; };
-  }, [keys]);
+  }, [keys, state.wallpaperRevision]);
 
   const current = devices.find(device => cacheKey(device) === selected);
   const busy = state.client.connecting;
@@ -64,9 +67,9 @@ export function MobileHome(props: Props) {
   function group(online: boolean) {
     const name = online ? "在线设备" : "离线设备";
     const key = online ? "online" : "offline";
-    const rows = devices.filter(dev => dev.online === online);
+    const rows = devices.filter(dev => dev.online === online && matchesDevice(dev, query));
     if (filter !== "全部设备" && filter !== name) return null;
-    if (!rows.length && filter === "全部设备") return null;
+    if (!rows.length) return null;
     return <section className="phone-group">
       <button className="phone-group-title" aria-expanded={!collapsed[key]}
         onClick={() => setCollapsed({ ...collapsed, [key]: !collapsed[key] })}>
@@ -105,6 +108,13 @@ export function MobileHome(props: Props) {
           }}><RefreshCw />刷新</button>
         </div>}
       </header>
+      {!!devices.length && <label className="search-box phone-search">
+        <Search size={16} /><input aria-label="搜索设备" type="search" placeholder="搜索名称、设备号或 IP"
+          value={query} onChange={e => setQuery(e.target.value)} />
+      </label>}
+      {!!devices.length && !devices.some(d => matchesDevice(d, query) &&
+        (filter === "全部设备" || filter === (d.online ? "在线设备" : "离线设备"))) &&
+        <p>没有符合条件的设备</p>}
       {group(true)}{group(false)}
       {!devices.length && <div className="phone-box">
         <p>{state.isRefreshing ? "正在查找设备…" : "暂无可控设备"}</p>
@@ -181,13 +191,10 @@ export function MobileHome(props: Props) {
         {preview(current)}
         <h2>{current.name}</h2>
         <p>{current.deviceId || current.directAddr}</p>
+        <ProfilePicker device={current} select={props.chooseProfile} busy={busy} />
         <button className="phone-primary" disabled={busy} onClick={() => connect(current)}>
           {busy ? "正在连接…" : "开始远控"}
         </button>
-        <div className="phone-links">
-          <button disabled={busy} onClick={() => connect(current, "gaming")}>游戏高刷</button>
-          <button disabled={busy} onClick={() => connect(current, "office")}>办公清晰</button>
-        </div>
       </div>;
     }
     if (page === "recent") {

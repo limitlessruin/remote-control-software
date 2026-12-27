@@ -1,10 +1,10 @@
+import { ProfilePicker, PROFILES } from "./DeviceOptions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Copy,
   FileText,
-  Gamepad2,
   Laptop,
   LayoutGrid,
   Link2,
@@ -12,12 +12,10 @@ import {
   Plus,
   RefreshCw,
   Settings,
-  SlidersHorizontal,
   Smartphone,
   Star,
   Tablet,
   Trash2,
-  Type,
   X,
   Zap,
 } from "lucide-react";
@@ -67,16 +65,16 @@ function PlatformIcon({
   return <LayoutGrid size={size} />;
 }
 
-const PROFILES: {
-  value: StreamProfile;
-  label: string;
-  hint: string;
-  Icon: typeof Monitor;
-}[] = [
-  { value: "office", label: "办公清晰", hint: "60 FPS，8 Mbps", Icon: Type },
-  { value: "balanced", label: "均衡", hint: "60 FPS，12 Mbps", Icon: SlidersHorizontal },
-  { value: "gaming", label: "游戏高刷", hint: "120 FPS，20 Mbps", Icon: Gamepad2 },
-];
+
+function readPreferences(): Record<string, StreamProfile> {
+  try {
+    const result = JSON.parse(localStorage.getItem("rcs.profiles") ?? "{}");
+    return result && typeof result === "object" ? result : {};
+  } catch { return {}; }
+}
+
+const preferenceKey = (dev: UnifiedDevice) =>
+  dev.savedId ? "saved:" + dev.savedId : "id:" + dev.deviceId;
 
 /** 9 位设备号按 3-3-3 分组，输入时自动补横线 */
 function formatDeviceId(raw: string): string {
@@ -119,7 +117,13 @@ export function App() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
-  const autoSelectedOnce = useRef(false);
+  const [preferences, setPreferences] = useState(readPreferences);
+  const chooseProfile = (dev: UnifiedDevice, profile: StreamProfile) => {
+    const updated = { ...preferences, [preferenceKey(dev)]: profile };
+    setPreferences(updated);
+    try { localStorage.setItem("rcs.profiles", JSON.stringify(updated)); }
+    catch { showToast("画质选择仅在本次使用期间有效"); }
+  };
 
   // Assist form local state
   const [assistDeviceId, setAssistDeviceId] = useState("");
@@ -198,7 +202,7 @@ export function App() {
       if (saved) matchedSaved.add(saved.id);
 
       list.push({
-        key: `online:${peer.deviceId}`,
+        key: saved ? `saved:${saved.id}` : `online:${peer.deviceId}`,
         name: isSelf ? `${peer.name} (本机)` : peer.name,
         platform: peer.platform,
         online: true,
@@ -229,30 +233,15 @@ export function App() {
       });
     }
 
-    return list;
-  }, [state.onlinePeers, state.savedDevices, state.host, state.config.token, showLocalDeviceInfo]);
+    return list.map(dev => {
+      const choice = preferences[preferenceKey(dev)];
+      return PROFILES.some(p => p.value === choice) ? { ...dev, profile: choice } : dev;
+    });
+  }, [preferences, state.onlinePeers, state.savedDevices, state.host, state.config.token, showLocalDeviceInfo]);
 
-  // Auto-select first online/saved device once on startup
   useEffect(() => {
-    if (mobile) return;
-    if (!autoSelectedOnce.current && devices.length > 0 && nav.kind === "allDevices") {
-      autoSelectedOnce.current = true;
-      const preferred =
-        devices.find((d) => d.online && !d.isSelf) ??
-        devices.find((d) => d.online) ??
-        devices[0];
-      if (preferred) {
-        setNav({ kind: "device", key: preferred.key });
-      }
-      return;
-    }
-
-    if (nav.kind === "device" && !devices.some((d) => d.key === nav.key)) {
-      if (devices.length > 0) {
-        setNav({ kind: "device", key: devices[0].key });
-      } else {
-        setNav({ kind: "allDevices" });
-      }
+    if (!mobile && nav.kind === "device" && !devices.some(d => d.key === nav.key)) {
+      setNav({ kind: "allDevices" });
     }
   }, [devices, nav, mobile]);
 
@@ -272,19 +261,28 @@ export function App() {
     return dev.directAddr ? `addr:${dev.directAddr.trim()}` : null;
   };
   const wallpaperKey = activeDevice ? wallpaperKeyFor(activeDevice) : null;
-  const [wallpaper, setWallpaper] = useState<{ key: string; url: string } | null>(null);
+  const [previews, setPreviews] = useState<Record<string, string>>({});
+  const previewKeys = JSON.stringify(mobile ? [] :
+    wallpaperKey ? [wallpaperKey] : nav.kind === "allDevices" ?
+      devices.slice(0, 30).map(wallpaperKeyFor).filter(Boolean) : []);
   useEffect(() => {
-    if (state.platform !== "windows" || !wallpaperKey) return;
+    const keys: string[] = JSON.parse(previewKeys);
+    if (!keys.length) return;
     window.__rcsOnWallpaper = (key, jpeg) => {
-      if (key === wallpaperKey) {
-        setWallpaper(jpeg ? { key, url: `data:image/jpeg;base64,${jpeg}` } : null);
-      }
+      if (keys.includes(key)) setPreviews(old => ({
+        ...old, [key]: jpeg ? "data:image/jpeg;base64," + jpeg : "",
+      }));
     };
-    sendNativeAction({ type: "getWallpaper", payload: { id: wallpaperKey } });
-    return () => {
-      window.__rcsOnWallpaper = undefined;
-    };
-  }, [state.platform, wallpaperKey, state.wallpaperRevision]);
+    for (const id of keys) sendNativeAction({ type: "getWallpaper", payload: { id } });
+    return () => { window.__rcsOnWallpaper = undefined; };
+  }, [previewKeys, state.wallpaperRevision]);
+
+  const cover = (dev: UnifiedDevice) => {
+    const key = wallpaperKeyFor(dev) ?? "";
+    return previews[key] ? <img className="wallpaper" src={previews[key]} alt=""
+      onError={() => setPreviews(old => ({ ...old, [key]: "" }))} />
+      : <Wallpaper seed={seedOf(dev)} platform={dev.platform} />;
+  };
 
   const [attempt, setAttempt] = useState<Attempt | null>(null);
 
@@ -396,20 +394,14 @@ export function App() {
   const renderDeviceDetail = (dev: UnifiedDevice) => {
     const connecting = state.client.connecting;
     const ident = dev.deviceId || dev.directAddr || dev.name;
-    const preview = wallpaper?.key === wallpaperKey ? wallpaper?.url : null;
+
     return (
       <div className="device-view">
+        <button className="device-return" onClick={() => setNav({ kind: "allDevices" })}>
+          <LayoutGrid size={15} /> 全部设备
+        </button>
         <section className={`hero ${dev.online ? "" : "offline"}`}>
-          {preview ? (
-            <img
-              className="wallpaper"
-              src={preview}
-              alt=""
-              onError={() => setWallpaper(null)}
-            />
-          ) : (
-            <Wallpaper seed={seedOf(dev)} platform={dev.platform} />
-          )}
+          {cover(dev)}
           <span className="hero-status">
             <span className={`dot ${dev.online ? "online" : "offline"}`} />
             {dev.online ? "在线" : "离线"}
@@ -446,45 +438,23 @@ export function App() {
             <span className="dot online" />
             <span>
               正在串流: {state.client.hostName} [{state.client.routeLabel}]
-              （窗口内按 F9 切换游戏指针锁定）
+              （F8 打开快捷菜单，F9 切换指针锁定）
             </span>
           </div>
         )}
 
-        <div className="mode-grid">
-          {PROFILES.map(({ value, label, hint, Icon }) => (
-            <button
-              key={value}
-              type="button"
-              className="mode-btn"
-              disabled={connecting}
-              title={`以「${label}」模式连接`}
-              onClick={() => connectUnified(dev, value)}
-            >
-              <Icon size={18} />
-              <span className="mode-text">
-                <span className="mode-label">
-                  {label}
-                  {dev.profile === value && (
-                    <span className="mode-default">默认</span>
-                  )}
-                </span>
-                <span className="mode-hint">{hint}</span>
-              </span>
-            </button>
-          ))}
-        </div>
+        <ProfilePicker device={dev} select={chooseProfile} busy={connecting} />
 
         <div className="device-strip">
           <span className="strip-route">{routeBadgeFor(dev)}</span>
-          <label className="check-row">
+          {dev.deviceId && state.config.relayAddr.trim() && <label className="check-row">
             <input
               type="checkbox"
               checked={state.config.forceRelay}
               onChange={(e) => setForceRelay(e.target.checked)}
             />
             <span>强制中继</span>
-          </label>
+          </label>}
           <button
             type="button"
             className="icon-btn"
@@ -527,15 +497,17 @@ export function App() {
         onClick={() => setNav({ kind: "device", key: dev.key })}
       >
         <span className="device-card-screen">
-          <Wallpaper seed={seedOf(dev)} platform={dev.platform} />
+          {cover(dev)}
+          <span className="cover-tag"><PlatformIcon platform={dev.platform} size={13} />
+            {PROFILES.find(p => p.value === dev.profile)?.label}</span>
         </span>
         <span className="device-card-name">
           <span className={`dot ${dev.online ? "online" : "offline"}`} />
           <span className="ellipsis">{dev.name}</span>
         </span>
         <span className="device-card-sub ellipsis">
-          {platformName(dev.platform)}
-          {(dev.deviceId || dev.directAddr) && ` · ${dev.deviceId || dev.directAddr}`}
+          <span className="card-platform">{platformName(dev.platform)} · </span>
+          {dev.deviceId || dev.directAddr || platformName(dev.platform)}
         </span>
       </button>
       <button
@@ -897,7 +869,7 @@ export function App() {
                         deviceId: sd.deviceId ?? null,
                         directAddr: sd.address || null,
                         token: sd.token || state.config.token,
-                        profile: sd.profile || "balanced",
+                        profile: preferences["saved:" + sd.id] ?? sd.profile ?? "balanced",
                         forceRelay: state.config.forceRelay,
                         name: sd.name,
                       })
@@ -941,6 +913,16 @@ export function App() {
               value={state.config.relayAddr}
               onChange={(e) => updateConfig({ relayAddr: e.target.value })}
             />
+            {state.platform === "macos" && (
+              <label className="check-row">
+                <input type="checkbox" checked={state.config.relayAddr.endsWith("@en0")}
+                  disabled={!state.config.relayAddr.trim() || state.host.running}
+                  onChange={e => updateConfig({
+                    relayAddr: state.config.relayAddr.trim().split("@")[0] + (e.target.checked ? "@en0" : "")
+                  })} />
+                <span>指定 en0 网卡{state.host.running ? "（先停止被控）" : "（仅用于 RCS）"}</span>
+              </label>
+            )}
           </div>
           <div className="form-row">
             <span className="form-label">共享连接密码 (Token)</span>
@@ -1246,6 +1228,7 @@ export function App() {
           devices={devices}
           cacheKey={wallpaperKeyFor}
           connect={connectUnified}
+          chooseProfile={chooseProfile}
           addDevice={openAddModal}
           settings={renderSettings}
           favorites={renderFavorites}
@@ -1313,7 +1296,11 @@ export function App() {
             {devices.length === 0 && (
               <div className="sidebar-empty">暂无设备</div>
             )}
-            {devices.map((dev) => (
+            {[true, false].map(online => {
+              const rows = devices.filter(dev => dev.online === online);
+              return rows.length > 0 && <details className="side-group" key={String(online)} open>
+                <summary>{online ? "在线" : "离线"} · {rows.length}</summary>
+                {rows.map((dev) => (
               <button
                 key={dev.key}
                 type="button"
@@ -1328,7 +1315,9 @@ export function App() {
                 <span className="ellipsis grow">{dev.name}</span>
                 {dev.online && <span className="dot online" />}
               </button>
-            ))}
+                ))}
+              </details>;
+            })}
           </div>
 
           {showLocalDeviceInfo && state.host.supported && (
