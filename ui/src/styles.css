@@ -509,13 +509,19 @@ input {
   white-space: nowrap;
 }
 
-.hero-banner-wrap:hover .hero-cta {
+.hero-banner-wrap:hover .hero-cta:not(:disabled) {
   background: var(--brand-blue-hover);
 }
 
 .hero-cta.connecting {
   background: #6091f5;
   cursor: default;
+}
+
+.hero-cta:disabled:not(.connecting) {
+  background: rgba(100, 116, 139, 0.85);
+  box-shadow: none;
+  cursor: not-allowed;
 }
 
 .hero-actions {

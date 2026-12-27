@@ -33,6 +33,7 @@ export interface UnifiedDevice {
 }
 
 export interface HostStatus {
+  sshConnections: number;
   supported: boolean;
   running: boolean;
   deviceId: string;
@@ -60,6 +61,7 @@ export interface ClientStatus {
 }
 
 export interface RcsConfig {
+  allowSsh: boolean;
   relayAddr: string;
   token: string;
   clientName: string;
@@ -88,6 +90,7 @@ export interface RcsAppState {
 }
 
 export type NativeAction =
+  | { type: "tools"; payload: { text: string } }
   | { type: "getState" }
   | { type: "refreshPeers"; silent?: boolean }
   | { type: "toggleHost" }

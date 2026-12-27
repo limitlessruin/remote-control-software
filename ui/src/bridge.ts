@@ -20,6 +20,7 @@ declare global {
 export const DEFAULT_STATE: RcsAppState = {
   platform: "macos",
   config: {
+    allowSsh: false,
     relayAddr: "1.13.141.84:29600",
     token: "dev-secret",
     clientName: "RCS Client",
@@ -38,6 +39,7 @@ export const DEFAULT_STATE: RcsAppState = {
   isRefreshing: false,
   discoveryError: null,
   host: {
+    sshConnections: 0,
     supported: true,
     running: false,
     deviceId: "000-000-000",

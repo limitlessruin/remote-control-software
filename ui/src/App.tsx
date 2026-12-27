@@ -25,6 +25,7 @@ import {
 import brandLogoUrl from "./assets/icon_64.png";
 import heroBannerUrl from "./assets/hero_banner.jpg";
 import { DEFAULT_STATE, sendNativeAction } from "./bridge";
+import { DeviceTools, toolTabs, type ToolTab } from "./DeviceTools";
 import type {
   RcsAppState,
   SavedDevice,
@@ -70,6 +71,8 @@ export function App() {
   const [myDevicesExpanded, setMyDevicesExpanded] = useState(true);
   const [assistExpanded, setAssistExpanded] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [tools, setTools] = useState<{ device: UnifiedDevice; tab: ToolTab; minimized: boolean }>();
+  const [moreActions, setMoreActions] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
   const autoSelectedOnce = useRef(false);
@@ -126,15 +129,73 @@ export function App() {
     }
   }, [state.config.hostPort, state.config.token]);
 
+  const localHostIps = useMemo(() => {
+    const ips = new Set<string>(["127.0.0.1", "localhost", "::1", "0.0.0.0"]);
+    for (const entry of state.host.localAddresses) {
+      const m = entry.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+      if (m) ips.add(m[1]);
+    }
+    return ips;
+  }, [state.host.localAddresses]);
+
+  const isLocalTarget = (
+    deviceId?: string | null,
+    directAddr?: string | null
+  ): boolean => {
+    if (!state.host.supported) return false;
+    const myId = state.host.deviceId.trim().toLowerCase();
+    if (deviceId && myId && deviceId.trim().toLowerCase() === myId) {
+      return true;
+    }
+    if (directAddr) {
+      const raw = directAddr.trim().toLowerCase();
+      if (raw) {
+        let hostPart = raw;
+        let portPart: number | null = null;
+        if (raw.startsWith("[")) {
+          const end = raw.indexOf("]");
+          if (end > 1) {
+            hostPart = raw.slice(1, end);
+            const rest = raw.slice(end + 1);
+            if (rest.startsWith(":")) {
+              const p = Number(rest.slice(1));
+              if (Number.isFinite(p)) portPart = p;
+            }
+          }
+        } else {
+          const idx = raw.lastIndexOf(":");
+          if (idx > 0) {
+            hostPart = raw.slice(0, idx);
+            const p = Number(raw.slice(idx + 1));
+            if (Number.isFinite(p)) portPart = p;
+          }
+        }
+        if (
+          hostPart === "127.0.0.1" ||
+          hostPart === "localhost" ||
+          hostPart === "::1" ||
+          hostPart === "0.0.0.0"
+        ) {
+          return true;
+        }
+        const myPort = state.host.boundPort || state.config.hostPort;
+        if (
+          localHostIps.has(hostPart) &&
+          (portPart === null || portPart === myPort)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const devices: UnifiedDevice[] = useMemo(() => {
     const list: UnifiedDevice[] = [];
     const matchedSaved = new Set<string>();
 
     for (const peer of state.onlinePeers) {
-      const isSelf =
-        state.host.supported &&
-        Boolean(state.host.deviceId) &&
-        peer.deviceId === state.host.deviceId;
+      const isSelf = isLocalTarget(peer.deviceId, null);
       const saved = state.savedDevices.find(
         (sd) =>
           sd.deviceId === peer.deviceId ||
@@ -159,23 +220,23 @@ export function App() {
 
     for (const sd of state.savedDevices) {
       if (matchedSaved.has(sd.id)) continue;
-      const isLoopback = sd.address.startsWith("127.0.0.1:");
+      const isSelf = isLocalTarget(sd.deviceId, sd.address);
       list.push({
         key: `saved:${sd.id}`,
-        name: sd.name,
+        name: isSelf && !sd.name.includes("本机") ? `${sd.name} (本机)` : sd.name,
         platform: sd.platform,
-        online: isLoopback && state.host.running,
+        online: isSelf && state.host.running,
         deviceId: sd.deviceId ?? null,
         directAddr: sd.address || null,
         token: sd.token || state.config.token,
         profile: sd.profile || "balanced",
         savedId: sd.id,
-        isSelf: isLoopback,
+        isSelf,
       });
     }
 
     return list;
-  }, [state.onlinePeers, state.savedDevices, state.host, state.config.token]);
+  }, [state.onlinePeers, state.savedDevices, state.host, state.config.token, localHostIps]);
 
   // Auto-select first online/saved device once on startup
   useEffect(() => {
@@ -217,6 +278,10 @@ export function App() {
     dev: UnifiedDevice,
     profileOverride?: StreamProfile
   ) => {
+    if (dev.isSelf || isLocalTarget(dev.deviceId, dev.directAddr)) {
+      showToast("不能远程控制本机（会造成无限镜像）");
+      return;
+    }
     sendNativeAction({
       type: "connect",
       payload: {
@@ -279,11 +344,17 @@ export function App() {
 
   const renderHeroCard = (dev: UnifiedDevice) => {
     const connecting = state.client.connecting;
+    const blockedSelf = dev.isSelf;
     return (
       <div className="hero-card">
         <div
           className="hero-banner-wrap"
+          style={blockedSelf ? { cursor: "not-allowed" } : undefined}
           onClick={() => {
+            if (blockedSelf) {
+              showToast("当前为本机，不支持远程控制自己");
+              return;
+            }
             if (!connecting) connectUnified(dev);
           }}
         >
@@ -293,28 +364,51 @@ export function App() {
             className={`hero-banner-img ${dev.online ? "" : "offline"}`}
           />
           <div className="hero-scrim" />
-          <div className="hero-route-badge">{routeBadgeFor(dev)}</div>
+          <div className="hero-route-badge">
+            {blockedSelf ? "当前为本机设备" : routeBadgeFor(dev)}
+          </div>
           <button
             type="button"
             className={`hero-cta ${connecting ? "connecting" : ""}`}
-            disabled={connecting}
+            disabled={connecting || blockedSelf}
           >
             <Play size={14} fill="currentColor" />
             <span>
-              {connecting
-                ? "正在建立连接..."
-                : dev.online
-                  ? "立即远程控制"
-                  : "尝试发起连接"}
+              {blockedSelf
+                ? "当前为本机 · 不可远控"
+                : connecting
+                  ? "正在建立连接..."
+                  : dev.online
+                    ? "立即远程控制"
+                    : "尝试发起连接"}
             </span>
           </button>
         </div>
 
-        <div className="hero-actions">
+        <div className="hero-actions tool-launchers">
+          {toolTabs.map(({ key, title, Icon }) => (
+            <button key={key} type="button" className="hero-action-btn"
+              disabled={blockedSelf || isLocalTarget(dev.deviceId, dev.directAddr)}
+              onClick={() => {
+                if (tools && tools.device.key !== dev.key) {
+                  showToast(`请先关闭「${tools.device.name}」的工具连接`);
+                  return;
+                }
+                setTools({ device: tools?.device ?? dev, tab: key, minimized: false });
+              }}>
+              <Icon size={16} />{title}
+            </button>
+          ))}
+          <button type="button" className="hero-action-btn" aria-expanded={moreActions}
+            onClick={() => setMoreActions(!moreActions)}>
+            <LayoutGrid size={15} />更多
+          </button>
+        </div>
+        {moreActions && <div className="hero-actions">
           <button
             type="button"
             className="hero-action-btn"
-            disabled={connecting}
+            disabled={connecting || blockedSelf}
             onClick={() => connectUnified(dev, "gaming")}
           >
             <Gamepad2 size={15} />
@@ -323,7 +417,7 @@ export function App() {
           <button
             type="button"
             className="hero-action-btn"
-            disabled={connecting}
+            disabled={connecting || blockedSelf}
             onClick={() => connectUnified(dev, "office")}
           >
             <Monitor size={15} />
@@ -355,7 +449,7 @@ export function App() {
             <Copy size={14} />
             <span>复制标识</span>
           </button>
-        </div>
+        </div>}
       </div>
     );
   };
@@ -572,12 +666,13 @@ export function App() {
                     <button
                       type="button"
                       className="btn-primary sm"
+                      disabled={dev.isSelf}
                       onClick={(e) => {
                         e.stopPropagation();
                         connectUnified(dev);
                       }}
                     >
-                      远控
+                      {dev.isSelf ? "本机" : "远控"}
                     </button>
                   </div>
                 </div>
@@ -749,6 +844,10 @@ export function App() {
                   showToast("请先在「设置」中填写公网服务器地址");
                   return;
                 }
+                if (isLocalTarget(assistDeviceId.trim(), null)) {
+                  showToast("不能输入本机识别码远程自己");
+                  return;
+                }
                 sendNativeAction({
                   type: "connect",
                   payload: {
@@ -780,7 +879,11 @@ export function App() {
             type="button"
             className="btn-primary sm"
             disabled={state.client.connecting || !directAddr.trim()}
-            onClick={() =>
+            onClick={() => {
+              if (isLocalTarget(null, directAddr.trim())) {
+                showToast("不能直连本机地址（会造成无限镜像）");
+                return;
+              }
               sendNativeAction({
                 type: "connect",
                 payload: {
@@ -790,8 +893,8 @@ export function App() {
                   profile: assistProfile,
                   forceRelay: false,
                 },
-              })
-            }
+              });
+            }}
           >
             直连
           </button>
@@ -832,6 +935,7 @@ export function App() {
       ) : (
         <div className="device-list">
           {state.savedDevices.map((sd: SavedDevice) => {
+            const selfSaved = isLocalTarget(sd.deviceId, sd.address);
             const sub =
               sd.deviceId && sd.address
                 ? `设备号 ${sd.deviceId} · 直连 ${sd.address}`
@@ -851,7 +955,12 @@ export function App() {
                   <button
                     type="button"
                     className="btn-primary sm"
-                    onClick={() =>
+                    disabled={selfSaved}
+                    onClick={() => {
+                      if (selfSaved) {
+                        showToast("不能远程控制本机（会造成无限镜像）");
+                        return;
+                      }
                       sendNativeAction({
                         type: "connect",
                         payload: {
@@ -862,10 +971,10 @@ export function App() {
                           forceRelay: state.config.forceRelay,
                           name: sd.name,
                         },
-                      })
-                    }
+                      });
+                    }}
                   >
-                    连接
+                    {selfSaved ? "本机" : "连接"}
                   </button>
                   <button
                     type="button"
@@ -937,6 +1046,14 @@ export function App() {
                     }
                   }}
                 />
+              </div>
+              <div className="form-row">
+                <span className="form-label">允许 SSH 工具</span>
+                <label className="ssh-switch">
+                  <input type="checkbox" checked={state.config.allowSsh}
+                    onChange={(e) => updateConfig({ allowSsh: e.target.checked })} />
+                  本次运行允许远端经 RCS 连接本机 SSH 服务（端口 22）。关闭会断开工具连接。
+                </label>
               </div>
               {state.platform === "macos" && (
                 <div className="form-row">
@@ -1189,6 +1306,12 @@ export function App() {
         </div>
 
         <div className="topbar-actions">
+          {state.config.allowSsh && state.host.running && (
+            <button className="topbar-btn" title="关闭 SSH 工具并断开所有工具连接"
+              onClick={() => updateConfig({ allowSsh: false })}>
+              SSH 连接 {state.host.sshConnections} · 关闭
+            </button>
+          )}
           {state.host.supported && (
             <button
               type="button"
@@ -1394,6 +1517,10 @@ export function App() {
           <span>设置</span>
         </button>
       </nav>
+
+      {tools && <DeviceTools {...tools} config={state.config}
+        change={(tab, minimized) => setTools({ ...tools, tab, minimized })}
+        close={() => setTools(undefined)} />}
 
       {/* Add Device Modal */}
       {showAddModal && (

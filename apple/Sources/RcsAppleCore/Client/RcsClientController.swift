@@ -124,6 +124,10 @@ public final class RcsClientController: ObservableObject {
     private var callbackBridge: ClientCallbackBridge?
     private var statsTimer: Timer?
 
+    private static let maxClipboardUtf8Bytes = 1_048_576
+    private var lastClipboardChangeCount: Int = 0
+    private var lastSyncedClipboardText: String?
+
     // Rolling decoded FPS counter (accessed from VideoToolbox decode callback + MainActor timer)
     private let fpsLock = NSLock()
     private var decodedFramesSinceTick: UInt64 = 0
@@ -325,6 +329,7 @@ public final class RcsClientController: ObservableObject {
                     }
                     self.client = connectedClient
                     self.state = .connected(info)
+                    self.captureClipboardBaseline()
                     self.audioPlayer.start()
                     self.gamepadMonitor.start()
                     self.startStatsTimer()
@@ -385,6 +390,7 @@ public final class RcsClientController: ObservableObject {
             client = nil
         }
         callbackBridge = nil
+        lastSyncedClipboardText = nil
         isGamingMode = false
         metrics = ClientHudMetrics()
     }
@@ -428,25 +434,84 @@ public final class RcsClientController: ObservableObject {
 
     public func sendLocalClipboard() {
         #if os(macOS)
-        if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+        lastClipboardChangeCount = NSPasteboard.general.changeCount
+        if let str = NSPasteboard.general.string(forType: .string),
+           !str.isEmpty,
+           str.utf8.count <= Self.maxClipboardUtf8Bytes
+        {
+            lastSyncedClipboardText = str
             try? client?.sendClipboard(text: str)
             lastClipboardNotice = "Sent clipboard (\(str.count) chars)"
         }
         #elseif os(iOS)
-        if let str = UIPasteboard.general.string, !str.isEmpty {
+        lastClipboardChangeCount = UIPasteboard.general.changeCount
+        if let str = UIPasteboard.general.string,
+           !str.isEmpty,
+           str.utf8.count <= Self.maxClipboardUtf8Bytes
+        {
+            lastSyncedClipboardText = str
             try? client?.sendClipboard(text: str)
             lastClipboardNotice = "Sent clipboard (\(str.count) chars)"
         }
         #endif
     }
 
+    private func captureClipboardBaseline() {
+        #if os(macOS)
+        lastClipboardChangeCount = NSPasteboard.general.changeCount
+        lastSyncedClipboardText = NSPasteboard.general.string(forType: .string)
+        #elseif os(iOS)
+        // Avoid reading UIPasteboard.general.string on connect so iOS 16+ does not show an unsolicited paste banner.
+        lastClipboardChangeCount = UIPasteboard.general.changeCount
+        lastSyncedClipboardText = nil
+        #endif
+    }
+
+    private func pollLocalClipboardIfNeeded() {
+        guard let client else { return }
+        #if os(macOS)
+        let currentCount = NSPasteboard.general.changeCount
+        guard currentCount != lastClipboardChangeCount else { return }
+        lastClipboardChangeCount = currentCount
+        guard let str = NSPasteboard.general.string(forType: .string),
+              !str.isEmpty,
+              str.utf8.count <= Self.maxClipboardUtf8Bytes,
+              str != lastSyncedClipboardText
+        else { return }
+        lastSyncedClipboardText = str
+        try? client.sendClipboard(text: str)
+        lastClipboardNotice = "Synced clipboard (\(str.count) chars)"
+        #elseif os(iOS)
+        guard UIApplication.shared.applicationState == .active else { return }
+        let currentCount = UIPasteboard.general.changeCount
+        guard currentCount != lastClipboardChangeCount else { return }
+        lastClipboardChangeCount = currentCount
+        guard UIPasteboard.general.hasStrings else { return }
+        guard let str = UIPasteboard.general.string,
+              !str.isEmpty,
+              str.utf8.count <= Self.maxClipboardUtf8Bytes,
+              str != lastSyncedClipboardText
+        else { return }
+        lastSyncedClipboardText = str
+        try? client.sendClipboard(text: str)
+        lastClipboardNotice = "Synced clipboard (\(str.count) chars)"
+        #endif
+    }
+
     private func applyIncomingClipboard(_ text: String) {
+        guard !text.isEmpty,
+              text.utf8.count <= Self.maxClipboardUtf8Bytes,
+              text != lastSyncedClipboardText
+        else { return }
         #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        lastClipboardChangeCount = NSPasteboard.general.changeCount
         #elseif os(iOS)
         UIPasteboard.general.string = text
+        lastClipboardChangeCount = UIPasteboard.general.changeCount
         #endif
+        lastSyncedClipboardText = text
         lastClipboardNotice = "Received clipboard (\(text.count) chars)"
     }
 
@@ -457,9 +522,10 @@ public final class RcsClientController: ObservableObject {
         lastTickTime = CFAbsoluteTimeGetCurrent()
         fpsLock.unlock()
 
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshMetrics()
+                self?.pollLocalClipboardIfNeeded()
             }
         }
     }

@@ -86,24 +86,14 @@ impl Default for AppConfig {
             host_audio: true,
             auto_start_host: false,
             client_audio: true,
-            devices: vec![
-                SavedDevice {
-                    name: "rui的MacBook Air".into(),
-                    address: "100.99.47.98:29500".into(),
-                    device_id: None,
-                    platform: "macos".into(),
-                    token: "dev-secret".into(),
-                    profile: SavedProfile::Balanced,
-                },
-                SavedDevice {
-                    name: "本机回环测试".into(),
-                    address: "127.0.0.1:29500".into(),
-                    device_id: None,
-                    platform: "windows".into(),
-                    token: "dev-secret".into(),
-                    profile: SavedProfile::Gaming,
-                },
-            ],
+            devices: vec![SavedDevice {
+                name: "rui的MacBook Air".into(),
+                address: "100.99.47.98:29500".into(),
+                device_id: None,
+                platform: "macos".into(),
+                token: "dev-secret".into(),
+                profile: SavedProfile::Balanced,
+            }],
         }
     }
 }
@@ -127,6 +117,16 @@ impl AppConfig {
                 }
                 if cfg.relay_addr.trim().is_empty() {
                     cfg.relay_addr = "1.13.141.84:29600".into();
+                    dirty = true;
+                }
+                let before_len = cfg.devices.len();
+                cfg.devices.retain(|sd| {
+                    let lower = sd.address.trim().to_ascii_lowercase();
+                    !(lower.starts_with("127.0.0.1:")
+                        || lower.starts_with("localhost:")
+                        || lower.starts_with("[::1]:"))
+                });
+                if cfg.devices.len() != before_len {
                     dirty = true;
                 }
                 if dirty {

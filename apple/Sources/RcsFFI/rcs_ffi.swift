@@ -594,6 +594,152 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
+public protocol DeviceToolsProtocol : AnyObject {
+
+    func allowSsh(enabled: Bool)
+
+    func dispatch(raw: String)  -> String
+
+    func sshConnections()  -> UInt32
+
+}
+
+open class DeviceTools:
+    DeviceToolsProtocol {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_rcs_ffi_fn_clone_devicetools(self.pointer, $0) }
+    }
+public convenience init() {
+    let pointer =
+        try! rustCall() {
+    uniffi_rcs_ffi_fn_constructor_devicetools_new($0
+    )
+}
+    self.init(unsafeFromRawPointer: pointer)
+}
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_rcs_ffi_fn_free_devicetools(pointer, $0) }
+    }
+
+
+
+
+open func allowSsh(enabled: Bool) {try! rustCall() {
+    uniffi_rcs_ffi_fn_method_devicetools_allow_ssh(self.uniffiClonePointer(),
+        FfiConverterBool.lower(enabled),$0
+    )
+}
+}
+
+open func dispatch(raw: String) -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_rcs_ffi_fn_method_devicetools_dispatch(self.uniffiClonePointer(),
+        FfiConverterString.lower(raw),$0
+    )
+})
+}
+
+open func sshConnections() -> UInt32 {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+    uniffi_rcs_ffi_fn_method_devicetools_ssh_connections(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeviceTools: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = DeviceTools
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> DeviceTools {
+        return DeviceTools(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: DeviceTools) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeviceTools {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: DeviceTools, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceTools_lift(_ pointer: UnsafeMutableRawPointer) throws -> DeviceTools {
+    return try FfiConverterTypeDeviceTools.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceTools_lower(_ value: DeviceTools) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeDeviceTools.lower(value)
+}
+
+
+
+
 public protocol RcsClientProtocol : AnyObject {
     
     func disconnect() 
@@ -2535,6 +2681,15 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_func_list_online_peers() != 38580) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_method_devicetools_allow_ssh() != 34543) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_devicetools_dispatch() != 38212) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_devicetools_ssh_connections() != 20590) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_method_rcsclient_disconnect() != 28770) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2572,6 +2727,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcshost_stop() != 50019) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_constructor_devicetools_new() != 26777) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect() != 48810) {

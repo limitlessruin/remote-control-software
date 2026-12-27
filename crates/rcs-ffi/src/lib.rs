@@ -9,6 +9,31 @@ use tokio::runtime::Runtime;
 
 uniffi::setup_scaffolding!();
 
+#[derive(uniffi::Object, Default)]
+pub struct DeviceTools {
+    inner: Mutex<rcs_tools::Tools>,
+}
+
+#[uniffi::export]
+impl DeviceTools {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn dispatch(&self, raw: String) -> String {
+        self.inner.lock().unwrap().dispatch(&raw)
+    }
+
+    pub fn allow_ssh(&self, enabled: bool) {
+        rcs_net::session::allow_ssh(enabled);
+    }
+
+    pub fn ssh_connections(&self) -> u32 {
+        rcs_net::session::ssh_connections()
+    }
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RcsError {
     #[error("network error: {msg}")]

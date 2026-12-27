@@ -3,6 +3,7 @@ pub mod capture;
 pub mod encoder;
 pub mod input;
 
+use crate::clipboard::ClipboardSync;
 use crate::log_store::LogStore;
 use anyhow::{Context, Result};
 use rcs_net::{now_micros, HostEvent, HostServer, HostServerConfig};
@@ -275,8 +276,23 @@ async fn run_host_async(
         }
     });
 
+    let clipboard = ClipboardSync::new();
+    let mut clipboard_tick = tokio::time::interval(Duration::from_millis(250));
+    clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
+            _ = clipboard_tick.tick() => {
+                if media_tx.client_count().await > 0 {
+                    if let Some(text) = clipboard.poll_local_change() {
+                        let byte_len = text.len();
+                        media_tx.broadcast_clipboard(text).await;
+                        logs.info(format!("已同步本机剪贴板到远端 ({byte_len} 字节)"));
+                    }
+                } else {
+                    clipboard.refresh_baseline();
+                }
+            }
             ev = server.next_event() => {
                 match ev {
                     Some(HostEvent::ClientConnected { peer_addr, client_name, profile }) => {
@@ -285,6 +301,7 @@ async fn run_host_async(
                         if let Ok(mut st) = status.lock() {
                             st.connected_clients.push(label);
                         }
+                        clipboard.refresh_baseline();
                         keyframe_requested.store(true, Ordering::Release);
                     }
                     Some(HostEvent::ClientDisconnected { peer_addr }) => {
@@ -301,7 +318,11 @@ async fn run_host_async(
                         keyframe_requested.store(true, Ordering::Release);
                     }
                     Some(HostEvent::ClipboardText(text)) => {
-                        logs.info(format!("收到剪贴板文本 ({} 字节)", text.len()));
+                        match clipboard.apply_remote(&text) {
+                            Ok(true) => logs.info(format!("已同步远端剪贴板到本机 ({} 字节)", text.len())),
+                            Ok(false) => {}
+                            Err(err) => logs.warn(format!("写入本机剪贴板失败: {err:#}")),
+                        }
                     }
                     Some(HostEvent::UpdateConfig { fps, bitrate_kbps, profile }) => {
                         logs.info(format!("收到画质调整请求: {fps}fps / {bitrate_kbps}kbps / {profile:?}"));
