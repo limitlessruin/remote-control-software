@@ -1,6 +1,5 @@
 from pathlib import Path
 import json
-import math
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -9,128 +8,119 @@ XCASSETS_DIR = ROOT / "apple" / "Resources" / "Assets.xcassets"
 APPICON_DIR = XCASSETS_DIR / "AppIcon.appiconset"
 
 
-def lerp(a: float, b: float, t: float) -> int:
-    return int(round(a + (b - a) * t))
+# 与 ui/src/styles.css 的配色保持一致
+BLUE_TOP = (62, 92, 255)
+BLUE_BOTTOM = (28, 46, 200)
+INK = (18, 26, 58, 255)
+LIGHT = (169, 188, 255, 255)
+MID = (112, 138, 255, 255)
+BOLT = (255, 210, 31, 255)
+
+# 16~32px 下细节会糊成一团，用只剩一个窗口的简化版
+SIMPLE_MAX_PX = 32
 
 
-def render_master_icon(size: int = 1024) -> Image.Image:
-    # Render at 2x for crisp anti-aliasing
-    s = size * 2
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-
-    # Build diagonal gradient background (electric blue -> deep indigo)
-    grad = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    gpx = grad.load()
-    c1 = (30, 152, 255)   # top-left cyan-blue
-    c2 = (37, 99, 235)    # mid vivid blue
-    c3 = (67, 46, 206)    # bottom-right indigo
+def background(s: int) -> Image.Image:
+    column = Image.new("RGB", (1, s))
     for y in range(s):
-        yn = y / (s - 1)
-        for x in range(s):
-            t = 0.55 * (x / (s - 1)) + 0.45 * yn
-            if t < 0.5:
-                k = t * 2.0
-                r = lerp(c1[0], c2[0], k)
-                g = lerp(c1[1], c2[1], k)
-                b = lerp(c1[2], c2[2], k)
-            else:
-                k = (t - 0.5) * 2.0
-                r = lerp(c2[0], c3[0], k)
-                g = lerp(c2[1], c3[1], k)
-                b = lerp(c2[2], c3[2], k)
-            gpx[x, y] = (r, g, b, 255)
+        t = y / (s - 1)
+        column.putpixel(
+            (0, y),
+            tuple(round(a + (b - a) * t) for a, b in zip(BLUE_TOP, BLUE_BOTTOM)),
+        )
+    return column.resize((s, s)).convert("RGBA")
 
-    # Rounded square mask (macOS / Windows modern icon ratio)
-    pad = int(s * 0.04)
-    radius = int(s * 0.225)
-    mask = Image.new("L", (s, s), 0)
-    mdraw = ImageDraw.Draw(mask)
-    mdraw.rounded_rectangle([pad, pad, s - pad, s - pad], radius=radius, fill=255)
-    img.paste(grad, (0, 0), mask)
 
-    overlay = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay)
+def draw_window(layer, box, radius, bar, body, bar_color, gap) -> None:
+    """画一个带标题栏的窗口；gap 会在四周镂空一圈，露出底色，把前后窗口分开。"""
+    x0, y0, x1, y1 = box
+    d = ImageDraw.Draw(layer)
+    if gap:
+        d.rounded_rectangle(
+            [x0 - gap, y0 - gap, x1 + gap, y1 + gap], radius + gap, fill=(0, 0, 0, 0)
+        )
+    d.rounded_rectangle(box, radius, fill=bar_color)
+    d.rounded_rectangle([x0, y0 + bar, x1, y1], radius, fill=body)
+    d.rectangle([x0, y0 + bar, x1, y0 + bar + radius], fill=body)
 
-    # Subtle top sheen highlight
-    odraw.ellipse(
-        [-int(s * 0.1), -int(s * 0.35), int(s * 1.1), int(s * 0.48)],
-        fill=(255, 255, 255, 28),
+
+def render_art(s: int, simple: bool) -> Image.Image:
+    """画布内容：层叠窗口 + 闪电，透明底。"""
+    u = lambda v: round(v * s)
+    layer = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    if simple:
+        draw_window(
+            layer, [u(0.13), u(0.2), u(0.87), u(0.8)], u(0.1), u(0.13), INK, LIGHT, 0
+        )
+        cx, cy, h = 0.5, 0.53, 0.8
+    else:
+        draw_window(
+            layer, [u(0.33), u(0.2), u(0.87), u(0.62)], u(0.065), u(0.095), MID, LIGHT, 0
+        )
+        draw_window(
+            layer,
+            [u(0.13), u(0.33), u(0.71), u(0.79)],
+            u(0.065),
+            u(0.095),
+            INK,
+            LIGHT,
+            u(0.026),
+        )
+        cx, cy, h = 0.47, 0.565, 0.6
+    layer = layer.rotate(9, Image.Resampling.BICUBIC)
+
+    # 闪电：单位坐标以中心为原点，高度为 1
+    bolt = [(0.13, -0.5), (-0.33, 0.08), (-0.04, 0.08), (-0.13, 0.5), (0.33, -0.1), (0.04, -0.1)]
+    points = [(u(cx + x * h), u(cy + y * h)) for x, y in bolt]
+    d = ImageDraw.Draw(layer)
+    r = u(0.014)
+    d.polygon(points, fill=BOLT)
+    # 圆头描边把尖角磨圆
+    d.line(points + points[:2], fill=BOLT, width=r * 2, joint="curve")
+    for x, y in points:
+        d.ellipse([x - r, y - r, x + r, y + r], fill=BOLT)
+    return layer
+
+
+def render_icon(px: int, margin: float = 0.0, rounded: bool = True) -> Image.Image:
+    """margin 为四周留白占比；rounded=False 输出铺满的不透明方图（iOS 由系统裁圆角）。"""
+    s = max(px * 4, 1024)
+    pad = round(s * margin)
+    tile = s - pad * 2
+    img = background(tile)
+    img.alpha_composite(render_art(tile, simple=px <= SIMPLE_MAX_PX))
+    if not rounded:
+        return img.convert("RGB").resize((px, px), Image.Resampling.LANCZOS)
+
+    mask = Image.new("L", (tile, tile), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, tile - 1, tile - 1], radius=round(tile * 0.225), fill=255
     )
-    # Subtle inner border ring
-    odraw.rounded_rectangle(
-        [pad + 6, pad + 6, s - pad - 6, s - pad - 6],
-        radius=radius - 4,
-        outline=(255, 255, 255, 55),
-        width=int(s * 0.008),
-    )
-    img = Image.alpha_composite(img, Image.composite(overlay, Image.new("RGBA", (s, s)), mask))
+    canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    canvas.paste(img, (pad, pad), mask)
+    return canvas.resize((px, px), Image.Resampling.LANCZOS)
 
-    draw = ImageDraw.Draw(img)
 
-    # Minimalist white monitor frame
-    mon_l = int(s * 0.19)
-    mon_r = int(s * 0.81)
-    mon_t = int(s * 0.23)
-    mon_b = int(s * 0.67)
-    stroke = int(s * 0.052)
-    mon_radius = int(s * 0.075)
-
-    # Soft deep-navy screen interior (properly alpha-composited)
-    screen_layer = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(screen_layer)
-    sdraw.rounded_rectangle(
-        [mon_l, mon_t, mon_r, mon_b],
-        radius=mon_radius,
-        fill=(14, 28, 68, 175),
-        outline=(255, 255, 255, 252),
-        width=stroke,
-    )
-    img = Image.alpha_composite(img, screen_layer)
-    draw = ImageDraw.Draw(img)
-
-    # Monitor stand neck & clean base bar
-    cx = s // 2
-    neck_w = int(s * 0.056)
-    neck_t = mon_b - int(stroke * 0.2)
-    neck_b = int(s * 0.765)
-    draw.rectangle(
-        [cx - neck_w // 2, neck_t, cx + neck_w // 2, neck_b],
-        fill=(255, 255, 255, 245),
-    )
-    base_half = int(s * 0.145)
-    base_h = int(s * 0.048)
-    base_y = int(s * 0.75)
-    draw.rounded_rectangle(
-        [cx - base_half, base_y, cx + base_half, base_y + base_h],
-        radius=base_h // 2,
-        fill=(255, 255, 255, 248),
-    )
-
-    # Crisp cyan-white low-latency lightning bolt inside the monitor
-    bolt = [
-        (s * 0.535, s * 0.305),
-        (s * 0.415, s * 0.470),
-        (s * 0.495, s * 0.470),
-        (s * 0.465, s * 0.595),
-        (s * 0.585, s * 0.430),
-        (s * 0.505, s * 0.430),
-    ]
-    draw.polygon(bolt, fill=(115, 245, 255, 255))
-
-    return img.resize((size, size), Image.Resampling.LANCZOS)
+# macOS 图标网格：1024 画布里主体占 824
+MAC_MARGIN = 100 / 1024
 
 
 def main() -> None:
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     APPICON_DIR.mkdir(parents=True, exist_ok=True)
 
-    master = render_master_icon(1024)
-    master.save(ASSETS_DIR / "icon_1024.png")
-    master.resize((64, 64), Image.Resampling.LANCZOS).save(ASSETS_DIR / "icon_64.png")
+    render_icon(1024).save(ASSETS_DIR / "icon_1024.png")
+    render_icon(64).save(ASSETS_DIR / "icon_64.png")
+    render_icon(64).save(ROOT / "ui" / "src" / "assets" / "icon_64.png")
 
     # Multi-resolution Windows ICO
-    ico_sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-    master.save(ASSETS_DIR / "icon.ico", format="ICO", sizes=ico_sizes)
+    ico = [render_icon(px) for px in (256, 128, 64, 48, 32, 24, 16)]
+    ico[0].save(
+        ASSETS_DIR / "icon.ico",
+        format="ICO",
+        sizes=[i.size for i in ico],
+        append_images=ico[1:],
+    )
 
     # Apple Asset Catalog (macOS + iOS/iPadOS)
     (XCASSETS_DIR / "Contents.json").write_text(
@@ -154,7 +144,7 @@ def main() -> None:
     images_entries = []
     for size_str, scale, px in mac_specs:
         fname = f"icon_mac_{px}_{scale}.png"
-        master.resize((px, px), Image.Resampling.LANCZOS).save(APPICON_DIR / fname)
+        render_icon(px, margin=MAC_MARGIN).save(APPICON_DIR / fname)
         images_entries.append(
             {
                 "filename": fname,
@@ -165,7 +155,7 @@ def main() -> None:
         )
 
     ios_fname = "icon_ios_1024.png"
-    master.save(APPICON_DIR / ios_fname)
+    render_icon(1024, rounded=False).save(APPICON_DIR / ios_fname)
     images_entries.append(
         {
             "filename": ios_fname,
