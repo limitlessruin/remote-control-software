@@ -60,3 +60,7 @@ cargo build --release -p rcs-win
 ## 详细设计
 
 请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 许可证
+
+本项目以 [MIT](LICENSE) 许可证发布。应用包含的第三方组件见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
