@@ -196,6 +196,13 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         if store.autoStartHost && !host.isRunning {
             startHost()
         }
+        // Pick up permission changes when the user comes back from System Settings.
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.host.refreshPermissions()
+                self?.pushStateToWeb()
+            }
+            .store(in: &cancellables)
         #endif
         refreshPeers(silent: true)
 
@@ -245,14 +252,12 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private func handle(_ action: IncomingMessage) {
         let p = action.payload
         switch action.type {
-        #if os(iOS)
         case "getWallpaper":
             guard let key = p?.id, let url = WallpaperCache.url(for: key),
                   let data = try? Data(contentsOf: url),
                   let args = try? JSONEncoder().encode([key, data.base64EncodedString()]),
                   let json = String(data: args, encoding: .utf8) else { return }
             webView?.evaluateJavaScript("window.__rcsOnWallpaper?.(...\(json))")
-        #endif
         case "getState":
             pushStateToWeb()
 
@@ -268,7 +273,15 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             let profile = parseProfile(p?.profile)
             let devToken = (p?.token?.isEmpty == false) ? p!.token! : store.token
             let useForceRelay = p?.forceRelay ?? store.forceRelay
-            client.swapCommandAndControl = store.swapCmdCtrl
+            // Cmd/Ctrl swapping is only for Windows hosts; a Mac needs Cmd to stay Cmd.
+            let target = p?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let address = p?.directAddr?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let platform = client.onlinePeers.first {
+                (!target.isEmpty && $0.deviceId == target) || (!address.isEmpty && $0.lanAddrs.contains(address))
+            }?.platform ?? store.savedDevices.first {
+                (!target.isEmpty && $0.deviceId == target) || (!address.isEmpty && $0.address == address)
+            }?.platform
+            client.swapCommandAndControl = store.swapCmdCtrl && platform?.lowercased() != "macos"
             client.setAudioMuted(!store.clientAudio)
 
             if let devId = p?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !devId.isEmpty {
@@ -432,7 +445,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private func buildPayload() -> BridgeStatePayload {
         #if os(macOS)
         let platformStr = "macos"
-        let recentKeys: [String] = []
+        let recentKeys = WallpaperCache.recentKeys
         let hostPayload = BridgeHostStatus(
             supported: true,
             running: host.isRunning,

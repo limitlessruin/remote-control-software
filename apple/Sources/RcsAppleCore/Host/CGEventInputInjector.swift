@@ -28,15 +28,27 @@ public final class CGEventInputInjector: @unchecked Sendable {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
+    private var displayID = CGMainDisplayID()
+
+    func selectDisplay(_ id: CGDirectDisplayID) {
+        lock.lock()
+        defer { lock.unlock() }
+        displayID = id
+        let bounds = CGDisplayBounds(id)
+        if !bounds.contains(currentCursorPosition) {
+            currentCursorPosition = CGPoint(x: bounds.midX, y: bounds.midY)
+        }
+    }
+
     public func inject(_ event: FfiInputEvent) {
         lock.lock()
         defer { lock.unlock() }
 
         switch event {
         case let .mouseMoveAbsolute(x, y):
-            let bounds = CGDisplayBounds(CGMainDisplayID())
-            let cx = bounds.minX + CGFloat(min(max(x, 0.0), 1.0)) * bounds.width
-            let cy = bounds.minY + CGFloat(min(max(y, 0.0), 1.0)) * bounds.height
+            let bounds = CGDisplayBounds(displayID)
+            let cx = bounds.minX + CGFloat(min(max(x, 0.0), 1.0)) * (bounds.width - 1)
+            let cy = bounds.minY + CGFloat(min(max(y, 0.0), 1.0)) * (bounds.height - 1)
             let target = CGPoint(x: cx, y: cy)
             let dx = Int64((target.x - currentCursorPosition.x).rounded())
             let dy = Int64((target.y - currentCursorPosition.y).rounded())
@@ -44,7 +56,7 @@ public final class CGEventInputInjector: @unchecked Sendable {
             postMove(to: target, dx: dx, dy: dy)
 
         case let .mouseMoveRelative(dx, dy):
-            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let bounds = CGDisplayBounds(displayID)
             let nextX = min(max(currentCursorPosition.x + CGFloat(dx), bounds.minX), bounds.maxX - 1)
             let nextY = min(max(currentCursorPosition.y + CGFloat(dy), bounds.minY), bounds.maxY - 1)
             let target = CGPoint(x: nextX, y: nextY)
@@ -86,6 +98,7 @@ public final class CGEventInputInjector: @unchecked Sendable {
                 keyEv.post(tap: .cghidEventTap)
             }
 
+        case .nextDisplay: break // Handled by the capture controller.
         case .gamepad:
             // macOS virtual gamepad injection requires a DriverKit HID user client; skipped in MVP.
             break

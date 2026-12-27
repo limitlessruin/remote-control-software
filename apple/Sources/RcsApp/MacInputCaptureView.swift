@@ -8,6 +8,8 @@ import SwiftUI
 struct MacInputCaptureView: NSViewRepresentable {
     @ObservedObject var client: RcsClientController
 
+    @Binding var menuOpen: Bool
+
     func makeNSView(context: Context) -> MacInputNSView {
         let view = MacInputNSView(client: client)
         return view
@@ -15,12 +17,14 @@ struct MacInputCaptureView: NSViewRepresentable {
 
     func updateNSView(_ nsView: MacInputNSView, context: Context) {
         nsView.client = client
-        nsView.setPointerLocked(client.isGamingMode)
+        nsView.toggleMenu = { menuOpen.toggle() }
+        nsView.setPointerLocked(client.isGamingMode && !menuOpen)
     }
 }
 
 final class MacInputNSView: NSView {
     var client: RcsClientController
+    var toggleMenu: (() -> Void)?
     private var trackingArea: NSTrackingArea?
     private var isPointerLocked = false
     private var lastModifierFlags: NSEvent.ModifierFlags = []
@@ -186,6 +190,10 @@ final class MacInputNSView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 0x64 {
+            if !event.isARepeat { toggleMenu?() }
+            return
+        }
         // F9 (0x65) toggles Gaming pointer lock locally, matching Windows client shortcut.
         if event.keyCode == 0x65 {
             client.isGamingMode.toggle()
@@ -203,7 +211,7 @@ final class MacInputNSView: NSView {
     }
 
     override func keyUp(with event: NSEvent) {
-        if event.keyCode == 0x65 {
+        if event.keyCode == 0x65 || event.keyCode == 0x64 {
             return
         }
         guard let hid = HidKeyMapper.macKeyCodeToHid(event.keyCode) else { return }

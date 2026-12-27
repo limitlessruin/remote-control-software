@@ -11,7 +11,6 @@ import AppKit
 import UIKit
 #endif
 
-#if os(iOS)
 public enum WallpaperCache {
     public static var recentKeys: [String] {
         UserDefaults.standard.stringArray(forKey: "rcs.recentKeys") ?? []
@@ -25,7 +24,6 @@ public enum WallpaperCache {
         return directory.appending(path: filename + ".jpg")
     }
 }
-#endif
 
 public extension FfiConnectionRoute {
     var displayName: String {
@@ -90,7 +88,6 @@ private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable
     var wallpaperKey: String?
 
     func onWallpaper(jpeg: Data) {
-        #if os(iOS)
         guard let key = wallpaperKey, let url = WallpaperCache.url(for: key),
               let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -98,7 +95,6 @@ private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable
               let height = properties[kCGImagePropertyPixelHeight] as? Int, height <= 1280,
               CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else { return }
         try? jpeg.write(to: url, options: .atomic)
-        #endif
     }
     var onVideo: ((FfiVideoFrame) -> Void)?
     var onAudio: ((FfiAudioFrame) -> Void)?
@@ -129,17 +125,22 @@ public final class RcsClientController: ObservableObject {
     @Published public private(set) var onlinePeers: [FfiPeerInfo] = []
     @Published public private(set) var isRefreshingPeers: Bool = false
     @Published public private(set) var peerDiscoveryError: String?
-    @Published public var isGamingMode: Bool = false {
-        didSet {
-            guard isGamingMode != oldValue else { return }
-            let profile: RcsProfileChoice = isGamingMode ? .gaming : .office
-            try? client?.updateConfig(
-                fps: profile.defaultFps,
-                bitrateKbps: profile.defaultBitrateKbps,
-                profile: profile.ffiProfile
-            )
+    @Published public var isGamingMode = false
+    @Published public private(set) var bitrateLimit: UInt32 = 0
+    @Published public private(set) var qualityError: String?
+    private var sessionProfile = RcsProfileChoice.balanced
+
+    public func setBitrateLimit(_ kbps: UInt32) {
+        guard let client, case .connected(let info) = state else { return }
+        do {
+            try client.updateConfig(fps: info.fps, bitrateKbps: kbps, profile: sessionProfile.ffiProfile)
+            bitrateLimit = kbps
+            qualityError = nil
+        } catch {
+            qualityError = "发送画质请求失败，请重试"
         }
     }
+
     @Published public var isAudioMuted: Bool = false
     @Published public var swapCommandAndControl: Bool = true
     @Published public private(set) var lastClipboardNotice: String?
@@ -302,7 +303,16 @@ public final class RcsClientController: ObservableObject {
         connector: @escaping @Sendable (RcsClientCallback) throws -> RcsClient
     ) {
         state = .connecting
+        sessionProfile = profile
+        bitrateLimit = profile.defaultBitrateKbps
+        qualityError = nil
+        #if os(iOS)
+        // iPadOS does not lock the pointer here, so relative motion would drift away from the
+        // host cursor. Start with absolute positioning; the session menu can still switch modes.
+        isGamingMode = false
+        #else
         isGamingMode = (profile == .gaming)
+        #endif
         frameStore.clear()
 
         let bridge = ClientCallbackBridge()
@@ -358,10 +368,8 @@ public final class RcsClientController: ObservableObject {
                         return
                     }
                     self.client = connectedClient
-                    #if os(iOS)
                     let recent = WallpaperCache.recentKeys.filter { $0 != key }
                     UserDefaults.standard.set(Array(([key] + recent).prefix(20)), forKey: "rcs.recentKeys")
-                    #endif
                     self.state = .connected(info)
                     self.audioPlayer.start()
                     self.gamepadMonitor.start()

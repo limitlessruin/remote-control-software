@@ -103,7 +103,7 @@ final class RcsAppStore: ObservableObject {
         #endif
         let storedHostName = d.string(forKey: "rcs.host.name") ?? defaultHostName
         let storedHostFps = d.object(forKey: "rcs.host.fps") as? Int ?? 60
-        let storedHostBitrate = d.object(forKey: "rcs.host.bitrateKbps") as? Int ?? 12_000
+        let storedHostBitrate = d.object(forKey: "rcs.host.bitrateKbps") as? Int ?? 20_000
         let storedHostAudio = d.object(forKey: "rcs.host.captureAudio") as? Bool ?? true
         let storedAutoStart = d.object(forKey: "rcs.host.autoStart") as? Bool ?? false
 

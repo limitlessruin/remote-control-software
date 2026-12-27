@@ -13,7 +13,9 @@ import UIKit
 
 /// Computes aspect-ratio-preserving video layout and maps view points to normalized [0, 1] host coordinates.
 public enum AspectFitMapper {
-    public static func videoRect(videoSize: CGSize, viewSize: CGSize) -> CGRect {
+    /// `stretch` fills the whole view and gives up the aspect ratio.
+    public static func videoRect(videoSize: CGSize, viewSize: CGSize, stretch: Bool = false) -> CGRect {
+        if stretch { return CGRect(origin: .zero, size: viewSize) }
         guard videoSize.width > 0, videoSize.height > 0,
               viewSize.width > 0, viewSize.height > 0 else {
             return CGRect(origin: .zero, size: viewSize)
@@ -38,9 +40,10 @@ public enum AspectFitMapper {
     public static func normalizedPoint(
         viewPoint: CGPoint,
         videoSize: CGSize,
-        viewSize: CGSize
+        viewSize: CGSize,
+        stretch: Bool = false
     ) -> (x: Float, y: Float) {
-        let rect = videoRect(videoSize: videoSize, viewSize: viewSize)
+        let rect = videoRect(videoSize: videoSize, viewSize: viewSize, stretch: stretch)
         guard rect.width > 0, rect.height > 0 else { return (0.5, 0.5) }
         let nx = Float((viewPoint.x - rect.minX) / rect.width)
         let ny = Float((viewPoint.y - rect.minY) / rect.height)
@@ -57,6 +60,7 @@ public final class MetalFrameStore: @unchecked Sendable {
     private var latestBuffer: CVPixelBuffer?
     private var sequence: UInt64 = 0
     private var videoSize: CGSize = .zero
+    private var stretch = false
 
     public init() {}
 
@@ -75,6 +79,12 @@ public final class MetalFrameStore: @unchecked Sendable {
         latestBuffer = nil
         sequence &+= 1
         lock.unlock()
+    }
+
+    /// Fill the view instead of keeping the aspect ratio.
+    public var stretchesToFill: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return stretch }
+        set { lock.lock(); stretch = newValue; lock.unlock() }
     }
 
     public func currentVideoSize() -> CGSize {
@@ -174,6 +184,7 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     private var lastRenderedSequence: UInt64 = 0
     private var lastDrawableSize: CGSize = .zero
+    private var lastStretch = false
 
     public init?(frameStore: MetalFrameStore, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         guard let device, let queue = device.makeCommandQueue() else {
@@ -215,11 +226,12 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     public func draw(in view: MTKView) {
         let snapshot = frameStore.snapshot()
+        let stretch = frameStore.stretchesToFill
         let drawableSize = view.drawableSize
         guard drawableSize.width > 0, drawableSize.height > 0 else { return }
 
         // Avoid burning GPU cycles when no new frame has arrived and viewport didn't resize.
-        if snapshot.sequence == lastRenderedSequence && drawableSize == lastDrawableSize {
+        if snapshot.sequence == lastRenderedSequence && drawableSize == lastDrawableSize && stretch == lastStretch {
             return
         }
 
@@ -235,7 +247,8 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             let height = CVPixelBufferGetHeight(pixelBuffer)
             let rect = AspectFitMapper.videoRect(
                 videoSize: CGSize(width: width, height: height),
-                viewSize: drawableSize
+                viewSize: drawableSize,
+                stretch: stretch
             )
             var uniforms = AspectScaleUniforms(
                 scaleX: Float(rect.width / drawableSize.width),
@@ -291,6 +304,7 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         lastRenderedSequence = snapshot.sequence
         lastDrawableSize = drawableSize
+        lastStretch = stretch
     }
 }
 

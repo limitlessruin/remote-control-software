@@ -69,6 +69,7 @@ public final class RcsHostController: ObservableObject {
     private var callbackBridge: HostCallbackBridge?
     private var captureHost: ScreenCaptureHost?
     private var encoder: H264VideoToolboxEncoder?
+    private var refiner: StillFrameRefiner?
     private let inputInjector = CGEventInputInjector()
 
     private let fpsLock = NSLock()
@@ -138,6 +139,18 @@ public final class RcsHostController: ObservableObject {
         ScreenCaptureHost.requestScreenCapturePermission()
         CGEventInputInjector.promptAccessibilityPermission()
         refreshPermissions()
+        // macOS only shows its own prompts once, so open the pane for whatever is still missing.
+        let pane: String
+        if !hasScreenRecordingPermission {
+            pane = "Privacy_ScreenCapture"
+        } else if !hasAccessibilityPermission {
+            pane = "Privacy_Accessibility"
+        } else {
+            return
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func startHost(
@@ -173,11 +186,14 @@ public final class RcsHostController: ObservableObject {
                     bitrateKbps: Int32(bitrateKbps)
                 )
 
+                let refiner = StillFrameRefiner { [weak enc] in enc?.encode(pixelBuffer: $0, presentationTimeStamp: $1) }
+
                 let bridge = HostCallbackBridge()
                 let injector = inputInjector
 
                 bridge.onConnect = { [weak self] peerAddr, clientName, profile in
                     enc.forceNextKeyframe()
+                    refiner.refresh()
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.sendWallpaper(to: peerAddr)
@@ -192,11 +208,27 @@ public final class RcsHostController: ObservableObject {
                         self?.connectedClients.removeAll { $0.peerAddr == peerAddr }
                     }
                 }
-                bridge.onInputEvent = { event in
-                    injector.inject(event)
+                injector.selectDisplay(scHost.displayID)
+                bridge.onInputEvent = { [weak self, weak scHost] event in
+                    guard case .nextDisplay = event else {
+                        injector.inject(event)
+                        return
+                    }
+                    Task { @MainActor [weak self, weak scHost] in
+                        guard let self, let scHost, self.captureHost === scHost else { return }
+                        do {
+                            if let id = try await scHost.nextDisplay(), self.captureHost === scHost {
+                                injector.selectDisplay(id)
+                                enc.forceNextKeyframe()
+                            }
+                        } catch {
+                            self.errorMessage = "切换显示器失败 " + error.localizedDescription
+                        }
+                    }
                 }
                 bridge.onKeyframeRequest = {
                     enc.forceNextKeyframe()
+                    refiner.refresh()
                 }
                 bridge.onClipboard = { text in
                     Task { @MainActor in
@@ -228,15 +260,17 @@ public final class RcsHostController: ObservableObject {
                         timestampUs: tsUs,
                         data: annexB
                     )
+                    // A keyframe starts out blurry again.
+                    if isKeyframe { refiner.refresh() }
                     guard let self else { return }
                     self.fpsLock.lock()
                     self.encodedFrameCount += 1
                     self.fpsLock.unlock()
                 }
 
+                refiner.beforeEncode = { enc.setBitrate(kbps: Int32(clamping: rcsHost.videoBitrateKbps())) }
                 scHost.onVideoPixelBuffer = { pixelBuffer, pts in
-                    enc.setBitrate(kbps: Int32(clamping: rcsHost.videoBitrateKbps()))
-                    enc.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
+                    refiner.push(pixelBuffer, pts: pts)
                 }
 
                 scHost.onAudioPcmFrame = { pcmData, tsUs in
@@ -258,6 +292,7 @@ public final class RcsHostController: ObservableObject {
                 self.callbackBridge = bridge
                 self.captureHost = scHost
                 self.encoder = enc
+                self.refiner = refiner
                 self.boundPort = rcsHost.localPort()
                 self.activeRelayAddr = effectiveRelay
                 self.captureResolution = "\(dims.width)×\(dims.height)"
@@ -297,6 +332,8 @@ public final class RcsHostController: ObservableObject {
             await captureHost.stop()
             self.captureHost = nil
         }
+        refiner?.stop()
+        refiner = nil
         encoder?.invalidate()
         encoder = nil
         host?.stop()

@@ -1412,6 +1412,7 @@ public func FfiConverterTypeFfiPeerInfo_lower(_ value: FfiPeerInfo) -> RustBuffe
 
 
 public struct FfiSessionInfo {
+    public var canSwitchDisplay: Bool
     public var hostName: String
     public var width: UInt32
     public var height: UInt32
@@ -1421,7 +1422,8 @@ public struct FfiSessionInfo {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, route: FfiConnectionRoute) {
+    public init(canSwitchDisplay: Bool, hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, route: FfiConnectionRoute) {
+        self.canSwitchDisplay = canSwitchDisplay
         self.hostName = hostName
         self.width = width
         self.height = height
@@ -1435,6 +1437,9 @@ public struct FfiSessionInfo {
 
 extension FfiSessionInfo: Equatable, Hashable {
     public static func ==(lhs: FfiSessionInfo, rhs: FfiSessionInfo) -> Bool {
+        if lhs.canSwitchDisplay != rhs.canSwitchDisplay {
+            return false
+        }
         if lhs.hostName != rhs.hostName {
             return false
         }
@@ -1457,6 +1462,7 @@ extension FfiSessionInfo: Equatable, Hashable {
     }
 
     public func hash(into hasher: inout Hasher) {
+        hasher.combine(canSwitchDisplay)
         hasher.combine(hostName)
         hasher.combine(width)
         hasher.combine(height)
@@ -1474,6 +1480,7 @@ public struct FfiConverterTypeFfiSessionInfo: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSessionInfo {
         return
             try FfiSessionInfo(
+                canSwitchDisplay: FfiConverterBool.read(from: &buf), 
                 hostName: FfiConverterString.read(from: &buf), 
                 width: FfiConverterUInt32.read(from: &buf), 
                 height: FfiConverterUInt32.read(from: &buf), 
@@ -1484,6 +1491,7 @@ public struct FfiConverterTypeFfiSessionInfo: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: FfiSessionInfo, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.canSwitchDisplay, into: &buf)
         FfiConverterString.write(value.hostName, into: &buf)
         FfiConverterUInt32.write(value.width, into: &buf)
         FfiConverterUInt32.write(value.height, into: &buf)
@@ -1686,6 +1694,7 @@ public enum FfiInputEvent {
     )
     case gamepad(state: FfiGamepadState
     )
+    case nextDisplay
 }
 
 
@@ -1716,6 +1725,8 @@ public struct FfiConverterTypeFfiInputEvent: FfiConverterRustBuffer {
         
         case 6: return .gamepad(state: try FfiConverterTypeFfiGamepadState.read(from: &buf)
         )
+        
+        case 7: return .nextDisplay
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -1759,6 +1770,10 @@ public struct FfiConverterTypeFfiInputEvent: FfiConverterRustBuffer {
             writeInt(&buf, Int32(6))
             FfiConverterTypeFfiGamepadState.write(state, into: &buf)
             
+        
+        case .nextDisplay:
+            writeInt(&buf, Int32(7))
+        
         }
     }
 }

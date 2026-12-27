@@ -50,6 +50,8 @@ targets:
         buildPhase: resources
     info:
       path: Resources/Info-macOS.plist
+      properties:
+        NSLocalNetworkUsageDescription: RCS 需要访问局域网以发现设备并建立远程控制连接。
     entitlements:
       path: Resources/RCSMac.entitlements
     dependencies:
@@ -87,6 +89,9 @@ targets:
         buildPhase: resources
     info:
       path: Resources/Info-iOS.plist
+      properties:
+        UIApplicationSupportsIndirectInputEvents: true
+        NSLocalNetworkUsageDescription: RCS 需要访问局域网以发现设备并建立远程控制连接。
     dependencies:
       - target: RcsAppleCore_iOS
       - target: RcsFFI_iOS

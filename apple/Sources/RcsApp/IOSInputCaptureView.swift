@@ -21,21 +21,21 @@ struct IOSInputCaptureView: UIViewRepresentable {
 
     func updateUIView(_ uiView: IOSInputUIView, context: Context) {
         uiView.client = client
-        if showKeyboard && !uiView.isFirstResponder {
-            uiView.becomeFirstResponder()
-        } else if !showKeyboard && uiView.isFirstResponder {
-            uiView.resignFirstResponder()
-        }
+        uiView.setSoftKeyboardVisible(showKeyboard)
     }
 }
 
-final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
+final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
     var client: RcsClientController
     var onKeyboardDismissed: (() -> Void)?
 
     private var lastPanPoint: CGPoint = .zero
     private var lastScrollPoint: CGPoint = .zero
     private var mouseObservers: [NSObjectProtocol] = []
+    private var pressedKeys: Set<UInt16> = []
+    private var softKeyboardVisible = false
+    private let hiddenKeyboard = UIView()
+    private let secondaryClick = UITapGestureRecognizer()
 
     init(client: RcsClientController) {
         self.client = client
@@ -44,6 +44,10 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         backgroundColor = .clear
         setupGestures()
         setupExternalMouse()
+        // The host's cursor is already in the video, so hide the local one.
+        addInteraction(UIPointerInteraction(delegate: self))
+        inputAssistantItem.leadingBarButtonGroups = []
+        inputAssistantItem.trailingBarButtonGroups = []
     }
 
     required init?(coder: NSCoder) {
@@ -64,6 +68,48 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     override var canBecomeFirstResponder: Bool { true }
+
+    // Hardware keys only reach the first responder, so this view keeps that role for the
+    // whole session and swaps in an empty input view while the on-screen keyboard is hidden.
+    override var inputView: UIView? { softKeyboardVisible ? nil : hiddenKeyboard }
+
+    func setSoftKeyboardVisible(_ visible: Bool) {
+        if softKeyboardVisible != visible {
+            softKeyboardVisible = visible
+            if isFirstResponder { reloadInputViews() }
+        }
+        if window != nil && !isFirstResponder { becomeFirstResponder() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { becomeFirstResponder() }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseKeys()
+        let resigned = super.resignFirstResponder()
+        if resigned && softKeyboardVisible { onKeyboardDismissed?() }
+        return resigned
+    }
+
+    private func releaseKeys() {
+        for hid in pressedKeys { client.sendKey(hidUsage: hid, pressed: false) }
+        pressedKeys.removeAll()
+    }
+
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        .hidden()
+    }
+
+    // The host does its own text input, so send plain keystrokes without local corrections.
+    var keyboardType: UIKeyboardType = .asciiCapable
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
 
     // MARK: - UIKeyInput (iOS software keyboard fallback)
     var hasText: Bool { true }
@@ -95,6 +141,7 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             if let key = press.key {
                 let hid = UInt16(key.keyCode.rawValue)
                 if hid != 0 {
+                    pressedKeys.insert(hid)
                     client.sendKey(hidUsage: hid, pressed: true)
                     handled = true
                 }
@@ -111,6 +158,7 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             if let key = press.key {
                 let hid = UInt16(key.keyCode.rawValue)
                 if hid != 0 {
+                    pressedKeys.remove(hid)
                     client.sendKey(hidUsage: hid, pressed: false)
                     handled = true
                 }
@@ -119,6 +167,11 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if !handled {
             super.pressesEnded(presses, with: event)
         }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        releaseKeys()
+        super.pressesCancelled(presses, with: event)
     }
 
     // MARK: - Touch & Indirect Pointer Gestures
@@ -149,7 +202,18 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
 
-        for g in [singleTap, doubleTap, twoFingerTap, longPress, oneFingerPan, twoFingerScroll, hover] {
+        // Trackpad two-finger click or mouse right button.
+        secondaryClick.addTarget(self, action: #selector(handleSecondaryClick(_:)))
+        secondaryClick.buttonMaskRequired = .secondary
+        secondaryClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+
+        // Trackpad and wheel scrolling carries no touches, so it needs its own recognizer.
+        let pointerScroll = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerScroll(_:)))
+        pointerScroll.allowedScrollTypesMask = .all
+        pointerScroll.allowedTouchTypes = []
+
+        for g in [singleTap, doubleTap, twoFingerTap, longPress, oneFingerPan, twoFingerScroll, hover,
+                  secondaryClick, pointerScroll] {
             g.delegate = self
             addGestureRecognizer(g)
         }
@@ -159,7 +223,8 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let norm = AspectFitMapper.normalizedPoint(
             viewPoint: point,
             videoSize: client.videoSize,
-            viewSize: bounds.size
+            viewSize: bounds.size,
+            stretch: client.frameStore.stretchesToFill
         )
         client.sendMouseMoveAbsolute(x: norm.x, y: norm.y)
     }
@@ -189,6 +254,19 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if !client.isGamingMode {
             sendNormalized(at: pt)
         }
+        client.sendMouseButton(.right, pressed: true)
+        client.sendMouseButton(.right, pressed: false)
+    }
+
+    // Keep a held right button from also triggering the long-press or drag gestures.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+        !event.buttonMask.contains(.secondary) || gestureRecognizer === secondaryClick
+    }
+
+    @objc private func handleSecondaryClick(_ gesture: UITapGestureRecognizer) {
+        // Pointer-lock mode gets its buttons from GCMouse.
+        guard !client.isGamingMode else { return }
+        sendNormalized(at: gesture.location(in: self))
         client.sendMouseButton(.right, pressed: true)
         client.sendMouseButton(.right, pressed: false)
     }
@@ -300,7 +378,8 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             }
             input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    // Otherwise the scroll recognizer already sends it.
+                    guard let self, self.client.isGamingMode else { return }
                     let dx = Int32((xValue * 120.0).rounded())
                     let dy = Int32((yValue * 120.0).rounded())
                     self.client.sendMouseWheel(dx: dx, dy: dy)

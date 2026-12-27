@@ -6,13 +6,33 @@ import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
-/// Captures main macOS display video (NV12) and system audio (48kHz stereo PCM s16le 10ms frames) via ScreenCaptureKit.
+/// Captures the selected macOS display video (NV12) and system audio (48kHz stereo PCM s16le 10ms frames) via ScreenCaptureKit.
 public final class ScreenCaptureHost: NSObject, @unchecked Sendable {
     public var onVideoPixelBuffer: ((CVPixelBuffer, CMTime) -> Void)?
     public var onAudioPcmFrame: ((Data, UInt64) -> Void)?
     public var onError: ((Error) -> Void)?
 
     private var stream: SCStream?
+    private(set) var displayID = CGMainDisplayID()
+    @MainActor private var switching = false
+
+    @MainActor
+    func nextDisplay() async throws -> CGDirectDisplayID? {
+        guard !switching, let active = stream else { return nil }
+        switching = true
+        defer { switching = false }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let screens = content.displays.sorted { $0.displayID < $1.displayID }
+        guard !screens.isEmpty, active === stream else { return nil }
+        let index = screens.firstIndex { $0.displayID == displayID } ?? -1
+        let next = screens[(index + 1) % screens.count]
+        guard next.displayID != displayID else { return nil }
+        try await active.updateContentFilter(SCContentFilter(display: next, excludingWindows: []))
+        guard active === stream else { return nil }
+        displayID = next.displayID
+        return displayID
+    }
+
     private let videoQueue = DispatchQueue(label: "rcs.host.video.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "rcs.host.audio.capture", qos: .userInteractive)
 
@@ -31,7 +51,7 @@ public final class ScreenCaptureHost: NSObject, @unchecked Sendable {
 
     public func start(fps: Int, captureAudio: Bool = true) async throws -> (width: Int, height: Int) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
             throw NSError(
                 domain: "ScreenCaptureHost",
                 code: -1,
@@ -47,11 +67,13 @@ public final class ScreenCaptureHost: NSObject, @unchecked Sendable {
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
+        config.scalesToFit = true
+        config.preservesAspectRatio = false
         config.width = width
         config.height = height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-        config.queueDepth = 3
+        config.queueDepth = 5 // one is held to repeat a still picture
         config.showsCursor = true
         config.capturesAudio = captureAudio
         config.excludesCurrentProcessAudio = true
@@ -65,6 +87,7 @@ public final class ScreenCaptureHost: NSObject, @unchecked Sendable {
         }
 
         try await scStream.startCapture()
+        self.displayID = display.displayID
         self.stream = scStream
         return (width: width, height: height)
     }

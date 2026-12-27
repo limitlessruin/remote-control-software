@@ -53,22 +53,24 @@ public final class H264VideoToolboxEncoder: @unchecked Sendable {
         VTSessionSetProperty(
             created,
             key: kVTCompressionPropertyKey_ProfileLevel,
-            value: kVTProfileLevel_H264_Main_AutoLevel
+            value: kVTProfileLevel_H264_High_AutoLevel
         )
         VTSessionSetProperty(
             created,
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
             value: NSNumber(value: self.fps)
         )
+        // A keyframe costs so much on a slow link that the picture visibly blurs each time.
+        // Clients ask for one when they lose a frame, so regular ones are only a fallback.
         VTSessionSetProperty(
             created,
             key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: NSNumber(value: self.fps * 2)
+            value: NSNumber(value: self.fps * 10)
         )
         VTSessionSetProperty(
             created,
             key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-            value: NSNumber(value: 2.0)
+            value: NSNumber(value: 10.0)
         )
 
         Self.apply(bitrateKbps: self.bitrateKbps, to: created)
