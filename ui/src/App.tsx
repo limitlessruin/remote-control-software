@@ -25,6 +25,8 @@ import brandLogoUrl from "./assets/icon_64.png";
 import { MobileHome } from "./MobileHome";
 import { DEFAULT_STATE, sendNativeAction } from "./bridge";
 import { Wallpaper, paletteFor } from "./Wallpaper";
+import { DeviceBrowser } from "./DeviceBrowser";
+import { ConnectDialog, type Attempt, type ConnectPayload } from "./ConnectDialog";
 import type {
   RcsAppState,
   SavedDevice,
@@ -74,6 +76,12 @@ const PROFILES: {
   { value: "balanced", label: "均衡", hint: "60 FPS，12 Mbps", Icon: SlidersHorizontal },
   { value: "gaming", label: "游戏高刷", hint: "120 FPS，20 Mbps", Icon: Gamepad2 },
 ];
+
+/** 9 位设备号按 3-3-3 分组，输入时自动补横线 */
+function formatDeviceId(raw: string): string {
+  const digits = raw.replace(/\D/g, "").slice(0, 9);
+  return digits.replace(/(\d{3})(?=\d)/g, "$1-");
+}
 
 /** 壁纸种子：优先用设备号，保证在线/收藏两种来源看到同一张 */
 function seedOf(dev: {
@@ -277,21 +285,45 @@ export function App() {
     };
   }, [state.platform, wallpaperKey, state.wallpaperRevision]);
 
+  const [attempt, setAttempt] = useState<Attempt | null>(null);
+
+  const startConnect = (payload: ConnectPayload) => {
+    const relay = state.config.relayAddr.trim();
+    setAttempt({
+      payload,
+      title: payload.name || payload.deviceId || payload.directAddr || "远程设备",
+      route: !payload.deviceId || !relay
+        ? "局域网 / IP 直连"
+        : payload.forceRelay ? "公网中继" : "优先 P2P，失败走中继",
+      staleError: state.client.lastError,
+      started: false,
+    });
+    sendNativeAction({ type: "connect", payload });
+  };
+
+  useEffect(() => {
+    if (!attempt) return;
+    const { connecting, connected, lastError } = state.client;
+    const responded = connecting || (!!lastError && lastError !== attempt.staleError);
+    if (!attempt.started && responded) {
+      setAttempt({ ...attempt, started: true });
+    } else if (attempt.started && !connecting && (connected || !lastError)) {
+      setAttempt(null);
+    }
+  }, [state.client, attempt]);
+
   const connectUnified = (
     dev: UnifiedDevice,
     profileOverride?: StreamProfile
   ) => {
-    sendNativeAction({
-      type: "connect",
-      payload: {
-        deviceId: dev.deviceId ?? null,
-        wallpaperKey: wallpaperKeyFor(dev),
-        directAddr: dev.directAddr ?? null,
-        token: dev.token || state.config.token,
-        profile: profileOverride ?? dev.profile,
-        forceRelay: state.config.forceRelay,
-        name: dev.name,
-      },
+    startConnect({
+      deviceId: dev.deviceId ?? null,
+      wallpaperKey: wallpaperKeyFor(dev),
+      directAddr: dev.directAddr ?? null,
+      token: dev.token || state.config.token,
+      profile: profileOverride ?? dev.profile,
+      forceRelay: state.config.forceRelay,
+      name: dev.name,
     });
   };
 
@@ -483,6 +515,41 @@ export function App() {
     );
   };
 
+  const renderDeviceCard = (dev: UnifiedDevice) => (
+    <div
+      key={dev.key}
+      className={`device-card ${dev.online ? "" : "offline"}`}
+    >
+      <button
+        type="button"
+        className="device-card-open"
+        onClick={() => setNav({ kind: "device", key: dev.key })}
+      >
+        <span className="device-card-screen">
+          <Wallpaper seed={seedOf(dev)} platform={dev.platform} />
+        </span>
+        <span className="device-card-name">
+          <span className={`dot ${dev.online ? "online" : "offline"}`} />
+          <span className="ellipsis">{dev.name}</span>
+        </span>
+        <span className="device-card-sub ellipsis">
+          {platformName(dev.platform)}
+          {(dev.deviceId || dev.directAddr) && ` · ${dev.deviceId || dev.directAddr}`}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="device-card-connect"
+        title={`连接 ${dev.name}`}
+        aria-label={`连接 ${dev.name}`}
+        disabled={state.client.connecting}
+        onClick={() => connectUnified(dev)}
+      >
+        <Zap size={16} fill="currentColor" strokeWidth={1.5} />
+      </button>
+    </div>
+  );
+
   const renderAllDevices = () => {
     const onlineCount = devices.filter((d) => d.online).length;
     return (
@@ -494,10 +561,21 @@ export function App() {
               {onlineCount} 台在线，共 {devices.length} 台
             </p>
           </div>
-          <button type="button" className="btn-primary" onClick={openAddModal}>
-            <Plus size={15} />
-            <span>添加设备</span>
-          </button>
+          <div className="header-actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={state.isRefreshing}
+              onClick={refreshPeers}
+            >
+              <RefreshCw size={15} className={state.isRefreshing ? "spin" : ""} />
+              <span>刷新</span>
+            </button>
+            <button type="button" className="btn-primary" onClick={openAddModal}>
+              <Plus size={15} />
+              <span>添加设备</span>
+            </button>
+          </div>
         </div>
 
         {state.discoveryError && (
@@ -517,47 +595,17 @@ export function App() {
             </p>
           </div>
         ) : (
-          <div className="device-grid">
-            {devices.map((dev) => (
-              <div
-                key={dev.key}
-                className={`device-card ${dev.online ? "" : "offline"}`}
-              >
-                <button
-                  type="button"
-                  className="device-card-open"
-                  onClick={() => setNav({ kind: "device", key: dev.key })}
-                >
-                  <span className="device-card-screen">
-                    <Wallpaper seed={seedOf(dev)} platform={dev.platform} />
-                  </span>
-                  <span className="device-card-name">
-                    <span
-                      className={`dot ${dev.online ? "online" : "offline"}`}
-                    />
-                    <span className="ellipsis">{dev.name}</span>
-                  </span>
-                  <span className="device-card-sub ellipsis">
-                    {dev.deviceId || dev.directAddr || platformName(dev.platform)}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="device-card-connect"
-                  title={`连接 ${dev.name}`}
-                  aria-label={`连接 ${dev.name}`}
-                  disabled={state.client.connecting}
-                  onClick={() => connectUnified(dev)}
-                >
-                  <Zap size={16} fill="currentColor" strokeWidth={1.5} />
-                </button>
-              </div>
-            ))}
-          </div>
+          <DeviceBrowser devices={devices} renderCard={renderDeviceCard} />
         )}
       </div>
     );
   };
+
+  const assistReady = assistDeviceId.replace(/\D/g, "").length === 9;
+  const recentDevices = (state.recentKeys ?? [])
+    .map((key) => devices.find((d) => wallpaperKeyFor(d) === key))
+    .filter((d): d is UnifiedDevice => Boolean(d))
+    .slice(0, 4);
 
   const renderAssist = () => (
     <div className="stack-14">
@@ -566,6 +614,102 @@ export function App() {
         <p className="page-subtitle" style={{ marginBottom: 0 }}>
           用 9 位设备号跨公网连接，不需要额外组网
         </p>
+      </div>
+
+      <div className="card">
+        <h2 className="card-title">控制远程设备</h2>
+        <form
+          className="form-grid"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (state.client.connecting || !assistReady) return;
+            if (!state.config.relayAddr.trim()) {
+              showToast("请先在「设置」中填写公网服务器地址");
+              return;
+            }
+            startConnect({
+              deviceId: assistDeviceId,
+              directAddr: null,
+              token: assistToken || state.config.token,
+              profile: assistProfile,
+              forceRelay: state.config.forceRelay,
+            });
+          }}
+        >
+          <div className="form-row narrow-label">
+            <span className="form-label">对方设备号</span>
+            <input
+              className="text-input mono id-input"
+              inputMode="numeric"
+              aria-label="对方设备号"
+              placeholder="000-000-000"
+              value={assistDeviceId}
+              onChange={(e) => setAssistDeviceId(formatDeviceId(e.target.value))}
+            />
+          </div>
+          <div className="form-row narrow-label">
+            <span className="form-label">连接密码</span>
+            <input
+              className="text-input"
+              type="password"
+              placeholder="默认使用共享密码"
+              value={assistToken}
+              onChange={(e) => setAssistToken(e.target.value)}
+            />
+          </div>
+          <div className="form-row narrow-label">
+            <span className="form-label">串流模式</span>
+            <div className="chip-group">
+              {PROFILES.map(({ value, label }) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={`chip-btn ${assistProfile === value ? "active" : ""}`}
+                  onClick={() => setAssistProfile(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="check-row" style={{ marginTop: 2 }}>
+            <input
+              type="checkbox"
+              checked={state.config.forceRelay}
+              onChange={(e) => updateConfig({ forceRelay: e.target.checked })}
+            />
+            <span>强制走公网加密中继（跳过 P2P 打洞）</span>
+          </label>
+
+          <div style={{ marginTop: 4 }}>
+            <button
+              type="submit"
+              className="btn-bolt"
+              disabled={state.client.connecting || !assistReady}
+            >
+              {state.client.connecting ? "正在连接..." : "开始协助"}
+            </button>
+          </div>
+        </form>
+
+        {recentDevices.length > 0 && (
+          <div className="recent-row">
+            <span className="form-label">最近连接</span>
+            {recentDevices.map((dev) => (
+              <button
+                key={dev.key}
+                type="button"
+                className="recent-chip"
+                disabled={state.client.connecting}
+                onClick={() => connectUnified(dev)}
+              >
+                <span className={`dot ${dev.online ? "online" : "offline"}`} />
+                <span className="ellipsis">{dev.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {state.host.supported && (
@@ -668,81 +812,6 @@ export function App() {
       )}
 
       <div className="card">
-        <h2 className="card-title">控制远程设备</h2>
-        <div className="form-grid">
-          <div className="form-row narrow-label">
-            <span className="form-label">对方设备号</span>
-            <input
-              className="text-input mono"
-              placeholder="输入 9 位设备号，如 482-915-307"
-              value={assistDeviceId}
-              onChange={(e) => setAssistDeviceId(e.target.value)}
-            />
-          </div>
-          <div className="form-row narrow-label">
-            <span className="form-label">连接密码</span>
-            <input
-              className="text-input"
-              type="password"
-              placeholder="默认使用共享密码"
-              value={assistToken}
-              onChange={(e) => setAssistToken(e.target.value)}
-            />
-          </div>
-          <div className="form-row narrow-label">
-            <span className="form-label">串流模式</span>
-            <div className="chip-group">
-              {PROFILES.map(({ value, label }) => (
-                <button
-                  key={value}
-                  type="button"
-                  className={`chip-btn ${assistProfile === value ? "active" : ""}`}
-                  onClick={() => setAssistProfile(value)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <label className="check-row" style={{ marginTop: 2 }}>
-            <input
-              type="checkbox"
-              checked={state.config.forceRelay}
-              onChange={(e) => updateConfig({ forceRelay: e.target.checked })}
-            />
-            <span>强制走公网加密中继（跳过 P2P 打洞）</span>
-          </label>
-
-          <div style={{ marginTop: 4 }}>
-            <button
-              type="button"
-              className="btn-bolt"
-              disabled={state.client.connecting || !assistDeviceId.trim()}
-              onClick={() => {
-                if (!state.config.relayAddr.trim()) {
-                  showToast("请先在「设置」中填写公网服务器地址");
-                  return;
-                }
-                sendNativeAction({
-                  type: "connect",
-                  payload: {
-                    deviceId: assistDeviceId.trim(),
-                    directAddr: null,
-                    token: assistToken || state.config.token,
-                    profile: assistProfile,
-                    forceRelay: state.config.forceRelay,
-                  },
-                });
-              }}
-            >
-              {state.client.connecting ? "正在连接..." : "开始协助"}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div className="card">
         <h2 className="card-title">局域网 / IP 直连</h2>
         <div style={{ display: "flex", gap: 10 }}>
           <input
@@ -756,15 +825,12 @@ export function App() {
             className="btn-primary"
             disabled={state.client.connecting || !directAddr.trim()}
             onClick={() =>
-              sendNativeAction({
-                type: "connect",
-                payload: {
-                  deviceId: null,
-                  directAddr: directAddr.trim(),
-                  token: assistToken || state.config.token,
-                  profile: assistProfile,
-                  forceRelay: false,
-                },
+              startConnect({
+                deviceId: null,
+                directAddr: directAddr.trim(),
+                token: assistToken || state.config.token,
+                profile: assistProfile,
+                forceRelay: false,
               })
             }
           >
@@ -824,17 +890,15 @@ export function App() {
                   <button
                     type="button"
                     className="btn-primary sm"
+                    disabled={state.client.connecting}
                     onClick={() =>
-                      sendNativeAction({
-                        type: "connect",
-                        payload: {
-                          deviceId: sd.deviceId ?? null,
-                          directAddr: sd.address || null,
-                          token: sd.token || state.config.token,
-                          profile: sd.profile || "balanced",
-                          forceRelay: state.config.forceRelay,
-                          name: sd.name,
-                        },
+                      startConnect({
+                        deviceId: sd.deviceId ?? null,
+                        directAddr: sd.address || null,
+                        token: sd.token || state.config.token,
+                        profile: sd.profile || "balanced",
+                        forceRelay: state.config.forceRelay,
+                        name: sd.name,
                       })
                     }
                   >
@@ -1453,6 +1517,15 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {!mobile && attempt && (
+        <ConnectDialog
+          attempt={attempt}
+          client={state.client}
+          onClose={() => setAttempt(null)}
+          onRetry={startConnect}
+        />
       )}
 
       {toast && <div className="toast">{toast}</div>}

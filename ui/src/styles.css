@@ -1024,6 +1024,189 @@ p {
   margin-bottom: 14px;
 }
 
+.header-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.browser-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.search-box {
+  flex: 1;
+  min-width: 180px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--raised);
+  color: var(--ink-3);
+}
+
+.search-box:focus-within {
+  border-color: var(--blue);
+}
+
+.search-box input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: none;
+  outline: none;
+  color: var(--ink);
+}
+
+.device-group + .device-group {
+  margin-top: 24px;
+}
+
+.group-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
+.browser-empty {
+  padding: 40px 0;
+  text-align: center;
+  color: var(--ink-3);
+}
+
+.id-input,
+.text-input.mono.id-input {
+  font-size: 22px;
+  height: 46px;
+  letter-spacing: 0.04em;
+}
+
+.recent-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.recent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 200px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 15px;
+  background: #e6eaf7;
+  font-size: 13px;
+}
+
+.recent-chip:hover:not(:disabled) {
+  background: #d9dff2;
+}
+
+/* ---------- 连接状态 ---------- */
+
+.connect-card {
+  max-width: 360px;
+  text-align: center;
+}
+
+.connect-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 12px;
+  border-radius: 16px;
+  background: #e2e7fc;
+  color: var(--blue);
+}
+
+.connect-card.failed .connect-icon {
+  background: #fde8e6;
+  color: var(--danger);
+}
+
+.connect-target {
+  margin-top: 4px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.connect-error {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.connect-progress {
+  height: 4px;
+  margin-top: 16px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: #e6eaf7;
+}
+
+.connect-progress::after {
+  content: "";
+  display: block;
+  width: 35%;
+  height: 100%;
+  background: var(--blue);
+  animation: slide 1.2s ease-in-out infinite;
+}
+
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+
+.connect-facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 16px;
+  margin: 16px 0 0;
+  font-size: 13px;
+  text-align: left;
+}
+
+.connect-facts dt {
+  color: var(--ink-3);
+}
+
+.connect-facts dd {
+  margin: 0;
+  text-align: right;
+}
+
+.connect-tip {
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--warn-text);
+}
+
+.connect-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 18px;
+}
+
 /* ---------- 日志 ---------- */
 
 .logs-view {
@@ -1148,6 +1331,7 @@ p {
 
 @media (prefers-reduced-motion: reduce) {
   * {
+    animation: none !important;
     transition: none !important;
   }
 }
