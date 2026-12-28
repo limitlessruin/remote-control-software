@@ -267,7 +267,9 @@ export function App() {
           return true;
         }
         const myPort = state.host.boundPort || state.config.hostPort;
+        // 不同局域网里的设备可能和本机 IP 相同，所以有设备号时只认设备号。
         if (
+          !deviceId?.trim() &&
           localHostIps.has(hostPart) &&
           (portPart === null || portPart === myPort)
         ) {
@@ -282,19 +284,13 @@ export function App() {
     const list: UnifiedDevice[] = [];
     const matchedSaved = new Set<string>();
 
-    const isLocalDeviceId = (deviceId?: string | null) =>
-      Boolean(deviceId) && deviceId === state.host.deviceId;
-    const isLocalAddress = (address: string) =>
-      /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\]):/i.test(address.trim());
-    const savedDevices = showLocalDeviceInfo
-      ? state.savedDevices
-      : state.savedDevices.filter(
-          (sd) => !isLocalDeviceId(sd.deviceId) && !isLocalAddress(sd.address)
-        );
+    // 控制自己只会得到无限套娃的画面，所以列表里不放本机。
+    const savedDevices = state.savedDevices.filter(
+      (sd) => !isLocalTarget(sd.deviceId, sd.address)
+    );
 
     for (const peer of state.onlinePeers) {
-      const isSelf = state.host.supported && isLocalDeviceId(peer.deviceId);
-      if (!showLocalDeviceInfo && isLocalDeviceId(peer.deviceId)) continue;
+      if (isLocalTarget(peer.deviceId)) continue;
       const saved = savedDevices.find((sd) => sd.deviceId === peer.deviceId) ??
         savedDevices.find((sd) => !sd.deviceId && !matchedSaved.has(sd.id) &&
           sd.name.toLowerCase() === peer.name.toLowerCase());
@@ -302,7 +298,7 @@ export function App() {
 
       list.push({
         key: saved ? `saved:${saved.id}` : `online:${peer.deviceId}`,
-        name: isSelf ? `${peer.name} (本机)` : peer.name,
+        name: peer.name,
         platform: peer.platform,
         online: true,
         deviceId: peer.deviceId,
@@ -311,24 +307,21 @@ export function App() {
         token: saved?.token || state.config.token,
         profile: saved?.profile || "balanced",
         savedId: saved?.id ?? null,
-        isSelf,
       });
     }
 
     for (const sd of savedDevices) {
       if (matchedSaved.has(sd.id)) continue;
-      const isSelf = isLocalTarget(sd.deviceId, sd.address);
       list.push({
         key: `saved:${sd.id}`,
-        name: isSelf && !sd.name.includes("本机") ? `${sd.name} (本机)` : sd.name,
+        name: sd.name,
         platform: sd.platform,
-        online: isSelf && state.host.running,
+        online: false,
         deviceId: sd.deviceId ?? null,
         directAddr: sd.address || null,
         token: sd.token || state.config.token,
         profile: sd.profile || "balanced",
         savedId: sd.id,
-        isSelf,
       });
     }
 
@@ -336,7 +329,7 @@ export function App() {
       const choice = preferences[preferenceKey(dev)];
       return PROFILES.some(p => p.value === choice) ? { ...dev, profile: choice } : dev;
     });
-  }, [preferences, state.onlinePeers, state.savedDevices, state.host, state.config.token, state.config.hostPort, showLocalDeviceInfo]);
+  }, [preferences, state.onlinePeers, state.savedDevices, state.host, state.config.token, state.config.hostPort]);
 
   useEffect(() => {
     if (!mobile && nav.kind === "device" && !devices.some(d => d.key === nav.key)) {
@@ -496,7 +489,6 @@ export function App() {
 
   const renderDeviceDetail = (dev: UnifiedDevice) => {
     const connecting = state.client.connecting;
-    const self = dev.isSelf || isLocalTarget(dev.deviceId, dev.directAddr);
     const ident = dev.deviceId || dev.directAddr || dev.name;
 
     return (
@@ -521,7 +513,7 @@ export function App() {
             <button
               type="button"
               className="btn-bolt"
-              disabled={connecting || self}
+              disabled={connecting}
               onClick={() => connectUnified(dev)}
             >
               <Zap size={17} fill="currentColor" strokeWidth={1.5} />
@@ -541,7 +533,6 @@ export function App() {
             <button
               key={key}
               type="button"
-              disabled={self}
               onClick={() => {
                 if (tools && tools.device.key !== dev.key) {
                   showToast(`请先关闭「${tools.device.name}」的工具连接`);
