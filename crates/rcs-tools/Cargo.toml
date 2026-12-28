@@ -1,0 +1,19 @@
+[package]
+name = "rcs-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rcs-net = { path = "../rcs-net" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr"] }
+russh-sftp = "4"
+base64 = "0.22"
+rand = "0.8"
+
+[dev-dependencies]
+rcs-protocol = { path = "../rcs-protocol" }

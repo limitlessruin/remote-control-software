@@ -106,6 +106,10 @@ public final class RcsHostController: ObservableObject {
         }
     }
 
+    private static let maxClipboardUtf8Bytes = 1_048_576
+    private var lastClipboardChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastSyncedClipboardText: String?
+
     public init(defaults: UserDefaults = .standard) {
         self.deviceId = Self.loadOrGenerateDeviceId(defaults: defaults)
         refreshPermissions()
@@ -197,10 +201,14 @@ public final class RcsHostController: ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.sendWallpaper(to: peerAddr)
+                        let wasEmpty = self.connectedClients.isEmpty
                         self.connectedClients.removeAll { $0.peerAddr == peerAddr }
                         self.connectedClients.append(
                             ConnectedClientPeer(peerAddr: peerAddr, clientName: clientName, profile: profile)
                         )
+                        if wasEmpty {
+                            self.refreshClipboardBaseline()
+                        }
                     }
                 }
                 bridge.onDisconnect = { [weak self] peerAddr in
@@ -230,10 +238,9 @@ public final class RcsHostController: ObservableObject {
                     enc.forceNextKeyframe()
                     refiner.refresh()
                 }
-                bridge.onClipboard = { text in
-                    Task { @MainActor in
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
+                bridge.onClipboard = { [weak self] text in
+                    Task { @MainActor [weak self] in
+                        self?.applyIncomingClipboard(text)
                     }
                 }
 
@@ -320,14 +327,56 @@ public final class RcsHostController: ObservableObject {
 
     public func broadcastLocalClipboard() {
         guard let host else { return }
-        if let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+        lastClipboardChangeCount = NSPasteboard.general.changeCount
+        if let text = NSPasteboard.general.string(forType: .string),
+           !text.isEmpty,
+           text.utf8.count <= Self.maxClipboardUtf8Bytes
+        {
+            lastSyncedClipboardText = text
             host.broadcastClipboard(text: text)
         }
+    }
+
+    private func refreshClipboardBaseline() {
+        lastClipboardChangeCount = NSPasteboard.general.changeCount
+        lastSyncedClipboardText = NSPasteboard.general.string(forType: .string)
+    }
+
+    private func applyIncomingClipboard(_ text: String) {
+        guard !text.isEmpty,
+              text.utf8.count <= Self.maxClipboardUtf8Bytes,
+              text != lastSyncedClipboardText
+        else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        lastClipboardChangeCount = NSPasteboard.general.changeCount
+        lastSyncedClipboardText = text
+    }
+
+    private func pollLocalClipboardIfNeeded() {
+        guard let host else { return }
+        guard !connectedClients.isEmpty else {
+            lastClipboardChangeCount = NSPasteboard.general.changeCount
+            return
+        }
+        let currentCount = NSPasteboard.general.changeCount
+        guard currentCount != lastClipboardChangeCount else { return }
+        lastClipboardChangeCount = currentCount
+
+        guard let text = NSPasteboard.general.string(forType: .string),
+              !text.isEmpty,
+              text.utf8.count <= Self.maxClipboardUtf8Bytes,
+              text != lastSyncedClipboardText
+        else { return }
+
+        lastSyncedClipboardText = text
+        host.broadcastClipboard(text: text)
     }
 
     private func cleanupHost() async {
         statsTimer?.invalidate()
         statsTimer = nil
+        lastSyncedClipboardText = nil
         if let captureHost {
             await captureHost.stop()
             self.captureHost = nil
@@ -348,14 +397,16 @@ public final class RcsHostController: ObservableObject {
 
     private func startStatsTimer() {
         statsTimer?.invalidate()
+        refreshClipboardBaseline()
         fpsLock.lock()
         encodedFrameCount = 0
         lastFpsTick = CFAbsoluteTimeGetCurrent()
         fpsLock.unlock()
 
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshEncodeFps()
+                self?.pollLocalClipboardIfNeeded()
             }
         }
     }

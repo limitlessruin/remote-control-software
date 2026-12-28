@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
@@ -27,6 +28,59 @@ const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 /// How often a client reports the arrival of media packets.
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
+
+// Local, process-lifetime opt-in. Disabling also revokes in-flight connections.
+static TOOL_ACCESS: std::sync::LazyLock<tokio::sync::watch::Sender<Option<u16>>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
+const MAX_SSH_CONNECTIONS: usize = 8;
+static SSH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_SSH_CONNECTIONS);
+
+pub fn ssh_connections() -> u32 {
+    (MAX_SSH_CONNECTIONS - SSH_SLOTS.available_permits()) as u32
+}
+
+pub fn allow_ssh(enabled: bool) {
+    set_local_ssh_service(enabled.then_some(22));
+}
+
+/// Host-side configuration only. The remote peer cannot choose the service port.
+pub fn set_local_ssh_service(port: Option<u16>) {
+    TOOL_ACCESS.send_if_modified(|current| {
+        let changed = *current != port;
+        *current = port;
+        changed
+    });
+}
+
+async fn serve_ssh(mut send: SendStream, recv: RecvStream) -> Result<()> {
+    let _slot = SSH_SLOTS.try_acquire().context("SSH 工具连接数已达上限")?;
+    let mut access = TOOL_ACCESS.subscribe();
+    let port = *access.borrow_and_update();
+    let service = if let Some(port) = port {
+        TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|_| "远端无法连接本机 SSH 服务，请检查 TCP 22 端口")
+    } else {
+        Err("请在远端 RCS 设置中开启「允许 SSH 工具」")
+    };
+    let mut socket = match service {
+        Ok(socket) => socket,
+        Err(message) => {
+            write_control(&mut send, &ControlMessage::SshReady(Err(message.into()))).await?;
+            send.finish()?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            return Ok(());
+        }
+    };
+    socket.set_nodelay(true)?;
+    write_control(&mut send, &ControlMessage::SshReady(Ok(()))).await?;
+    let mut stream = tokio::io::join(recv, send);
+    tokio::select! {
+        _ = access.changed() => (),
+        result = tokio::io::copy_bidirectional(&mut stream, &mut socket) => { result?; }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -422,6 +476,14 @@ async fn handle_incoming(
     let first = read_frame(&mut recv).await.context("read Hello")?;
     let (first, features) = ControlMessage::from_bytes_with_features(&first)?;
     let hello = match first {
+        ControlMessage::OpenSsh { protocol_version, token } => {
+            if protocol_version != PROTOCOL_VERSION || token.is_empty() || token != config.token {
+                conn.close(1u32.into(), b"unauthorized");
+                return Err(anyhow!("rejected SSH connection from {peer_addr}"));
+            }
+            info!("SSH tools connection request from {peer_addr}");
+            return serve_ssh(send, recv).await;
+        }
         ControlMessage::Hello(h) => h,
         other => {
             return Err(anyhow!("expected Hello, got {other:?}"));
@@ -591,6 +653,38 @@ impl ClientSession {
         }
     }
 
+    /// A dedicated connection, never registered as a media, clipboard or input client.
+    pub async fn ssh_stream(
+        relay: &str,
+        device: &str,
+        address: &str,
+        token: String,
+        force_relay: bool,
+    ) -> Result<(tokio::io::Join<RecvStream, SendStream>, ConnectionRoute)> {
+        let (_endpoint, conn, route) = if !device.is_empty() && !relay.is_empty() {
+            Self::relay_transport(relay, device.into(), token.clone(), force_relay).await?
+        } else {
+            Self::direct_transport(resolve_socket_addr(address).await?).await?
+        };
+        let (mut send, mut recv) = conn.open_bi().await?;
+        write_control(
+            &mut send,
+            &ControlMessage::OpenSsh {
+                protocol_version: PROTOCOL_VERSION,
+                token,
+            },
+        )
+        .await?;
+        match read_control(&mut recv)
+            .await
+            .context("请检查连接密码及远端 RCS 版本")?
+        {
+            ControlMessage::SshReady(Ok(())) => Ok((tokio::io::join(recv, send), route)),
+            ControlMessage::SshReady(Err(reason)) => Err(anyhow!(reason)),
+            _ => Err(anyhow!("远端不支持 SSH 工具")),
+        }
+    }
+
     /// Connects directly to a known host `SocketAddr` (LAN / Tailscale / Port-forwarded public IP).
     pub async fn connect(
         server_addr: SocketAddr,
@@ -598,6 +692,13 @@ impl ClientSession {
         client_name: String,
         profile: StreamProfile,
     ) -> Result<Self> {
+        let (endpoint, conn, route) = Self::direct_transport(server_addr).await?;
+        Self::finish_handshake(endpoint, conn, route, token, client_name, profile).await
+    }
+
+    async fn direct_transport(
+        server_addr: SocketAddr,
+    ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
         let udp_sock = make_client_socket()?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -613,15 +714,7 @@ impl ClientSession {
             .await
             .with_context(|| format!("connect to host {server_addr}"))?;
 
-        Self::finish_handshake(
-            endpoint,
-            conn,
-            ConnectionRoute::Direct,
-            token,
-            client_name,
-            profile,
-        )
-        .await
+        Ok((endpoint, conn, ConnectionRoute::Direct))
     }
 
     /// Connects to a remote host by `target_device_id` via a public `rcs-relay` server:
@@ -636,6 +729,17 @@ impl ClientSession {
         profile: StreamProfile,
         force_relay: bool,
     ) -> Result<Self> {
+        let (endpoint, conn, route) =
+            Self::relay_transport(relay_addr, target_device_id, token.clone(), force_relay).await?;
+        Self::finish_handshake(endpoint, conn, route, token, client_name, profile).await
+    }
+
+    async fn relay_transport(
+        relay_addr: &str,
+        target_device_id: String,
+        token: String,
+        force_relay: bool,
+    ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
         let tcp_addr = resolve_socket_addr(relay_addr).await?;
         let udp_sock = make_client_socket()?;
         #[cfg(target_os = "macos")]
@@ -741,15 +845,7 @@ impl ClientSession {
                 // QUIC Initial packets also open NAT mappings. Let retries overlap the burst.
                 if let Some((conn, route)) = race_direct_connect(&endpoint, &candidates).await {
                     info!("Session {session_id}: connected directly via {}", route.label());
-                    return Self::finish_handshake(
-                        endpoint,
-                        conn,
-                        route,
-                        token,
-                        client_name,
-                        profile,
-                    )
-                    .await;
+                    return Ok((endpoint, conn, route));
                 }
                 warn!(
                     "Session {session_id}: direct/P2P timed out, falling back to public UDP relay {relay_udp_addr}"
@@ -772,15 +868,7 @@ impl ClientSession {
         info!(
             "Session {session_id}: connected via public UDP relay ({relay_udp_addr})"
         );
-        Self::finish_handshake(
-            endpoint,
-            conn,
-            ConnectionRoute::PublicRelay,
-            token,
-            client_name,
-            profile,
-        )
-        .await
+        Ok((endpoint, conn, ConnectionRoute::PublicRelay))
     }
 
     async fn finish_handshake(
@@ -1437,5 +1525,75 @@ mod tests {
 
         client.close();
         host.close();
+    }
+
+    #[tokio::test]
+    async fn loopback_quic_clipboard_bidirectional() {
+        let mut server = HostServer::bind(HostServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            token: "clip-secret".into(),
+            host_name: "clip-host".into(),
+            width: 1280,
+            height: 720,
+            fps: 60,
+            video_codec: MediaCodec::H264AnnexB,
+            audio_codec: None,
+            relay_addr: None,
+            device_id: None,
+            platform: None,
+        })
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut client = ClientSession::connect(
+            addr,
+            "clip-secret".into(),
+            "clip-client".into(),
+            StreamProfile::Office,
+        )
+        .await
+        .unwrap();
+
+        // Wait for Host to register the connected client
+        let ev = tokio::time::timeout(Duration::from_secs(2), server.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, HostEvent::ClientConnected { .. }));
+
+        // Client -> Host clipboard text (skip initial RequestKeyFrame sent on connect)
+        client
+            .send_clipboard("hello from client 你好".into())
+            .await
+            .unwrap();
+        let received_on_host = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match server.next_event().await {
+                    Some(HostEvent::ClipboardText(text)) => break text,
+                    Some(HostEvent::RequestKeyFrame) => continue,
+                    other => panic!("expected HostEvent::ClipboardText, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(received_on_host, "hello from client 你好");
+
+        // Host -> Client clipboard text
+        server
+            .media_sender()
+            .broadcast_clipboard("reply from host 123".into())
+            .await;
+        let client_ev = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        match client_ev {
+            ClientEvent::ClipboardText(text) => assert_eq!(text, "reply from host 123"),
+            other => panic!("expected ClientEvent::ClipboardText, got {other:?}"),
+        }
+
+        client.close();
+        server.close();
     }
 }

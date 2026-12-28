@@ -2,6 +2,7 @@ pub mod audio_out;
 pub mod decoder;
 pub mod window;
 
+use crate::clipboard::ClipboardSync;
 use crate::log_store::LogStore;
 use anyhow::{Context, Result};
 use rcs_net::{ClientEvent, ClientSession};
@@ -194,6 +195,9 @@ pub fn run_blocking_session(
                 let mut frames_in_sec = 0u32;
                 let mut last_hud = Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_millis(100));
+                let clipboard = ClipboardSync::new();
+                let mut clipboard_tick = tokio::time::interval(Duration::from_millis(250));
+                clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 loop {
                     if !win_open_worker.load(Ordering::Acquire) {
@@ -213,6 +217,16 @@ pub fn run_blocking_session(
                                     if audio_player.take().is_none() {
                                         audio_player = Some(audio_out::AudioPlayer::start());
                                     }
+                                }
+                            }
+                        }
+                        _ = clipboard_tick.tick() => {
+                            if let Some(text) = clipboard.poll_local_change() {
+                                let byte_len = text.len();
+                                if let Err(err) = session.send_clipboard(text).await {
+                                    logs_worker.warn(format!("发送本机剪贴板失败: {err:#}"));
+                                } else {
+                                    logs_worker.info(format!("已同步本机剪贴板到远端 ({byte_len} 字节)"));
                                 }
                             }
                         }
@@ -237,7 +251,11 @@ pub fn run_blocking_session(
                                     }
                                 }
                                 Some(ClientEvent::ClipboardText(text)) => {
-                                    logs_worker.info(format!("收到远端剪贴板 ({} 字节)", text.len()));
+                                    match clipboard.apply_remote(&text) {
+                                        Ok(true) => logs_worker.info(format!("已同步远端剪贴板到本机 ({} 字节)", text.len())),
+                                        Ok(false) => {}
+                                        Err(err) => logs_worker.warn(format!("写入本机剪贴板失败: {err:#}")),
+                                    }
                                 }
                                 Some(ClientEvent::Disconnected(reason)) => {
                                     logs_worker.warn(format!("与 '{host_name}' 断开连接: {reason}"));

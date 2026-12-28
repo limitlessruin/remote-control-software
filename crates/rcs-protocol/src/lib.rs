@@ -351,6 +351,8 @@ pub enum ControlMessage {
         bitrate_kbps: u32,
         profile: StreamProfile,
     },
+    OpenSsh { protocol_version: u32, token: String },
+    SshReady(Result<(), String>),
 }
 
 impl ControlMessage {

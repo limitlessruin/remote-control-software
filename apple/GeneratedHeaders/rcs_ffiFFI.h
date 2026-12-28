@@ -345,6 +345,37 @@ typedef struct UniffiVTableCallbackInterfaceRcsHostCallback {
 } UniffiVTableCallbackInterfaceRcsHostCallback;
 
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_DEVICETOOLS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_DEVICETOOLS
+void*_Nonnull uniffi_rcs_ffi_fn_clone_devicetools(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_FREE_DEVICETOOLS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_FREE_DEVICETOOLS
+void uniffi_rcs_ffi_fn_free_devicetools(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_DEVICETOOLS_NEW
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_DEVICETOOLS_NEW
+void*_Nonnull uniffi_rcs_ffi_fn_constructor_devicetools_new(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_ALLOW_SSH
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_ALLOW_SSH
+void uniffi_rcs_ffi_fn_method_devicetools_allow_ssh(void*_Nonnull ptr, int8_t enabled, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_DISPATCH
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_DISPATCH
+RustBuffer uniffi_rcs_ffi_fn_method_devicetools_dispatch(void*_Nonnull ptr, RustBuffer raw, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_SSH_CONNECTIONS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_SSH_CONNECTIONS
+uint32_t uniffi_rcs_ffi_fn_method_devicetools_ssh_connections(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_RCSCLIENT
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_RCSCLIENT
 void*_Nonnull uniffi_rcs_ffi_fn_clone_rcsclient(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -766,6 +797,24 @@ uint16_t uniffi_rcs_ffi_checksum_func_list_online_peers(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_SSH
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_SSH
+uint16_t uniffi_rcs_ffi_checksum_method_devicetools_allow_ssh(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_DISPATCH
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_DISPATCH
+uint16_t uniffi_rcs_ffi_checksum_method_devicetools_dispatch(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_SSH_CONNECTIONS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_SSH_CONNECTIONS
+uint16_t uniffi_rcs_ffi_checksum_method_devicetools_ssh_connections(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_DISCONNECT
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_DISCONNECT
 uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_disconnect(void
@@ -859,6 +908,12 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcshost_stop(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
 uint16_t uniffi_rcs_ffi_checksum_method_rcshost_video_bitrate_kbps(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_DEVICETOOLS_NEW
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_DEVICETOOLS_NEW
+uint16_t uniffi_rcs_ffi_checksum_constructor_devicetools_new(void
     
 );
 #endif

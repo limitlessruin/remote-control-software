@@ -28,6 +28,7 @@ private struct BridgeStatePayload: Encodable {
 }
 
 private struct BridgeConfig: Encodable {
+    let allowSsh: Bool
     let relayAddr: String
     let token: String
     let clientName: String
@@ -60,6 +61,7 @@ private struct BridgeSavedDevice: Encodable {
 }
 
 private struct BridgeHostStatus: Encodable {
+    let sshConnections: UInt32
     let supported: Bool
     let running: Bool
     let deviceId: String
@@ -93,6 +95,7 @@ private struct IncomingMessage: Decodable {
 }
 
 private struct IncomingPayload: Decodable {
+    let allowSsh: Bool?
     // connect
     let wallpaperKey: String?
     let deviceId: String?
@@ -151,6 +154,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private var cancellables = Set<AnyCancellable>()
     private var refreshTimer: Timer?
     private let encoder = JSONEncoder()
+    private let tools = DeviceTools()
 
     #if os(macOS)
     init(client: RcsClientController, store: RcsAppStore, host: RcsHostController) {
@@ -193,8 +197,14 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         client.swapCommandAndControl = store.swapCmdCtrl
         client.setAudioMuted(!store.clientAudio)
         #if os(macOS)
-        if store.autoStartHost && !host.isRunning {
-            startHost()
+        if !store.checkedAutoStart {
+            store.checkedAutoStart = true
+            if store.autoStartHost {
+                // Present the guide after SwiftUI has attached the main window.
+                DispatchQueue.main.async { [weak self] in
+                    self?.prepareHost()
+                }
+            }
         }
         // Pick up permission changes when the user comes back from System Settings.
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
@@ -234,19 +244,25 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         pushStateToWeb()
     }
 
-    nonisolated func userContentController(
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = action.request.url
+        let local = url?.absoluteString == "about:blank" ||
+            (url?.isFileURL == true && url == Bundle.main.url(forResource: "index", withExtension: "html"))
+        decisionHandler(local ? .allow : .cancel)
+    }
+
+    func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        guard let raw = message.body as? String,
+        guard message.frameInfo.isMainFrame, let raw = message.body as? String,
               let data = raw.data(using: .utf8),
               let action = try? JSONDecoder().decode(IncomingMessage.self, from: data)
         else {
             return
         }
-        Task { @MainActor [weak self] in
-            self?.handle(action)
-        }
+        handle(action)
     }
 
     private func handle(_ action: IncomingMessage) {
@@ -258,6 +274,14 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                   let args = try? JSONEncoder().encode([key, data.base64EncodedString()]),
                   let json = String(data: args, encoding: .utf8) else { return }
             webView?.evaluateJavaScript("window.__rcsOnWallpaper?.(...\(json))")
+
+        case "tools":
+            guard let raw = p?.text else { return }
+            let reply = tools.dispatch(raw: raw)
+            if !reply.isEmpty {
+                webView?.evaluateJavaScript("window.__rcsTools?.(\(reply))")
+            }
+
         case "getState":
             pushStateToWeb()
 
@@ -270,6 +294,17 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             #endif
 
         case "connect":
+            let trimmedDevId = p?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedAddr = p?.directAddr?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            #if os(macOS)
+            if isSelfTarget(deviceId: trimmedDevId, directAddr: trimmedAddr) {
+                store.logWarn("已阻止远程连接本机（防止无限镜像）")
+                pushToast("不能远程控制本机（会造成无限镜像）")
+                return
+            }
+            #endif
+
             let profile = parseProfile(p?.profile)
             let devToken = (p?.token?.isEmpty == false) ? p!.token! : store.token
             let useForceRelay = p?.forceRelay ?? store.forceRelay
@@ -284,7 +319,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             client.swapCommandAndControl = store.swapCmdCtrl && platform?.lowercased() != "macos"
             client.setAudioMuted(!store.clientAudio)
 
-            if let devId = p?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !devId.isEmpty {
+            if let devId = trimmedDevId, !devId.isEmpty {
                 let relay = store.relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !relay.isEmpty {
                     store.logInfo("发起公网连接: \(p?.name ?? devId) (\(devId)) [\(profile.zhLabel)]")
@@ -300,7 +335,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                     return
                 }
             }
-            if let addr = p?.directAddr?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
+            if let addr = trimmedAddr, !addr.isEmpty {
                 store.logInfo("发起 IP 直连: \(p?.name ?? addr) (\(addr)) [\(profile.zhLabel)]")
                 client.connect(
                     serverAddr: addr,
@@ -316,6 +351,12 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
 
         case "saveConfig":
             guard let p else { return }
+            #if os(macOS)
+            if let enabled = p.allowSsh {
+                store.allowSsh = enabled
+                tools.allowSsh(enabled: enabled)
+            }
+            #endif
             if let v = p.relayAddr { store.relayAddr = v }
             if let v = p.token { store.token = v }
             if let v = p.clientName { store.clientName = v }
@@ -377,8 +418,8 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
 
         case "requestPermissions":
             #if os(macOS)
-            host.requestPermissions()
-            pushStateToWeb()
+            host.refreshPermissions()
+            store.permissionGuide = HostPermissionRequest()
             #endif
 
         default:
@@ -412,7 +453,25 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     }
 
     #if os(macOS)
+    private func prepareHost() {
+        guard !host.isRunning else { return }
+        host.refreshPermissions()
+        guard host.hasScreenRecordingPermission && host.hasAccessibilityPermission else {
+            store.permissionGuide = HostPermissionRequest(start: { [weak self] in
+                self?.startHost()
+            })
+            return
+        }
+        startHost()
+    }
+
     private func startHost() {
+        guard !host.isRunning else { return }
+        host.refreshPermissions()
+        guard host.hasScreenRecordingPermission else {
+            pushToast("请先允许 RCS 录制屏幕")
+            return
+        }
         let relay = store.relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         let bind = "0.0.0.0:\(store.hostPort)"
         store.logInfo("开启本机被控: \(bind) | 设备号: \(host.deviceId)")
@@ -425,6 +484,8 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             captureAudio: store.hostAudio,
             relayAddr: relay.isEmpty ? nil : relay
         )
+        pushToast("正在开启本机被控…")
+        refreshAfterHostChange()
     }
 
     private func toggleHost() {
@@ -432,10 +493,13 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             host.stopHost()
             store.logInfo("已停止本机被控")
             pushToast("已停止本机被控")
+            refreshAfterHostChange()
         } else {
-            startHost()
-            pushToast("已开启本机被控，正在上线公网服务器")
+            prepareHost()
         }
+    }
+
+    private func refreshAfterHostChange() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.refreshPeers(silent: true)
         }
@@ -447,6 +511,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         let platformStr = "macos"
         let recentKeys = WallpaperCache.recentKeys
         let hostPayload = BridgeHostStatus(
+            sshConnections: tools.sshConnections(),
             supported: true,
             running: host.isRunning,
             deviceId: host.deviceId,
@@ -467,6 +532,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         let platformStr = "ios"
         let recentKeys = WallpaperCache.recentKeys
         let hostPayload = BridgeHostStatus(
+            sshConnections: 0,
             supported: false,
             running: false,
             deviceId: "",
@@ -508,6 +574,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             recentKeys: recentKeys,
             platform: platformStr,
             config: BridgeConfig(
+                allowSsh: store.allowSsh,
                 relayAddr: store.relayAddr,
                 token: store.token,
                 clientName: store.clientName,
@@ -560,6 +627,49 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         else { return }
         webView.evaluateJavaScript("window.__rcsOnToast && window.__rcsOnToast(\(quoted));")
     }
+
+    #if os(macOS)
+    private func isSelfTarget(deviceId: String?, directAddr: String?) -> Bool {
+        let myId = host.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let targetId = deviceId, !targetId.isEmpty, !myId.isEmpty,
+           targetId.caseInsensitiveCompare(myId) == .orderedSame
+        {
+            return true
+        }
+        guard let rawAddr = directAddr, !rawAddr.isEmpty else { return false }
+        let lower = rawAddr.lowercased()
+        let hostPart: String
+        var portPart: UInt16?
+        if lower.hasPrefix("["), let endIdx = lower.firstIndex(of: "]") {
+            hostPart = String(lower[lower.index(after: lower.startIndex)..<endIdx])
+            let after = lower[lower.index(after: endIdx)...]
+            if after.hasPrefix(":") {
+                portPart = UInt16(after.dropFirst())
+            }
+        } else if let colonIdx = lower.lastIndex(of: ":") {
+            hostPart = String(lower[..<colonIdx])
+            portPart = UInt16(lower[lower.index(after: colonIdx)...])
+        } else {
+            hostPart = lower
+        }
+        if hostPart == "127.0.0.1" || hostPart == "localhost" || hostPart == "::1" || hostPart == "0.0.0.0" {
+            return true
+        }
+        let myPort: UInt16 = host.boundPort != 0 ? host.boundPort : UInt16(store.hostPort)
+        let localIps = host.localAddresses.compactMap { entry -> String? in
+            if let colon = entry.lastIndex(of: ":") {
+                return entry[entry.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if localIps.contains(where: { $0.caseInsensitiveCompare(hostPart) == .orderedSame }) {
+            if portPart == nil || portPart == myPort {
+                return true
+            }
+        }
+        return false
+    }
+    #endif
 }
 
 // MARK: - SwiftUI WebView Host (macOS + iOS)

@@ -61,6 +61,7 @@ struct BridgeStatePayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeConfig {
+    allow_ssh: bool,
     relay_addr: String,
     token: String,
     client_name: String,
@@ -99,6 +100,7 @@ struct BridgeSavedDevice {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeHostStatus {
+    ssh_connections: u32,
     supported: bool,
     running: bool,
     device_id: String,
@@ -143,6 +145,7 @@ struct IncomingMessage {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct IncomingPayload {
+    allow_ssh: Option<bool>,
     // connect
     wallpaper_key: Option<String>,
     device_id: Option<String>,
@@ -177,6 +180,8 @@ fn home_scale(screen: LogicalSize<f64>) -> f64 {
 }
 
 pub struct RcsApp {
+    tools: rcs_tools::Tools,
+    allow_ssh: bool,
     config: AppConfig,
     force_relay: bool,
     local_ips: Vec<(String, String)>,
@@ -219,6 +224,7 @@ impl RcsApp {
         let webview = WebViewBuilder::new()
             .with_background_color(SHELL_COLOR)
             .with_html(UI_HTML)
+            .with_navigation_handler(|url| url == "about:blank")
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.body().clone()));
             })
@@ -298,6 +304,8 @@ impl RcsApp {
         ));
 
         let app = Self {
+            tools: Default::default(),
+            allow_ssh: false,
             config,
             force_relay: false,
             local_ips,
@@ -339,6 +347,14 @@ impl RcsApp {
                     let _ = webview.evaluate_script(&format!("window.__rcsOnWallpaper?.(...{args})"));
                 }
             }
+            "tools" => {
+                if let Some(text) = p.text {
+                    let reply = self.tools.dispatch(&text);
+                    if !reply.is_empty() {
+                        let _ = webview.evaluate_script(&format!("window.__rcsTools?.({reply})"));
+                    }
+                }
+            }
             "getState" => {
                 self.push_state_if_changed(webview, true);
             }
@@ -362,6 +378,28 @@ impl RcsApp {
                 self.push_state_if_changed(webview, true);
             }
             "connect" => {
+                let dev_id_opt = p
+                    .device_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let direct_addr_opt = p
+                    .direct_addr
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                if is_self_target(
+                    &self.config.device_id,
+                    self.config.host_port,
+                    &self.local_ips,
+                    dev_id_opt.as_deref(),
+                    direct_addr_opt.as_deref(),
+                ) {
+                    self.logs.warn("已阻止远程连接本机（防止无限镜像）");
+                    push_toast(webview, "不能远程控制本机（会造成无限镜像）");
+                    self.push_state_if_changed(webview, true);
+                    return;
+                }
+
                 let profile = parse_profile(p.profile.as_deref());
                 let token = p
                     .token
@@ -370,33 +408,21 @@ impl RcsApp {
                 let force_relay = p.force_relay.unwrap_or(self.force_relay);
                 let relay = self.config.relay_addr.trim().to_string();
 
-                let target = if let Some(dev_id) = p
-                    .device_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
+                let target = if let Some(dev_id) = dev_id_opt {
                     if !relay.is_empty() {
                         ClientTarget::RelayDevice {
                             relay_addr: relay,
                             device_id: dev_id,
                             force_relay,
                         }
-                    } else if let Some(addr) = p
-                        .direct_addr
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
+                    } else if let Some(addr) = direct_addr_opt {
                         ClientTarget::Direct(addr)
                     } else {
                         self.logs.error("请先在设置中填写公网服务器地址");
                         push_toast(webview, "请先在「设置」中填写公网服务器地址");
                         return;
                     }
-                } else if let Some(addr) = p
-                    .direct_addr
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
+                } else if let Some(addr) = direct_addr_opt {
                     ClientTarget::Direct(addr)
                 } else {
                     self.logs.error("该设备缺少设备号或直连地址");
@@ -417,6 +443,10 @@ impl RcsApp {
                 self.push_state_if_changed(webview, true);
             }
             "saveConfig" => {
+                if let Some(enabled) = p.allow_ssh {
+                    self.allow_ssh = enabled;
+                    rcs_net::session::allow_ssh(enabled);
+                }
                 let mut dirty = false;
                 if let Some(v) = p.relay_addr {
                     self.config.relay_addr = v;
@@ -605,6 +635,7 @@ impl RcsApp {
             wallpaper_revision: client_st.wallpaper_revision,
             platform: "windows",
             config: BridgeConfig {
+                allow_ssh: self.allow_ssh,
                 relay_addr: self.config.relay_addr.clone(),
                 token: self.config.host_token.clone(),
                 client_name: comp_name.clone(),
@@ -645,6 +676,7 @@ impl RcsApp {
             is_refreshing,
             discovery_error,
             host: BridgeHostStatus {
+                ssh_connections: rcs_net::session::ssh_connections(),
                 supported: true,
                 running: host_st.running,
                 device_id: self.config.device_id.clone(),
@@ -727,4 +759,72 @@ fn load_app_icon() -> Option<Icon> {
     let img = image::load_from_memory(png_bytes).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     Icon::from_rgba(img.into_raw(), width, height).ok()
+}
+
+fn is_self_target(
+    own_device_id: &str,
+    own_host_port: u16,
+    local_ips: &[(String, String)],
+    device_id: Option<&str>,
+    direct_addr: Option<&str>,
+) -> bool {
+    let my_id = own_device_id.trim();
+    if let Some(target_id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !my_id.is_empty() && target_id.eq_ignore_ascii_case(my_id) {
+            return true;
+        }
+    }
+
+    if let Some(raw_addr) = direct_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(sock) = raw_addr.parse::<SocketAddr>() {
+            let ip = sock.ip();
+            if ip.is_loopback() || ip.is_unspecified() {
+                return true;
+            }
+            let ip_str = ip.to_string();
+            if sock.port() == own_host_port && local_ips.iter().any(|(_, lip)| lip == &ip_str) {
+                return true;
+            }
+        } else {
+            let lower = raw_addr.to_ascii_lowercase();
+            let host_part = lower
+                .strip_prefix('[')
+                .and_then(|s| s.split(']').next())
+                .unwrap_or_else(|| lower.split(':').next().unwrap_or(&lower));
+            if matches!(host_part, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0") {
+                return true;
+            }
+            if local_ips
+                .iter()
+                .any(|(_, lip)| lip.eq_ignore_ascii_case(host_part))
+            {
+                let port_matches = lower
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .map(|p| p == own_host_port)
+                    .unwrap_or(true);
+                if port_matches {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_self_target;
+
+    #[test]
+    fn blocks_self_device_loopback_and_local_host_ip() {
+        let local_ips = vec![("局域网".to_string(), "192.168.1.50".to_string())];
+        assert!(is_self_target("161-322-325", 29500, &local_ips, Some("161-322-325"), None));
+        assert!(is_self_target("161-322-325", 29500, &local_ips, None, Some("127.0.0.1:29500")));
+        assert!(is_self_target("161-322-325", 29500, &local_ips, None, Some("localhost:29500")));
+        assert!(is_self_target("161-322-325", 29500, &local_ips, None, Some("192.168.1.50:29500")));
+        assert!(!is_self_target("161-322-325", 29500, &local_ips, Some("999-888-777"), None));
+        assert!(!is_self_target("161-322-325", 29500, &local_ips, None, Some("192.168.1.60:29500")));
+    }
 }

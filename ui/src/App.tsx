@@ -27,6 +27,7 @@ import { Licenses } from "./Licenses";
 import { Wallpaper, paletteFor } from "./Wallpaper";
 import { DeviceBrowser } from "./DeviceBrowser";
 import { ConnectDialog, type Attempt, type ConnectPayload } from "./ConnectDialog";
+import { DeviceTools, toolTabs, type ToolTab } from "./DeviceTools";
 import type {
   RcsAppState,
   SavedDevice,
@@ -151,6 +152,7 @@ export function App() {
   const windows = state.platform === "windows";
   const [nav, setNav] = useState<NavView>({ kind: "allDevices" });
   const [showAddModal, setShowAddModal] = useState(false);
+  const [tools, setTools] = useState<{ device: UnifiedDevice; tab: ToolTab; minimized: boolean }>();
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
   const [preferences, setPreferences] = useState(readPreferences);
@@ -215,6 +217,67 @@ export function App() {
 
   const showLocalDeviceInfo = state.platform !== "windows";
 
+  const localHostIps = useMemo(() => {
+    const ips = new Set<string>(["127.0.0.1", "localhost", "::1", "0.0.0.0"]);
+    for (const entry of state.host.localAddresses) {
+      const m = entry.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+      if (m) ips.add(m[1]);
+    }
+    return ips;
+  }, [state.host.localAddresses]);
+
+  const isLocalTarget = (
+    deviceId?: string | null,
+    directAddr?: string | null
+  ): boolean => {
+    if (!state.host.supported) return false;
+    const myId = state.host.deviceId.trim().toLowerCase();
+    if (deviceId && myId && deviceId.trim().toLowerCase() === myId) {
+      return true;
+    }
+    if (directAddr) {
+      const raw = directAddr.trim().toLowerCase();
+      if (raw) {
+        let hostPart = raw;
+        let portPart: number | null = null;
+        if (raw.startsWith("[")) {
+          const end = raw.indexOf("]");
+          if (end > 1) {
+            hostPart = raw.slice(1, end);
+            const rest = raw.slice(end + 1);
+            if (rest.startsWith(":")) {
+              const p = Number(rest.slice(1));
+              if (Number.isFinite(p)) portPart = p;
+            }
+          }
+        } else {
+          const idx = raw.lastIndexOf(":");
+          if (idx > 0) {
+            hostPart = raw.slice(0, idx);
+            const p = Number(raw.slice(idx + 1));
+            if (Number.isFinite(p)) portPart = p;
+          }
+        }
+        if (
+          hostPart === "127.0.0.1" ||
+          hostPart === "localhost" ||
+          hostPart === "::1" ||
+          hostPart === "0.0.0.0"
+        ) {
+          return true;
+        }
+        const myPort = state.host.boundPort || state.config.hostPort;
+        if (
+          localHostIps.has(hostPart) &&
+          (portPart === null || portPart === myPort)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const devices: UnifiedDevice[] = useMemo(() => {
     const list: UnifiedDevice[] = [];
     const matchedSaved = new Set<string>();
@@ -254,18 +317,18 @@ export function App() {
 
     for (const sd of savedDevices) {
       if (matchedSaved.has(sd.id)) continue;
-      const isLoopback = sd.address.startsWith("127.0.0.1:");
+      const isSelf = isLocalTarget(sd.deviceId, sd.address);
       list.push({
         key: `saved:${sd.id}`,
-        name: sd.name,
+        name: isSelf && !sd.name.includes("本机") ? `${sd.name} (本机)` : sd.name,
         platform: sd.platform,
-        online: isLoopback && state.host.running,
+        online: isSelf && state.host.running,
         deviceId: sd.deviceId ?? null,
         directAddr: sd.address || null,
         token: sd.token || state.config.token,
         profile: sd.profile || "balanced",
         savedId: sd.id,
-        isSelf: isLoopback,
+        isSelf,
       });
     }
 
@@ -273,7 +336,7 @@ export function App() {
       const choice = preferences[preferenceKey(dev)];
       return PROFILES.some(p => p.value === choice) ? { ...dev, profile: choice } : dev;
     });
-  }, [preferences, state.onlinePeers, state.savedDevices, state.host, state.config.token, showLocalDeviceInfo]);
+  }, [preferences, state.onlinePeers, state.savedDevices, state.host, state.config.token, state.config.hostPort, showLocalDeviceInfo]);
 
   useEffect(() => {
     if (!mobile && nav.kind === "device" && !devices.some(d => d.key === nav.key)) {
@@ -323,6 +386,10 @@ export function App() {
   const [attempt, setAttempt] = useState<Attempt | null>(null);
 
   const startConnect = (payload: ConnectPayload) => {
+    if (isLocalTarget(payload.deviceId, payload.directAddr)) {
+      showToast("不能远程控制本机（会造成无限镜像）");
+      return;
+    }
     const relay = state.config.relayAddr.trim();
     setAttempt({
       payload,
@@ -429,6 +496,7 @@ export function App() {
 
   const renderDeviceDetail = (dev: UnifiedDevice) => {
     const connecting = state.client.connecting;
+    const self = dev.isSelf || isLocalTarget(dev.deviceId, dev.directAddr);
     const ident = dev.deviceId || dev.directAddr || dev.name;
 
     return (
@@ -453,7 +521,7 @@ export function App() {
             <button
               type="button"
               className="btn-bolt"
-              disabled={connecting}
+              disabled={connecting || self}
               onClick={() => connectUnified(dev)}
             >
               <Zap size={17} fill="currentColor" strokeWidth={1.5} />
@@ -467,6 +535,25 @@ export function App() {
             </button>
           </div>
         </section>
+
+        <div className="tool-launchers">
+          {toolTabs.map(({ key, title, Icon }) => (
+            <button
+              key={key}
+              type="button"
+              disabled={self}
+              onClick={() => {
+                if (tools && tools.device.key !== dev.key) {
+                  showToast(`请先关闭「${tools.device.name}」的工具连接`);
+                  return;
+                }
+                setTools({ device: tools?.device ?? dev, tab: key, minimized: false });
+              }}
+            >
+              <Icon size={16} />{title}
+            </button>
+          ))}
+        </div>
 
         {renderConnectionError()}
         {state.client.connected && (
@@ -877,6 +964,7 @@ export function App() {
       ) : (
         <div className="device-list">
           {state.savedDevices.map((sd: SavedDevice) => {
+            const selfSaved = isLocalTarget(sd.deviceId, sd.address);
             const sub =
               sd.deviceId && sd.address
                 ? `设备号 ${sd.deviceId} · 直连 ${sd.address}`
@@ -899,7 +987,7 @@ export function App() {
                   <button
                     type="button"
                     className="btn-primary sm"
-                    disabled={state.client.connecting}
+                    disabled={state.client.connecting || selfSaved}
                     onClick={() =>
                       startConnect({
                         deviceId: sd.deviceId ?? null,
@@ -911,7 +999,7 @@ export function App() {
                       })
                     }
                   >
-                    连接
+                    {selfSaved ? "本机" : "连接"}
                   </button>
                   <button
                     type="button"
@@ -993,6 +1081,14 @@ export function App() {
                     }
                   }}
                 />
+              </div>
+              <div className="form-row">
+                <span className="form-label">允许 SSH 工具</span>
+                <label className="ssh-switch">
+                  <input type="checkbox" checked={state.config.allowSsh}
+                    onChange={(e) => updateConfig({ allowSsh: e.target.checked })} />
+                  本次运行允许远端经 RCS 连接本机 SSH 服务（端口 22）。关闭会断开工具连接。
+                </label>
               </div>
               {state.platform === "macos" && (
                 <div className="form-row">
@@ -1397,6 +1493,16 @@ export function App() {
             </div>
           )}
 
+          {state.config.allowSsh && state.host.running && (
+            <button
+              type="button"
+              className="btn-secondary sm"
+              title="关闭 SSH 工具并断开所有工具连接"
+              onClick={() => updateConfig({ allowSsh: false })}
+            >
+              SSH 连接 {state.host.sshConnections} · 关闭
+            </button>
+          )}
           <div className="sidebar-foot">
             {navRow("settings", "设置", Settings)}
             {navRow("logs", "日志", FileText)}
@@ -1443,6 +1549,10 @@ export function App() {
         </button>
       </nav>
       </>}
+
+      {tools && <DeviceTools {...tools} config={state.config}
+        change={(tab, minimized) => setTools({ ...tools, tab, minimized })}
+        close={() => setTools(undefined)} />}
 
       {/* Add Device Modal */}
       {showAddModal && (

@@ -47,6 +47,7 @@ final class RcsAppStore: ObservableObject {
     @Published var swapCmdCtrl: Bool {
         didSet { UserDefaults.standard.set(swapCmdCtrl, forKey: "rcs.swapCmdCtrl") }
     }
+    @Published var allowSsh = false
     @Published var forceRelay: Bool {
         didSet { UserDefaults.standard.set(forceRelay, forKey: "rcs.forceRelay") }
     }
@@ -55,6 +56,11 @@ final class RcsAppStore: ObservableObject {
     }
 
     // macOS Host settings
+    #if os(macOS)
+    @Published var permissionGuide: HostPermissionRequest?
+    var checkedAutoStart = false
+    #endif
+
     @Published var hostPort: Int {
         didSet { UserDefaults.standard.set(hostPort, forKey: "rcs.host.port") }
     }

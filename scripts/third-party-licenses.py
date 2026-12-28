@@ -86,6 +86,8 @@ def rust_crates():
         package = packages[key]
         license = package["license"] or "see below"
         texts = read_licenses(Path(package["manifest_path"]).parent) or extra(key[0])
+        if not texts and license == "Apache-2.0":
+            texts = extra("Apache-2.0")
         yield *key, license, f"https://crates.io/crates/{key[0]}/{key[1]}", choose(license, texts)
 
 

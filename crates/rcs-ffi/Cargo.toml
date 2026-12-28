@@ -13,6 +13,7 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 
 [dependencies]
+rcs-tools = { path = "../rcs-tools" }
 anyhow.workspace = true
 rcs-net = { path = "../rcs-net" }
 rcs-protocol = { path = "../rcs-protocol" }

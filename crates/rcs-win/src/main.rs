@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod config;
 #[cfg(any(windows, test))]
 mod downmix;
