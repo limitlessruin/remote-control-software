@@ -47,7 +47,7 @@ final class RcsAppStore: ObservableObject {
     @Published var swapCmdCtrl: Bool {
         didSet { UserDefaults.standard.set(swapCmdCtrl, forKey: "rcs.swapCmdCtrl") }
     }
-    @Published var allowSsh = false
+    @Published var allowTools: Bool { didSet { UserDefaults.standard.set(allowTools, forKey: "rcs.host.allowTools") } }
     @Published var forceRelay: Bool {
         didSet { UserDefaults.standard.set(forceRelay, forKey: "rcs.forceRelay") }
     }
@@ -125,6 +125,7 @@ final class RcsAppStore: ObservableObject {
         self.hostBitrateKbps = storedHostBitrate
         self.hostAudio = storedHostAudio
         self.autoStartHost = storedAutoStart
+        self.allowTools = d.object(forKey: "rcs.host.allowTools") as? Bool ?? true
 
         if let data = d.data(forKey: Self.savedDevicesKey),
            let decoded = try? JSONDecoder().decode([SavedDevice].self, from: data)

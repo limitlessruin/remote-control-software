@@ -1,14 +1,16 @@
-//! One SSH connection per device workspace. Only the native layer handles file bytes.
+//! One tool connection per device workspace. Only the native layer handles file bytes.
 mod files;
-mod session;
+mod forward;
+mod terminal;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use rcs_net::tools::ToolClient;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     runtime::Runtime,
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, Semaphore},
     task::{JoinHandle, JoinSet},
 };
 
@@ -22,20 +24,10 @@ struct Target {
 }
 
 #[derive(Deserialize)]
-struct Login {
-    fingerprint: String,
-    user: String,
-    password: String,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum Command {
     Open {
         target: Target,
-    },
-    Login {
-        login: Login,
     },
     Close,
     Poll,
@@ -62,8 +54,8 @@ enum Command {
     },
     Resize {
         id: u32,
-        cols: u32,
-        rows: u32,
+        cols: u16,
+        rows: u16,
     },
     Forward {
         id: u32,
@@ -87,7 +79,6 @@ impl Events {
 struct Workspace {
     task: JoinHandle<()>,
     commands: mpsc::Sender<Command>,
-    login: Option<oneshot::Sender<Login>>,
     events: mpsc::Receiver<Value>,
 }
 
@@ -127,11 +118,10 @@ impl Tools {
                     );
                 }
                 let (commands, rx) = mpsc::channel(512);
-                let (login, approval) = oneshot::channel();
                 let (out, events) = mpsc::channel(128);
                 let task = self.runtime.as_ref().unwrap().spawn(async move {
                     let events = Events(out);
-                    if let Err(err) = run(target, approval, events.clone(), rx).await {
+                    if let Err(err) = run(target, events.clone(), rx).await {
                         events
                             .emit(json!({"type":"error","error":format!("{err:#}")}))
                             .await;
@@ -140,7 +130,6 @@ impl Tools {
                 self.workspace = Some(Workspace {
                     task,
                     commands,
-                    login: Some(login),
                     events,
                 });
             }
@@ -154,15 +143,6 @@ impl Tools {
                                     break;
                                 };
                                 batch.push(value);
-                            }
-                        }
-                        Command::Login { login } => {
-                            if !workspace
-                                .login
-                                .take()
-                                .is_some_and(|tx| tx.send(login).is_ok())
-                            {
-                                bail!("登录已过期，请重新连接");
                             }
                         }
                         command => workspace
@@ -179,11 +159,23 @@ impl Tools {
 
 async fn run(
     target: Target,
-    approval: oneshot::Receiver<Login>,
     events: Events,
     mut rx: mpsc::Receiver<Command>,
 ) -> Result<()> {
-    let session = Arc::new(session::Session::connect(target, approval, events.clone()).await?);
+    let target = rcs_net::ToolTarget {
+        relay: &target.relay,
+        device: &target.device,
+        address: &target.address,
+        token: &target.token,
+        force_relay: target.force,
+    };
+    let connect = ToolClient::connect(&target);
+    let (client, route) = tokio::time::timeout(Duration::from_secs(30), connect)
+        .await
+        .context("连接远端超时")??;
+    events
+        .emit(json!({"type":"ready","route":route.label()}))
+        .await;
     let mut controls = HashMap::<u32, mpsc::Sender<Command>>::new();
     let mut tasks = JoinSet::new();
     let mut check = tokio::time::interval(Duration::from_millis(500));
@@ -191,7 +183,7 @@ async fn run(
     loop {
         let command = tokio::select! {
             _ = check.tick() => {
-                if session.closed() { bail!("远端 SSH 连接已断开"); }
+                if client.closed() { bail!("与远端的连接已断开"); }
                 continue;
             }
             Some(done) = tasks.join_next() => {
@@ -218,7 +210,7 @@ async fn run(
         };
         let (tx, inbox) = mpsc::channel(128);
         controls.insert(id, tx);
-        let session = session.clone();
+        let client = client.clone();
         let events = events.clone();
         let slots = transfers.clone();
         tasks.spawn(async move {
@@ -228,13 +220,16 @@ async fn run(
                     path,
                     mkdir,
                     ..
-                } => files::list(&session, remote, path, mkdir).await,
-                Command::Transfer { file, .. } => file.run(&session, id, slots, inbox).await,
-                Command::Terminal { .. } => session.terminal(id, inbox).await.map(|_| Value::Null),
+                } => files::list(&client, remote, path, mkdir).await,
+                Command::Transfer { file, .. } => {
+                    file.run(&client, &events, id, slots, inbox).await
+                }
+                Command::Terminal { .. } => terminal::run(&client, &events, id, inbox)
+                    .await
+                    .map(|_| Value::Null),
                 Command::Forward {
                     local, host, port, ..
-                } => session
-                    .forward(id, local, host, port, inbox)
+                } => forward::run(&client, &events, id, local, host, port, inbox)
                     .await
                     .map(|_| Value::Null),
                 _ => unreachable!(),

@@ -28,7 +28,7 @@ function initialPlatform(): RcsAppState["platform"] {
 export const DEFAULT_STATE: RcsAppState = {
   platform: initialPlatform(),
   config: {
-    allowSsh: false,
+    allowTools: true,
     relayAddr: "1.13.141.84:29600",
     token: "dev-secret",
     clientName: "RCS Client",
@@ -47,7 +47,7 @@ export const DEFAULT_STATE: RcsAppState = {
   isRefreshing: false,
   discoveryError: null,
   host: {
-    sshConnections: 0,
+    toolConnections: 0,
     supported: true,
     running: false,
     deviceId: "000-000-000",

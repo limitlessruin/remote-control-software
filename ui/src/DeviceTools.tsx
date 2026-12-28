@@ -2,11 +2,9 @@ import { useEffect, useState } from "react";
 import {
   Cable,
   FolderSync,
-  KeyRound,
   LoaderCircle,
   Minus,
   PlusCircle,
-  ShieldCheck,
   SquareTerminal,
   X,
 } from "lucide-react";
@@ -23,7 +21,6 @@ export const toolTabs = [
   { key: "ports", title: "端口映射", Icon: Cable },
 ] as const;
 export type ToolTab = (typeof toolTabs)[number]["key"];
-const verifiedKeys = new Map<string, string>();
 
 interface Props {
   device: UnifiedDevice;
@@ -36,18 +33,8 @@ interface Props {
 
 export function DeviceTools({ device, config, tab, minimized, change, close }: Props) {
   const [route, setRoute] = useState("");
-  const [fingerprint, setFingerprint] = useState("");
   const [error, setError] = useState("");
-  const [user, setUser] = useState("");
-  const [password, setPassword] = useState("");
-  const [pending, setPending] = useState(false);
   const [confirm, setConfirm] = useState(false);
-  const [filesOpened, setFilesOpened] = useState(tab === "files");
-  const identity = device.deviceId || device.directAddr || device.key;
-  const known = verifiedKeys.get(identity);
-  useEffect(() => {
-    if (tab === "files") setFilesOpened(true);
-  }, [tab]);
   useEffect(() => {
     if (error) return;
     if (!hasNativeBridge()) {
@@ -78,17 +65,10 @@ export function DeviceTools({ device, config, tab, minimized, change, close }: P
   }, [error]);
 
   useToolEvents((event) => {
-    if (event.type === "verify") setFingerprint(event.fingerprint);
-    if (event.type === "ready") {
-      setRoute(event.route);
-      verifiedKeys.set(identity, fingerprint);
-      setPending(false);
-    }
+    if (event.type === "ready") setRoute(event.route);
     if (event.type === "error") {
       setError(event.error);
       setRoute("");
-      setPassword("");
-      setPending(false);
       setConfirm(false);
     }
   });
@@ -133,73 +113,24 @@ export function DeviceTools({ device, config, tab, minimized, change, close }: P
                 <>
                   <h3>未能连接到 {device.name}</h3>
                   <p className="tool-error">{error}</p>
-                  <button
-                    className="primary"
-                    onClick={() => {
-                      setError("");
-                      setFingerprint("");
-                    }}
-                  >
+                  <button className="primary" onClick={() => setError("")}>
                     重新连接
                   </button>
                 </>
-              ) : fingerprint ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setPending(true);
-                    send("login", { login: { fingerprint, user: user.trim(), password } });
-                    setPassword("");
-                  }}
-                >
-                  <ShieldCheck size={28} color="var(--blue)" />
-                  <h3>登录远端 SSH 账号</h3>
-                  <p>
-                    请核对 {device.name} 的 SSH 主机指纹。确认后使用远端系统账号登录，密码不会保存。
-                  </p>
-                  <code className="selectable">{fingerprint}</code>
-                  {known && known !== fingerprint && (
-                    <p className="tool-error">主机指纹已变化，请向设备所有者核实后再连接。</p>
-                  )}
-                  <input
-                    required
-                    aria-label="系统账号"
-                    autoComplete="off"
-                    placeholder="远端系统账号"
-                    value={user}
-                    onChange={(e) => setUser(e.target.value)}
-                  />
-                  <input
-                    required
-                    aria-label="系统密码"
-                    autoComplete="off"
-                    type="password"
-                    placeholder="系统密码"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                  />
-                  <button className="primary" disabled={!user.trim() || !password || pending}>
-                    <KeyRound size={15} />
-                    {pending ? "正在登录…" : "确认指纹并登录"}
-                  </button>
-                </form>
               ) : (
                 <>
                   <LoaderCircle className="tool-spinner" size={26} />
                   <h3>正在连接 {device.name}</h3>
-                  <p>远端需启用 SSH 服务，并在 RCS 设置中开启「允许 SSH 工具」。</p>
                 </>
               )}
             </div>
           ) : (
             <>
-              {filesOpened && (
-                <FileTransfer
-                  hidden={tab !== "files"}
-                  localName={config.hostName}
-                  remoteName={device.name}
-                />
-              )}
+              <FileTransfer
+                hidden={tab !== "files"}
+                localName={config.hostName}
+                remoteName={device.name}
+              />
               <Terminals hidden={tab !== "terminal" || minimized} />
               <Ports hidden={tab !== "ports"} />
             </>

@@ -28,7 +28,7 @@ private struct BridgeStatePayload: Encodable {
 }
 
 private struct BridgeConfig: Encodable {
-    let allowSsh: Bool
+    let allowTools: Bool
     let relayAddr: String
     let token: String
     let clientName: String
@@ -61,7 +61,7 @@ private struct BridgeSavedDevice: Encodable {
 }
 
 private struct BridgeHostStatus: Encodable {
-    let sshConnections: UInt32
+    let toolConnections: UInt32
     let supported: Bool
     let running: Bool
     let deviceId: String
@@ -95,7 +95,7 @@ private struct IncomingMessage: Decodable {
 }
 
 private struct IncomingPayload: Decodable {
-    let allowSsh: Bool?
+    let allowTools: Bool?
     // connect
     let wallpaperKey: String?
     let deviceId: String?
@@ -352,9 +352,9 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         case "saveConfig":
             guard let p else { return }
             #if os(macOS)
-            if let enabled = p.allowSsh {
-                store.allowSsh = enabled
-                tools.allowSsh(enabled: enabled)
+            if let enabled = p.allowTools {
+                store.allowTools = enabled
+                tools.allowTools(enabled: enabled)
             }
             #endif
             if let v = p.relayAddr { store.relayAddr = v }
@@ -511,7 +511,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         let platformStr = "macos"
         let recentKeys = WallpaperCache.recentKeys
         let hostPayload = BridgeHostStatus(
-            sshConnections: tools.sshConnections(),
+            toolConnections: tools.toolConnections(),
             supported: true,
             running: host.isRunning,
             deviceId: host.deviceId,
@@ -532,7 +532,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         let platformStr = "ios"
         let recentKeys = WallpaperCache.recentKeys
         let hostPayload = BridgeHostStatus(
-            sshConnections: 0,
+            toolConnections: 0,
             supported: false,
             running: false,
             deviceId: "",
@@ -574,7 +574,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             recentKeys: recentKeys,
             platform: platformStr,
             config: BridgeConfig(
-                allowSsh: store.allowSsh,
+                allowTools: store.allowTools,
                 relayAddr: store.relayAddr,
                 token: store.token,
                 clientName: store.clientName,
