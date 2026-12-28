@@ -351,8 +351,12 @@ pub enum ControlMessage {
         bitrate_kbps: u32,
         profile: StreamProfile,
     },
+    /// Superseded by `OpenTools`. Kept because the encoding numbers the variants.
     OpenSsh { protocol_version: u32, token: String },
     SshReady(Result<(), String>),
+    /// Turns the connection into a tool channel. Each further stream carries one request.
+    OpenTools { protocol_version: u32, token: String },
+    ToolsReady(Result<(), String>),
 }
 
 impl ControlMessage {

@@ -361,9 +361,9 @@ void*_Nonnull uniffi_rcs_ffi_fn_constructor_devicetools_new(RustCallStatus *_Non
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_ALLOW_SSH
-#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_ALLOW_SSH
-void uniffi_rcs_ffi_fn_method_devicetools_allow_ssh(void*_Nonnull ptr, int8_t enabled, RustCallStatus *_Nonnull out_status
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_ALLOW_TOOLS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_ALLOW_TOOLS
+void uniffi_rcs_ffi_fn_method_devicetools_allow_tools(void*_Nonnull ptr, int8_t enabled, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_DISPATCH
@@ -371,9 +371,9 @@ void uniffi_rcs_ffi_fn_method_devicetools_allow_ssh(void*_Nonnull ptr, int8_t en
 RustBuffer uniffi_rcs_ffi_fn_method_devicetools_dispatch(void*_Nonnull ptr, RustBuffer raw, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_SSH_CONNECTIONS
-#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_SSH_CONNECTIONS
-uint32_t uniffi_rcs_ffi_fn_method_devicetools_ssh_connections(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_TOOL_CONNECTIONS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_DEVICETOOLS_TOOL_CONNECTIONS
+uint32_t uniffi_rcs_ffi_fn_method_devicetools_tool_connections(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_RCSCLIENT
@@ -797,9 +797,9 @@ uint16_t uniffi_rcs_ffi_checksum_func_list_online_peers(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_SSH
-#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_SSH
-uint16_t uniffi_rcs_ffi_checksum_method_devicetools_allow_ssh(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_TOOLS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_TOOLS
+uint16_t uniffi_rcs_ffi_checksum_method_devicetools_allow_tools(void
     
 );
 #endif
@@ -809,9 +809,9 @@ uint16_t uniffi_rcs_ffi_checksum_method_devicetools_dispatch(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_SSH_CONNECTIONS
-#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_SSH_CONNECTIONS
-uint16_t uniffi_rcs_ffi_checksum_method_devicetools_ssh_connections(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_TOOL_CONNECTIONS
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_TOOL_CONNECTIONS
+uint16_t uniffi_rcs_ffi_checksum_method_devicetools_tool_connections(void
     
 );
 #endif

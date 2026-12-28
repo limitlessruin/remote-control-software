@@ -1074,11 +1074,11 @@ export function App() {
                 />
               </div>
               <div className="form-row">
-                <span className="form-label">允许 SSH 工具</span>
-                <label className="ssh-switch">
-                  <input type="checkbox" checked={state.config.allowSsh}
-                    onChange={(e) => updateConfig({ allowSsh: e.target.checked })} />
-                  本次运行允许远端经 RCS 连接本机 SSH 服务（端口 22）。关闭会断开工具连接。
+                <span className="form-label">允许远程工具</span>
+                <label className="tools-switch">
+                  <input type="checkbox" checked={state.config.allowTools}
+                    onChange={(e) => updateConfig({ allowTools: e.target.checked })} />
+                  知道连接密码的设备可以传输文件、使用终端和端口映射。关闭会立即断开。
                 </label>
               </div>
               {state.platform === "macos" && (
@@ -1484,14 +1484,14 @@ export function App() {
             </div>
           )}
 
-          {state.config.allowSsh && state.host.running && (
+          {state.config.allowTools && state.host.running && state.host.toolConnections > 0 && (
             <button
               type="button"
               className="btn-secondary sm"
-              title="关闭 SSH 工具并断开所有工具连接"
-              onClick={() => updateConfig({ allowSsh: false })}
+              title="关闭远程工具并断开所有工具连接"
+              onClick={() => updateConfig({ allowTools: false })}
             >
-              SSH 连接 {state.host.sshConnections} · 关闭
+              远程工具 {state.host.toolConnections} · 关闭
             </button>
           )}
           <div className="sidebar-foot">

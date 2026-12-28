@@ -70,6 +70,8 @@ pub struct AppConfig {
     pub host_audio: bool,
     pub auto_start_host: bool,
     pub client_audio: bool,
+    /// Files, terminal and port forwarding for clients that know the password.
+    pub allow_tools: bool,
     pub devices: Vec<SavedDevice>,
 }
 
@@ -86,6 +88,7 @@ impl Default for AppConfig {
             host_audio: true,
             auto_start_host: false,
             client_audio: true,
+            allow_tools: true,
             devices: vec![SavedDevice {
                 name: "rui的MacBook Air".into(),
                 address: "100.99.47.98:29500".into(),

@@ -25,12 +25,12 @@ impl DeviceTools {
         self.inner.lock().unwrap().dispatch(&raw)
     }
 
-    pub fn allow_ssh(&self, enabled: bool) {
-        rcs_net::session::allow_ssh(enabled);
+    pub fn allow_tools(&self, enabled: bool) {
+        rcs_net::tools::allow(enabled);
     }
 
-    pub fn ssh_connections(&self) -> u32 {
-        rcs_net::session::ssh_connections()
+    pub fn tool_connections(&self) -> u32 {
+        rcs_net::tools::connections()
     }
 }
 

@@ -596,11 +596,11 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 public protocol DeviceToolsProtocol : AnyObject {
     
-    func allowSsh(enabled: Bool) 
+    func allowTools(enabled: Bool) 
     
     func dispatch(raw: String)  -> String
     
-    func sshConnections()  -> UInt32
+    func toolConnections()  -> UInt32
     
 }
 
@@ -661,8 +661,8 @@ public convenience init() {
     
 
     
-open func allowSsh(enabled: Bool) {try! rustCall() {
-    uniffi_rcs_ffi_fn_method_devicetools_allow_ssh(self.uniffiClonePointer(),
+open func allowTools(enabled: Bool) {try! rustCall() {
+    uniffi_rcs_ffi_fn_method_devicetools_allow_tools(self.uniffiClonePointer(),
         FfiConverterBool.lower(enabled),$0
     )
 }
@@ -676,9 +676,9 @@ open func dispatch(raw: String) -> String {
 })
 }
     
-open func sshConnections() -> UInt32 {
+open func toolConnections() -> UInt32 {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
-    uniffi_rcs_ffi_fn_method_devicetools_ssh_connections(self.uniffiClonePointer(),$0
+    uniffi_rcs_ffi_fn_method_devicetools_tool_connections(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -2764,13 +2764,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_func_list_online_peers() != 38580) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_devicetools_allow_ssh() != 34543) {
+    if (uniffi_rcs_ffi_checksum_method_devicetools_allow_tools() != 59361) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_devicetools_dispatch() != 38212) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_devicetools_ssh_connections() != 20590) {
+    if (uniffi_rcs_ffi_checksum_method_devicetools_tool_connections() != 61340) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcsclient_disconnect() != 28770) {

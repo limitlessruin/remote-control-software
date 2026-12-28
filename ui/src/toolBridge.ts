@@ -8,7 +8,6 @@ export interface Listing {
 }
 
 export type ToolEvent =
-  | { type: "verify"; fingerprint: string }
   | { type: "ready"; route: string }
   | { type: "error"; error: string }
   | { type: "output"; id: number; data: string }

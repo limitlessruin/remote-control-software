@@ -32,7 +32,7 @@ export interface UnifiedDevice {
 }
 
 export interface HostStatus {
-  sshConnections: number;
+  toolConnections: number;
   supported: boolean;
   running: boolean;
   deviceId: string;
@@ -60,7 +60,7 @@ export interface ClientStatus {
 }
 
 export interface RcsConfig {
-  allowSsh: boolean;
+  allowTools: boolean;
   relayAddr: string;
   token: string;
   clientName: string;

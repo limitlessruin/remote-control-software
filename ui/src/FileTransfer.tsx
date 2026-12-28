@@ -73,8 +73,10 @@ function Pane({ pane }: { pane: ReturnType<typeof usePane> }) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const files = list.entries.filter((item) => !item.dir);
-  const prefix =
-    list.path.replace(/[\\/]$/, "") + (remote || !list.path.includes("\\") ? "/" : "\\");
+  const separator = list.path.includes("\\") ? "\\" : "/";
+  // Above the drives of a Windows machine, the entries are full paths themselves.
+  const child = (name: string) =>
+    /^[A-Z]:\\$/.test(name) ? name : list.path.replace(/[\\/]$/, "") + separator + name;
   return (
     <section className="tool-panel file-pane">
       <form
@@ -191,7 +193,7 @@ function Pane({ pane }: { pane: ReturnType<typeof usePane> }) {
                       )}
                       <button
                         title={item.name}
-                        onClick={() => (item.dir ? load(prefix + item.name) : toggle())}
+                        onClick={() => (item.dir ? load(child(item.name)) : toggle())}
                       >
                         {item.dir ? (
                           <Folder color="#4696df" fill="#d1eaff" />

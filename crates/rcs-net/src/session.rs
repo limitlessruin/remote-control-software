@@ -7,10 +7,11 @@ use crate::relay_client::{
     HostRelayRegistration,
 };
 use crate::relay_socket::{make_client_socket, make_host_socket, RcsUdpSocket};
+use crate::tools;
 use crate::tls::{make_client_config, make_server_config};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
+use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
 use rcs_protocol::{
     ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
     StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
@@ -20,7 +21,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
@@ -28,59 +28,6 @@ const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 /// How often a client reports the arrival of media packets.
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
-
-// Local, process-lifetime opt-in. Disabling also revokes in-flight connections.
-static TOOL_ACCESS: std::sync::LazyLock<tokio::sync::watch::Sender<Option<u16>>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
-const MAX_SSH_CONNECTIONS: usize = 8;
-static SSH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_SSH_CONNECTIONS);
-
-pub fn ssh_connections() -> u32 {
-    (MAX_SSH_CONNECTIONS - SSH_SLOTS.available_permits()) as u32
-}
-
-pub fn allow_ssh(enabled: bool) {
-    set_local_ssh_service(enabled.then_some(22));
-}
-
-/// Host-side configuration only. The remote peer cannot choose the service port.
-pub fn set_local_ssh_service(port: Option<u16>) {
-    TOOL_ACCESS.send_if_modified(|current| {
-        let changed = *current != port;
-        *current = port;
-        changed
-    });
-}
-
-async fn serve_ssh(mut send: SendStream, recv: RecvStream) -> Result<()> {
-    let _slot = SSH_SLOTS.try_acquire().context("SSH 工具连接数已达上限")?;
-    let mut access = TOOL_ACCESS.subscribe();
-    let port = *access.borrow_and_update();
-    let service = if let Some(port) = port {
-        TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(|_| "远端无法连接本机 SSH 服务，请检查 TCP 22 端口")
-    } else {
-        Err("请在远端 RCS 设置中开启「允许 SSH 工具」")
-    };
-    let mut socket = match service {
-        Ok(socket) => socket,
-        Err(message) => {
-            write_control(&mut send, &ControlMessage::SshReady(Err(message.into()))).await?;
-            send.finish()?;
-            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-            return Ok(());
-        }
-    };
-    socket.set_nodelay(true)?;
-    write_control(&mut send, &ControlMessage::SshReady(Ok(()))).await?;
-    let mut stream = tokio::io::join(recv, send);
-    tokio::select! {
-        _ = access.changed() => (),
-        result = tokio::io::copy_bidirectional(&mut stream, &mut socket) => { result?; }
-    }
-    Ok(())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -108,6 +55,59 @@ pub fn now_micros() -> u64 {
 
 pub async fn write_control(send: &mut SendStream, msg: &ControlMessage) -> Result<()> {
     write_frame(send, &msg.to_bytes()?).await
+}
+
+pub(crate) async fn write_message(send: &mut SendStream, msg: &impl serde::Serialize) -> Result<()> {
+    write_frame(send, &bincode::serialize(msg)?).await
+}
+
+pub(crate) async fn read_message<T: serde::de::DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
+    Ok(bincode::deserialize(&read_frame(recv).await?)?)
+}
+
+/// Where the device tools connect to: by device ID through the relay, or else directly.
+pub struct ToolTarget<'a> {
+    pub relay: &'a str,
+    pub device: &'a str,
+    pub address: &'a str,
+    pub token: &'a str,
+    pub force_relay: bool,
+}
+
+/// Opens a dedicated connection, never registered as a media, clipboard or input client.
+/// Returns the host's answer to `request`.
+pub(crate) async fn open_tool(
+    target: &ToolTarget<'_>,
+    request: &ControlMessage,
+) -> Result<(Connection, ConnectionRoute, ControlMessage)> {
+    let (_endpoint, conn, route) = if !target.device.is_empty() && !target.relay.is_empty() {
+        ClientSession::relay_transport(
+            target.relay,
+            target.device.into(),
+            target.token.into(),
+            target.force_relay,
+        )
+        .await?
+    } else {
+        ClientSession::direct_transport(resolve_socket_addr(target.address).await?).await?
+    };
+    let (mut send, mut recv) = conn.open_bi().await?;
+    write_control(&mut send, request).await?;
+    let answer = match read_control(&mut recv).await {
+        Ok(answer) => answer,
+        // Hosts close with 1 for a wrong password. Those that do not know the request drop the
+        // connection, which closes it with 0.
+        Err(err) => return Err(match conn.close_reason() {
+            Some(ConnectionError::ApplicationClosed(close)) if close.error_code == 1u32.into() => {
+                anyhow!("连接密码不正确，请检查两台设备的 RCS 连接密码是否一致")
+            }
+            Some(ConnectionError::ApplicationClosed(close)) if close.reason.is_empty() => {
+                anyhow!("远端 RCS 版本过旧，不支持此功能，请先更新远端的 RCS")
+            }
+            _ => err.context("远端没有回应"),
+        }),
+    };
+    Ok((conn, route, answer))
 }
 
 async fn write_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
@@ -476,13 +476,30 @@ async fn handle_incoming(
     let first = read_frame(&mut recv).await.context("read Hello")?;
     let (first, features) = ControlMessage::from_bytes_with_features(&first)?;
     let hello = match first {
-        ControlMessage::OpenSsh { protocol_version, token } => {
+        // From versions whose tools needed an SSH server.
+        ControlMessage::OpenSsh { .. } => {
+            let answer = Err("两端 RCS 版本不一致，请更新本机的 RCS".into());
+            write_control(&mut send, &ControlMessage::SshReady(answer)).await?;
+            send.finish()?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            return Ok(());
+        }
+        ControlMessage::OpenTools { protocol_version, token } => {
             if protocol_version != PROTOCOL_VERSION || token.is_empty() || token != config.token {
                 conn.close(1u32.into(), b"unauthorized");
-                return Err(anyhow!("rejected SSH connection from {peer_addr}"));
+                return Err(anyhow!("rejected tool connection from {peer_addr}"));
             }
-            info!("SSH tools connection request from {peer_addr}");
-            return serve_ssh(send, recv).await;
+            let refusal = tools::refusal(&token);
+            let answer = refusal.map_or(Ok(()), |reason| Err(reason.into()));
+            write_control(&mut send, &ControlMessage::ToolsReady(answer)).await?;
+            send.finish()?;
+            if refusal.is_some() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            } else {
+                info!("Device tools opened by {peer_addr}");
+                tools::serve(&conn).await;
+            }
+            return Ok(());
         }
         ControlMessage::Hello(h) => h,
         other => {
@@ -650,38 +667,6 @@ impl ClientSession {
                 return Err(anyhow!("unknown preview format"));
             }
             Ok(stream.read_to_end(MAX_WALLPAPER_BYTES).await?)
-        }
-    }
-
-    /// A dedicated connection, never registered as a media, clipboard or input client.
-    pub async fn ssh_stream(
-        relay: &str,
-        device: &str,
-        address: &str,
-        token: String,
-        force_relay: bool,
-    ) -> Result<(tokio::io::Join<RecvStream, SendStream>, ConnectionRoute)> {
-        let (_endpoint, conn, route) = if !device.is_empty() && !relay.is_empty() {
-            Self::relay_transport(relay, device.into(), token.clone(), force_relay).await?
-        } else {
-            Self::direct_transport(resolve_socket_addr(address).await?).await?
-        };
-        let (mut send, mut recv) = conn.open_bi().await?;
-        write_control(
-            &mut send,
-            &ControlMessage::OpenSsh {
-                protocol_version: PROTOCOL_VERSION,
-                token,
-            },
-        )
-        .await?;
-        match read_control(&mut recv)
-            .await
-            .context("请检查连接密码及远端 RCS 版本")?
-        {
-            ControlMessage::SshReady(Ok(())) => Ok((tokio::io::join(recv, send), route)),
-            ControlMessage::SshReady(Err(reason)) => Err(anyhow!(reason)),
-            _ => Err(anyhow!("远端不支持 SSH 工具")),
         }
     }
 
@@ -1525,6 +1510,36 @@ mod tests {
 
         client.close();
         host.close();
+    }
+
+    #[tokio::test]
+    async fn tools_say_when_the_host_is_too_old() {
+        let server = HostServer::bind(HostServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            token: "secret".into(),
+            host_name: "old".into(),
+            width: 1,
+            height: 1,
+            fps: 1,
+            video_codec: MediaCodec::H264AnnexB,
+            audio_codec: None,
+            relay_addr: None,
+            device_id: None,
+            platform: None,
+        })
+        .unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let target = ToolTarget {
+            relay: "",
+            device: "",
+            address: &address,
+            token: "secret",
+            force_relay: false,
+        };
+        // No host accepts this as a first message, just as an old one does not know the tools.
+        let err = open_tool(&target, &ControlMessage::RequestKeyFrame).await.err().unwrap();
+        assert!(err.to_string().contains("版本过旧"), "{err:#}");
+        server.close();
     }
 
     #[tokio::test]

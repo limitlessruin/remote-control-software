@@ -61,7 +61,7 @@ struct BridgeStatePayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeConfig {
-    allow_ssh: bool,
+    allow_tools: bool,
     relay_addr: String,
     token: String,
     client_name: String,
@@ -100,7 +100,7 @@ struct BridgeSavedDevice {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeHostStatus {
-    ssh_connections: u32,
+    tool_connections: u32,
     supported: bool,
     running: bool,
     device_id: String,
@@ -145,7 +145,7 @@ struct IncomingMessage {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct IncomingPayload {
-    allow_ssh: Option<bool>,
+    allow_tools: Option<bool>,
     // connect
     wallpaper_key: Option<String>,
     device_id: Option<String>,
@@ -181,7 +181,6 @@ fn home_scale(screen: LogicalSize<f64>) -> f64 {
 
 pub struct RcsApp {
     tools: rcs_tools::Tools,
-    allow_ssh: bool,
     config: AppConfig,
     force_relay: bool,
     local_ips: Vec<(String, String)>,
@@ -224,7 +223,14 @@ impl RcsApp {
         let webview = WebViewBuilder::new()
             .with_background_color(SHELL_COLOR)
             .with_html(UI_HTML)
-            .with_navigation_handler(|url| url == "about:blank")
+            .with_navigation_handler(|url| {
+                url == "about:blank" || {
+                    // WebView2 presents NavigateToString as a data URL. Match only our bundled page.
+                    use base64::{engine::general_purpose::STANDARD, Engine};
+                    url.strip_prefix("data:text/html;charset=utf-8;base64,")
+                        .is_some_and(|data| data == STANDARD.encode(UI_HTML))
+                }
+            })
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.body().clone()));
             })
@@ -303,9 +309,9 @@ impl RcsApp {
             }
         ));
 
+        rcs_net::tools::allow(config.allow_tools);
         let app = Self {
             tools: Default::default(),
-            allow_ssh: false,
             config,
             force_relay: false,
             local_ips,
@@ -443,11 +449,12 @@ impl RcsApp {
                 self.push_state_if_changed(webview, true);
             }
             "saveConfig" => {
-                if let Some(enabled) = p.allow_ssh {
-                    self.allow_ssh = enabled;
-                    rcs_net::session::allow_ssh(enabled);
-                }
                 let mut dirty = false;
+                if let Some(enabled) = p.allow_tools {
+                    self.config.allow_tools = enabled;
+                    rcs_net::tools::allow(enabled);
+                    dirty = true;
+                }
                 if let Some(v) = p.relay_addr {
                     self.config.relay_addr = v;
                     dirty = true;
@@ -635,7 +642,7 @@ impl RcsApp {
             wallpaper_revision: client_st.wallpaper_revision,
             platform: "windows",
             config: BridgeConfig {
-                allow_ssh: self.allow_ssh,
+                allow_tools: self.config.allow_tools,
                 relay_addr: self.config.relay_addr.clone(),
                 token: self.config.host_token.clone(),
                 client_name: comp_name.clone(),
@@ -676,7 +683,7 @@ impl RcsApp {
             is_refreshing,
             discovery_error,
             host: BridgeHostStatus {
-                ssh_connections: rcs_net::session::ssh_connections(),
+                tool_connections: rcs_net::tools::connections(),
                 supported: true,
                 running: host_st.running,
                 device_id: self.config.device_id.clone(),

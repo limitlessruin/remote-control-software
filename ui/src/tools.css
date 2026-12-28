@@ -26,7 +26,7 @@
 .modal-backdrop.tools-overlay {
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
 }
-.ssh-switch {
+.tools-switch {
   display: flex;
   gap: 6px;
   align-items: center;
