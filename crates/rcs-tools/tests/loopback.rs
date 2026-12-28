@@ -297,6 +297,11 @@ fn terminal_without_a_login() {
     };
     let input = |id: u32, data: &str| json!({"op":"input","id":id,"data":data});
     send(&mut tools, json!({"op":"terminal","id":1}));
+    if cfg!(windows) {
+        // ConPTY asks for the cursor position and waits. In the app, xterm.js answers.
+        until(&mut tools, 1, "\x1b[6n");
+        send(&mut tools, input(1, "\x1b[1;1R"));
+    }
     send(&mut tools, json!({"op":"resize","id":1,"cols":123,"rows":45}));
     if cfg!(windows) {
         send(&mut tools, input(1, "echo \"$(6*7)中文$($Host.UI.RawUI.WindowSize.Width)\"\r"));
