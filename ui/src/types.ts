@@ -29,7 +29,6 @@ export interface UnifiedDevice {
   token: string;
   profile: StreamProfile;
   savedId?: string | null;
-  isSelf: boolean;
 }
 
 export interface HostStatus {
