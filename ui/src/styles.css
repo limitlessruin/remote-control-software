@@ -1213,6 +1213,19 @@ p {
   overflow-wrap: anywhere;
 }
 
+.connect-details {
+  margin-top: 10px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--ink-3);
+}
+
+.connect-details code {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+
 .connect-progress {
   height: 4px;
   margin-top: 16px;

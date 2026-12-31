@@ -37,6 +37,17 @@ pub enum QuickAction {
     ToggleAudio,
 }
 
+/// Drawn over the picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    None,
+    /// Nothing arrives at the moment. Everything still works.
+    Unstable,
+    /// The connection is lost. The last picture stays, input goes nowhere, and Esc or a click on the
+    /// notice closes the window.
+    Reconnecting,
+}
+
 struct WindowState {
     can_switch: bool,
     quick_tx: UnboundedSender<QuickAction>,
@@ -44,11 +55,10 @@ struct WindowState {
     input_tx: UnboundedSender<InputEvent>,
     gaming_lock: bool,
     held: HeldInputs,
-    /// The connection is lost. The last picture stays, and input goes nowhere.
-    reconnecting: bool,
+    notice: Notice,
 }
 
-const WM_RECONNECTING: u32 = WM_APP + 1;
+const WM_NOTICE: u32 = WM_APP + 1;
 
 static CLASS_REG: Once = Once::new();
 static WINDOWS: OnceLock<Mutex<HashMap<isize, WindowState>>> = OnceLock::new();
@@ -82,12 +92,11 @@ impl ClientWindowHandle {
         }
     }
 
-    /// Shows that over the last picture. Meanwhile Esc and a click close the window.
-    pub fn set_reconnecting(&self, on: bool) {
+    pub fn set_notice(&self, notice: Notice) {
         // The window's own thread does it, because the pointer lock belongs to that.
         unsafe {
             let hwnd = HWND(self.hwnd_raw as *mut _);
-            let _ = PostMessageW(hwnd, WM_RECONNECTING, WPARAM(on.into()), LPARAM(0));
+            let _ = PostMessageW(hwnd, WM_NOTICE, WPARAM(notice as usize), LPARAM(0));
         }
     }
 
@@ -155,7 +164,7 @@ pub fn run_window_loop(
                 quick_tx,
                 gaming_lock: false,
                 held: HeldInputs::default(),
-                reconnecting: false,
+                notice: Notice::None,
             },
         );
 
@@ -214,9 +223,13 @@ unsafe extern "system" fn wnd_proc(
         }
     }
     match msg {
-        WM_RECONNECTING => {
-            let on = wparam.0 != 0;
-            if on {
+        WM_NOTICE => {
+            let notice = match wparam.0 {
+                n if n == Notice::Unstable as usize => Notice::Unstable,
+                n if n == Notice::Reconnecting as usize => Notice::Reconnecting,
+                _ => Notice::None,
+            };
+            if notice == Notice::Reconnecting {
                 // Gives the mouse back for a click on the notice.
                 if is_locked(key) {
                     toggle_gaming_lock(hwnd, key);
@@ -224,7 +237,7 @@ unsafe extern "system" fn wnd_proc(
                 release(key, HeldInputs::release);
             }
             if let Some(state) = windows_map().lock().unwrap().get_mut(&key) {
-                state.reconnecting = on;
+                state.notice = notice;
             }
             let _ = InvalidateRect(hwnd, None, false);
             return LRESULT(0);
@@ -270,8 +283,19 @@ unsafe extern "system" fn wnd_proc(
                                 DIB_RGB_COLORS,
                                 SRCCOPY,
                             );
-                            if state.reconnecting {
-                                draw_reconnecting(hdc, dst_w, dst_h);
+                            match state.notice {
+                                Notice::None => {}
+                                Notice::Unstable => {
+                                    let half = (dst_w / 2).min(150);
+                                    let rect = RECT { left: dst_w / 2 - half, top: 10, right: dst_w / 2 + half, bottom: 38 };
+                                    draw_notice(hdc, rect, 5, "网络不稳定，正在等待对方回应");
+                                }
+                                Notice::Reconnecting => draw_notice(
+                                    hdc,
+                                    notice_rect(dst_w, dst_h),
+                                    14,
+                                    "网络中断，正在重连…\r\n点击这里或按 Esc 断开连接",
+                                ),
                             }
                         }
                     }
@@ -481,23 +505,23 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
 }
 
 fn is_reconnecting(key: isize) -> bool {
-    windows_map().lock().unwrap().get(&key).is_some_and(|s| s.reconnecting)
+    windows_map().lock().unwrap().get(&key).is_some_and(|s| s.notice == Notice::Reconnecting)
 }
 
+/// Of [`Notice::Reconnecting`].
 fn notice_rect(width: i32, height: i32) -> RECT {
     let (half, top) = ((width / 2 - 8).clamp(1, 190), (height / 2 - 34).max(0));
     RECT { left: width / 2 - half, top, right: width / 2 + half, bottom: top + 68 }
 }
 
-unsafe fn draw_reconnecting(hdc: HDC, width: i32, height: i32) {
-    let mut rect = notice_rect(width, height);
+unsafe fn draw_notice(hdc: HDC, mut rect: RECT, padding: i32, text: &str) {
     let brush = CreateSolidBrush(COLORREF(0x30_24_20));
     FillRect(hdc, &rect, brush);
     let _ = DeleteObject(brush);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, COLORREF(0xFF_FF_FF));
-    rect.top += 14;
-    let mut text: Vec<u16> = "网络中断，正在重连…\r\n点击这里或按 Esc 断开连接".encode_utf16().collect();
+    rect.top += padding;
+    let mut text: Vec<u16> = text.encode_utf16().collect();
     DrawTextW(hdc, &mut text, &mut rect, DT_CENTER | DT_NOPREFIX);
 }
 
@@ -560,7 +584,7 @@ unsafe fn send_btn(hwnd: HWND, button: MouseButton, pressed: bool) {
 fn send_ev(key: isize, event: InputEvent) {
     if let Ok(mut map) = windows_map().lock() {
         if let Some(state) = map.get_mut(&key) {
-            if !state.reconnecting && state.held.update(&event) {
+            if state.notice != Notice::Reconnecting && state.held.update(&event) {
                 let _ = state.input_tx.send(event);
             }
         }

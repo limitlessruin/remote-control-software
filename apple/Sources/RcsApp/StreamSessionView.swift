@@ -110,8 +110,22 @@ struct StreamSessionView: View {
                 VStack { Spacer(); iosQuickKeysBar }.padding(.horizontal, 14).padding(.bottom, 26)
             }
             #endif
+            if client.isUnstable && !client.state.isReconnecting {
+                Label("网络不稳定，正在等待对方回应", systemImage: "wifi.exclamationmark")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.top, 12)
+                    #if os(iOS)
+                    .safeAreaPadding(.top)
+                    #endif
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
             if client.state.isReconnecting { reconnectNotice }
         }
+        .animation(.easeOut(duration: 0.2), value: client.isUnstable)
         .onChange(of: client.state.isReconnecting) { _, lost in
             guard lost else { return }
             showHud = false

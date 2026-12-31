@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Monitor } from "lucide-react";
+import { explain } from "./explain";
 import type { ClientStatus, NativeAction, StreamProfile } from "./types";
 
 export type ConnectPayload = Extract<NativeAction, { type: "connect" }>["payload"];
@@ -33,6 +34,7 @@ export function ConnectDialog({
   onRetry: (payload: ConnectPayload) => void;
 }) {
   const error = attempt.started && !client.connecting ? client.lastError : null;
+  const failure = error ? explain(error, client.errorKind) : null;
   const [seconds, setSeconds] = useState(0);
 
   useEffect(() => {
@@ -60,11 +62,17 @@ export function ConnectDialog({
           {error ? <AlertTriangle size={26} /> : <Monitor size={26} />}
         </span>
         <h3 id="connect-title" className="modal-title">
-          {error ? "连接失败" : "正在连接"}
+          {failure ? failure.title : "正在连接"}
         </h3>
         <p className="connect-target">{attempt.title}</p>
-        {error ? (
-          <p className="connect-error selectable">{error}</p>
+        {failure ? (
+          <>
+            <p className="connect-error">{failure.hint}</p>
+            <details className="connect-details">
+              <summary>技术详情</summary>
+              <code className="selectable">{error}</code>
+            </details>
+          </>
         ) : (
           <div className="connect-progress" role="progressbar" aria-label="连接中" />
         )}

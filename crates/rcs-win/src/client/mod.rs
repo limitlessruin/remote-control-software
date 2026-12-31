@@ -5,7 +5,7 @@ pub mod window;
 use crate::clipboard::ClipboardSync;
 use crate::log_store::LogStore;
 use anyhow::{Context, Result};
-use rcs_net::{ClientEvent, ClientSession, ConnectFailure, FailureKind, ReconnectPolicy};
+use rcs_net::{ClientEvent, ClientSession, ConnectFailure, FailureKind, LinkMonitor, ReconnectPolicy};
 use rcs_protocol::{MediaCodec, StreamProfile};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,15 @@ pub struct ClientLiveStatus {
     pub host_name: String,
     pub route_label: String,
     pub last_error: Option<String>,
+    /// See `FailureKind::code`.
+    pub error_kind: Option<&'static str>,
+}
+
+impl ClientLiveStatus {
+    fn fail(&mut self, failure: ConnectFailure) {
+        self.error_kind = Some(failure.kind.code());
+        self.last_error = Some(failure.message);
+    }
 }
 
 pub struct ClientLauncher {
@@ -65,16 +74,17 @@ impl ClientLauncher {
         if let Ok(mut st) = status.lock() {
             st.connecting = true;
             st.last_error = None;
+            st.error_kind = None;
         }
 
         std::thread::spawn(move || {
             if let Err(err) = run_blocking_session(params, status.clone(), logs.clone()) {
-                let msg = format!("{err:#}");
-                logs.error(format!("远程连接失败: {msg}"));
+                let failure = ConnectFailure::of(&err);
+                logs.error(format!("远程连接失败: {failure}"));
                 if let Ok(mut st) = status.lock() {
                     st.connecting = false;
                     st.connected = false;
-                    st.last_error = Some(msg);
+                    st.fail(failure);
                 }
             }
         });
@@ -194,6 +204,8 @@ pub fn run_blocking_session(
             rt.block_on(async move {
                 let mut frames_in_sec = 0u32;
                 let mut limit = None;
+                let mut link = LinkMonitor::default();
+                let mut silent = false;
                 let mut last_hud = Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_millis(100));
                 let clipboard = ClipboardSync::new();
@@ -205,7 +217,13 @@ pub fn run_blocking_session(
                         break;
                     }
                     tokio::select! {
-                        _ = tick.tick() => {}
+                        _ = tick.tick() => {
+                            let now_silent = link.is_silent(session.packets_received(), Instant::now());
+                            if now_silent != silent {
+                                silent = now_silent;
+                                win_handle.set_notice(if silent { window::Notice::Unstable } else { window::Notice::None });
+                            }
+                        }
                         Some(action) = quick_rx.recv() => {
                             match action {
                                 window::QuickAction::Limit(kbps) => {
@@ -267,7 +285,7 @@ pub fn run_blocking_session(
                                     logs_worker.warn(format!("与 '{host_name}' 断开连接: {lost}"));
                                     session.close();
                                     // Keeps the last picture, and releases what is held.
-                                    win_handle.set_reconnecting(true);
+                                    win_handle.set_notice(window::Notice::Reconnecting);
                                     let policy = ReconnectPolicy::default();
                                     let reconnect = policy.run(lost, || open_session(&params, &client_name));
                                     let result = tokio::select! {
@@ -292,7 +310,7 @@ pub fn run_blocking_session(
                                         Err(failure) => {
                                             logs_worker.error(format!("重连失败: {failure}"));
                                             if let Ok(mut st) = status_worker.lock() {
-                                                st.last_error = Some(failure.message);
+                                                st.fail(failure);
                                             }
                                             win_handle.request_close();
                                             break;
@@ -309,7 +327,8 @@ pub fn run_blocking_session(
                                     if let Ok(mut st) = status_worker.lock() {
                                         st.route_label = route_worker.clone();
                                     }
-                                    win_handle.set_reconnecting(false);
+                                    (link, silent) = (LinkMonitor::default(), false);
+                                    win_handle.set_notice(window::Notice::None);
                                     logs_worker.info(format!("已重新连接到 '{host_name}' [{route_worker}]"));
                                 }
                             }

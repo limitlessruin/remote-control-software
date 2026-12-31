@@ -122,6 +122,7 @@ struct BridgeClientStatus {
     host_name: String,
     route_label: String,
     last_error: Option<String>,
+    error_kind: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -271,7 +272,7 @@ impl RcsApp {
                     ..
                 }
                 | Event::UserEvent(UserEvent::CloseRequested) => {
-                    app.host.stop();
+                    app.host.stop(false);
                     app.config.save();
                     *control_flow = ControlFlow::Exit;
                 }
@@ -375,7 +376,7 @@ impl RcsApp {
             }
             "toggleHost" => {
                 if self.host.is_running() {
-                    self.host.stop();
+                    self.host.stop(true);
                     self.logs.info("已停止本机被控");
                     push_toast(webview, "已停止本机被控");
                 } else {
@@ -724,6 +725,7 @@ impl RcsApp {
                 host_name: client_st.host_name,
                 route_label: client_st.route_label,
                 last_error: client_st.last_error,
+                error_kind: client_st.error_kind,
             },
             permissions: BridgePermissions {
                 required: false,

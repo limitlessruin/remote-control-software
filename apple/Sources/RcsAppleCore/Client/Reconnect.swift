@@ -6,14 +6,14 @@ import RcsFFI
 public struct ConnectionFailure: Equatable {
     public enum Kind: String, CaseIterable {
         case wrongPassword, wrongRelayPassword, hostNotVerified, lockedOut, incompatible, cancelled
-        case offline, hostClosed, interrupted, gaveUp, unknown
+        case offline, hostStopped, hostClosed, interrupted, gaveUp, unknown
 
         /// Whether the same attempt may work a little later.
         public var canRetry: Bool {
             switch self {
             case .offline, .hostClosed, .interrupted: return true
             case .wrongPassword, .wrongRelayPassword, .hostNotVerified, .lockedOut, .incompatible,
-                 .cancelled, .gaveUp, .unknown: return false
+                 .cancelled, .hostStopped, .gaveUp, .unknown: return false
             }
         }
     }
@@ -73,5 +73,26 @@ public struct ReconnectPolicy {
             kind: last.kind == .offline ? .offline : .gaveUp,
             message: "自动重连没有成功：\(last.message)"
         )
+    }
+}
+
+/// Notices that nothing arrives any more, long before QUIC gives the connection up.
+/// `LinkMonitor` in `crates/rcs-net/src/link_monitor.rs` does the same.
+public struct LinkMonitor<Received: Equatable> {
+    /// Something arrives at least every second, because clients ping that often.
+    private let silence: TimeInterval = 3
+    /// After a longer break between checks, nobody knows when something arrived last.
+    private let maxBreak: TimeInterval = 2
+    private var last: (received: Received, since: TimeInterval, checked: TimeInterval)?
+
+    public init() {}
+
+    /// Call this several times a second with something that changes when data arrives. Returns
+    /// whether the connection seems to be interrupted.
+    public mutating func isSilent(_ received: Received, now: TimeInterval) -> Bool {
+        var since = now
+        if let last, last.received == received, now - last.checked < maxBreak { since = last.since }
+        last = (received, since, now)
+        return now - since >= silence
     }
 }

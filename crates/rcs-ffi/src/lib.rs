@@ -688,13 +688,24 @@ pub struct RcsHost {
     rt: HostRuntime,
     media_tx: HostMediaSender,
     local_port: u16,
-    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Takes whether the user stopped it.
+    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
     task: Option<JoinHandle<()>>,
+}
+
+impl RcsHost {
+    fn end(&self, by_user: bool) {
+        if let Ok(mut guard) = self.stop_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(by_user);
+            }
+        }
+    }
 }
 
 impl Drop for RcsHost {
     fn drop(&mut self) {
-        self.stop();
+        self.end(false);
         finish(&self.rt, self.task.take());
     }
 }
@@ -805,11 +816,15 @@ impl RcsHost {
                             None => break,
                         }
                     }
-                    _ = &mut stop_rx => {
+                    by_user = &mut stop_rx => {
                         for input in server.release_held() {
                             callback.on_input(input.into());
                         }
-                        server.shutdown().await;
+                        if by_user == Ok(true) {
+                            server.stop_sharing().await;
+                        } else {
+                            server.shutdown().await;
+                        }
                         break;
                     }
                 }
@@ -881,11 +896,8 @@ impl RcsHost {
     }
 
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.stop_tx.lock() {
-            if let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
-        }
+        // Clients are told not to come back. Those of a host that is only released try to.
+        self.end(true);
     }
 }
 
@@ -952,32 +964,36 @@ mod tests {
     /// The apps stop a session and release it at once.
     #[test]
     fn both_sides_say_goodbye() {
-        let (tx, host_saw) = std::sync::mpsc::channel();
-        let host = RcsHost::start(
-            "127.0.0.1:0".into(), "t".into(), "h".into(), 640, 480, 30, FfiMediaCodec::H264AnnexB, Box::new(Seen(tx)),
-        )
-        .unwrap();
-        let addr = format!("127.0.0.1:{}", host.local_port());
-        let connect = || {
-            let (tx, client_saw) = std::sync::mpsc::channel();
-            let profile = FfiStreamProfile::Office;
-            let seen = Box::new(Seen(tx));
-            let client = RcsClient::connect(addr.clone(), "t".into(), "c".into(), profile, ConnectCancel::new(), seen);
-            (client.unwrap(), client_saw)
-        };
         let soon = Duration::from_secs(3);
-        let (client, _) = connect();
-        assert_eq!(host_saw.recv_timeout(soon).unwrap(), "connected");
-        client.disconnect();
-        drop(client);
-        assert_eq!(host_saw.recv_timeout(soon).unwrap(), "disconnected");
+        for (stop, expected) in [(true, "[hostStopped] "), (false, "[hostClosed] ")] {
+            let (tx, host_saw) = std::sync::mpsc::channel();
+            let host = RcsHost::start(
+                "127.0.0.1:0".into(), "t".into(), "h".into(), 640, 480, 30, FfiMediaCodec::H264AnnexB, Box::new(Seen(tx)),
+            )
+            .unwrap();
+            let addr = format!("127.0.0.1:{}", host.local_port());
+            let connect = || {
+                let (tx, client_saw) = std::sync::mpsc::channel();
+                let profile = FfiStreamProfile::Office;
+                let seen = Box::new(Seen(tx));
+                let client = RcsClient::connect(addr.clone(), "t".into(), "c".into(), profile, ConnectCancel::new(), seen);
+                (client.unwrap(), client_saw)
+            };
+            let (client, _) = connect();
+            assert_eq!(host_saw.recv_timeout(soon).unwrap(), "connected");
+            client.disconnect();
+            drop(client);
+            assert_eq!(host_saw.recv_timeout(soon).unwrap(), "disconnected");
 
-        let (_client, client_saw) = connect();
-        assert_eq!(host_saw.recv_timeout(soon).unwrap(), "connected");
-        host.stop();
-        drop(host);
-        let reason = client_saw.recv_timeout(soon).unwrap();
-        assert!(reason.starts_with("[hostClosed] "), "{reason}");
+            let (_client, client_saw) = connect();
+            assert_eq!(host_saw.recv_timeout(soon).unwrap(), "connected");
+            if stop {
+                host.stop();
+            }
+            drop(host);
+            let reason = client_saw.recv_timeout(soon).unwrap();
+            assert!(reason.starts_with(expected), "{reason}");
+        }
     }
 
     struct HoldsHost(Mutex<Option<Arc<RcsHost>>>, std::sync::mpsc::Sender<bool>);
@@ -1010,7 +1026,7 @@ mod tests {
         drop(holder);
         let stop = host.stop_tx.lock().unwrap().take().unwrap();
         drop(host);
-        stop.send(()).unwrap();
+        stop.send(false).unwrap();
         assert!(freed.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 }

@@ -167,6 +167,9 @@ public final class RcsClientController: ObservableObject {
     private var reconnectTimer: Task<Void, Never>?
     private var peerQuery = 0
     @Published public private(set) var metrics = ClientHudMetrics()
+    /// Nothing has arrived for some seconds. Everything still works, and it often passes.
+    @Published public private(set) var isUnstable = false
+    private var link = LinkMonitor<[UInt64]>()
     @Published public private(set) var onlinePeers: [FfiPeerInfo] = []
     @Published public private(set) var isRefreshingPeers: Bool = false
     @Published public private(set) var peerDiscoveryError: String?
@@ -603,6 +606,8 @@ public final class RcsClientController: ObservableObject {
         callbackBridge = nil
         lastSyncedClipboardText = nil
         metrics = ClientHudMetrics()
+        link = LinkMonitor()
+        isUnstable = false
     }
 
     public func sendInput(_ event: FfiInputEvent) {
@@ -768,6 +773,11 @@ public final class RcsClientController: ObservableObject {
         fpsLock.unlock()
 
         var next = ClientHudMetrics()
+        // Each answer to a ping changes the round-trip time.
+        let received = [s.rttUs, s.videoFramesReceived, s.videoFramesDropped, s.audioFramesReceived]
+        let silent = link.isSilent(received, now: ProcessInfo.processInfo.systemUptime)
+        if silent != isUnstable { isUnstable = silent }
+
         next.fps = Double(frames) / elapsed
         next.rttMs = Double(s.rttUs) / 1000.0
         next.videoFramesReceived = s.videoFramesReceived

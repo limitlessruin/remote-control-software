@@ -38,7 +38,8 @@ pub struct HostStatus {
 pub struct HostController {
     running: Arc<AtomicBool>,
     status: Arc<Mutex<HostStatus>>,
-    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Takes whether the user stopped sharing.
+    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
 }
 
 impl HostController {
@@ -129,11 +130,12 @@ impl HostController {
         Ok(())
     }
 
-    pub fn stop(&self) {
+    /// `by_user` tells the clients not to come back. Without it, they take this for a restart.
+    pub fn stop(&self, by_user: bool) {
         self.running.store(false, Ordering::Release);
         if let Ok(mut guard) = self.stop_tx.lock() {
             if let Some(tx) = guard.take() {
-                let _ = tx.send(());
+                let _ = tx.send(by_user);
             }
         }
     }
@@ -163,7 +165,7 @@ async fn run_host_async(
     params: HostStartParams,
     running: Arc<AtomicBool>,
     status: Arc<Mutex<HostStatus>>,
-    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<bool>,
     logs: LogStore,
 ) -> Result<()> {
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Host".into());
@@ -334,6 +336,7 @@ async fn run_host_async(
     let mut clipboard_tick = tokio::time::interval(Duration::from_millis(250));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut stopped_by_user = false;
     loop {
         tokio::select! {
             _ = clipboard_tick.tick() => {
@@ -393,7 +396,8 @@ async fn run_host_async(
                     None => break,
                 }
             }
-            _ = &mut stop_rx => {
+            by_user = &mut stop_rx => {
+                stopped_by_user = by_user == Ok(true);
                 break;
             }
         }
@@ -403,7 +407,11 @@ async fn run_host_async(
     for event in server.release_held() {
         input::inject_input(&event, *bounds.lock().unwrap());
     }
-    server.shutdown().await;
+    if stopped_by_user {
+        server.stop_sharing().await;
+    } else {
+        server.shutdown().await;
+    }
     let _ = video_thread.join();
     if let Some(h) = audio_thread {
         let _ = h.join();

@@ -12,6 +12,8 @@ pub(crate) const CLOSE_BAD_LOGIN: u32 = 5;
 /// The client keeps the connection open but no longer reads what the host sends.
 pub(crate) const CLOSE_STALLED: u32 = 6;
 pub(crate) const CLOSE_VERSION: u32 = 7;
+/// The user of the host no longer shares it.
+pub(crate) const CLOSE_HOST_STOPPED: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -26,7 +28,9 @@ pub enum FailureKind {
     Cancelled,
     /// The relay does not know the device at the moment.
     Offline,
-    /// The host ended it, which it also does when it restarts.
+    /// The user of the host stopped sharing it. Older hosts report `HostClosed` instead.
+    HostStopped,
+    /// The host ended it, for example because it restarts.
     HostClosed,
     /// The network failed, or somebody did not answer in time.
     Interrupted,
@@ -36,7 +40,7 @@ pub enum FailureKind {
 }
 
 impl FailureKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::WrongPassword,
         Self::WrongRelayPassword,
         Self::HostNotVerified,
@@ -44,6 +48,7 @@ impl FailureKind {
         Self::Incompatible,
         Self::Cancelled,
         Self::Offline,
+        Self::HostStopped,
         Self::HostClosed,
         Self::Interrupted,
         Self::GaveUp,
@@ -65,6 +70,7 @@ impl FailureKind {
             Self::Incompatible => "incompatible",
             Self::Cancelled => "cancelled",
             Self::Offline => "offline",
+            Self::HostStopped => "hostStopped",
             Self::HostClosed => "hostClosed",
             Self::Interrupted => "interrupted",
             Self::GaveUp => "gaveUp",
@@ -80,6 +86,7 @@ impl FailureKind {
                 Ok(CLOSE_LOCKED) => Self::LockedOut,
                 Ok(CLOSE_LOGIN_TIMEOUT | CLOSE_STALLED) => Self::Interrupted,
                 Ok(CLOSE_BAD_LOGIN | CLOSE_VERSION) => Self::Incompatible,
+                Ok(CLOSE_HOST_STOPPED) => Self::HostStopped,
                 _ => Self::Unknown,
             },
             ConnectionError::LocallyClosed => Self::Cancelled,
@@ -170,6 +177,7 @@ mod tests {
             (closed(CLOSE_BAD_LOGIN), Incompatible),
             (closed(CLOSE_STALLED), Interrupted),
             (closed(CLOSE_VERSION), Incompatible),
+            (closed(CLOSE_HOST_STOPPED), HostStopped),
             (closed(99), Unknown),
             (ConnectionError::TimedOut.into(), Interrupted),
             (ConnectionError::Reset.into(), Interrupted),

@@ -112,7 +112,7 @@ fn main() -> anyhow::Result<()> {
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
-        controller.stop();
+        controller.stop(false);
         return Ok(());
     }
 

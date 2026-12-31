@@ -1,7 +1,7 @@
 use crate::auth::Password;
 use crate::failure::{
-    ConnectFailure, FailureKind, CLOSE_BAD_LOGIN, CLOSE_LOCKED, CLOSE_LOGIN_TIMEOUT, CLOSE_STALLED, CLOSE_UNAUTHORIZED,
-    CLOSE_VERSION,
+    ConnectFailure, FailureKind, CLOSE_BAD_LOGIN, CLOSE_HOST_STOPPED, CLOSE_LOCKED, CLOSE_LOGIN_TIMEOUT, CLOSE_NORMAL,
+    CLOSE_STALLED, CLOSE_UNAUTHORIZED, CLOSE_VERSION,
 };
 use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
@@ -564,19 +564,35 @@ impl HostServer {
         self.held.release_all()
     }
 
+    /// Clients take this for a restart and try to come back. See [`Self::stop_sharing`].
     pub fn close(&self) {
+        self.close_with(CLOSE_NORMAL, "host shutdown");
+    }
+
+    fn close_with(&self, code: u32, reason: &str) {
         if let Ok(mut guard) = self.relay_stop_tx.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(());
             }
         }
-        self.endpoint.close(0u32.into(), b"host shutdown");
+        self.endpoint.close(code.into(), reason.as_bytes());
     }
 
     /// Like [`Self::close`], and waits until the clients have been told. Use it before the runtime
     /// ends, because they would otherwise only notice after 15 seconds.
     pub async fn shutdown(&self) {
         self.close();
+        self.say_goodbye().await;
+    }
+
+    /// Like [`Self::shutdown`], and tells the clients that the user ended it, so they do not try to
+    /// come back.
+    pub async fn stop_sharing(&self) {
+        self.close_with(CLOSE_HOST_STOPPED, "host stopped sharing");
+        self.say_goodbye().await;
+    }
+
+    async fn say_goodbye(&self) {
         let _ = tokio::time::timeout(GOODBYE, self.endpoint.wait_idle()).await;
     }
 }
@@ -1412,6 +1428,11 @@ impl ClientSession {
 
     pub async fn next_event(&mut self) -> Option<ClientEvent> {
         self.events_rx.recv().await
+    }
+
+    /// Counts everything the network delivers, for a [`crate::LinkMonitor`].
+    pub fn packets_received(&self) -> u64 {
+        self.conn.stats().udp_rx.datagrams
     }
 
     pub fn stats(&self) -> ClientStats {
@@ -2411,6 +2432,80 @@ mod tests {
         let mut session = session.unwrap();
         host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, b"after").await;
         assert_eq!(next_video(&mut session).await.unwrap(), "after");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn clients_do_not_return_to_a_host_that_stopped_sharing() {
+        for (stopped, kind, tries) in [(true, FailureKind::HostStopped, false), (false, FailureKind::HostClosed, true)] {
+            let host = test_host("127.0.0.1:0", "private");
+            let mut session = connect(host.local_addr().unwrap(), "private").await.unwrap();
+            if stopped {
+                host.stop_sharing().await;
+            } else {
+                host.shutdown().await;
+            }
+            let lost = next_video(&mut session).await.unwrap_err();
+            assert_eq!(lost.kind, kind, "{lost}");
+            let tried = std::cell::Cell::new(false);
+            let connect = || async {
+                tried.set(true);
+                Ok(())
+            };
+            assert_eq!(QUICK.run(lost, connect).await.is_ok(), tries);
+            assert_eq!(tried.get(), tries);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_network_shows_before_the_connection_ends() {
+        let host = test_host("127.0.0.1:0", "private");
+        let (near, far) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        far.connect(host.local_addr().unwrap()).await.unwrap();
+        let addr = near.local_addr().unwrap();
+        let broken = Arc::new(AtomicBool::new(false));
+        let is_broken = broken.clone();
+        tokio::spawn(async move {
+            let (mut up, mut down) = ([0; 2048], [0; 2048]);
+            let mut client = None;
+            loop {
+                let (to_host, len) = tokio::select! {
+                    Ok((len, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        (true, len)
+                    }
+                    Ok(len) = far.recv(&mut down) => (false, len),
+                };
+                if is_broken.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if to_host {
+                    let _ = far.send(&up[..len]).await;
+                } else if let Some(client) = client {
+                    let _ = near.send_to(&down[..len], client).await;
+                }
+            }
+        });
+        let session = connect(addr, "private").await.unwrap();
+        broken.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The packets are real, and the clock is not.
+        let mut link = crate::LinkMonitor::default();
+        let start = Instant::now();
+        let second = |n| start + Duration::from_secs(n);
+        let silent: Vec<_> = (0..5).map(|n| link.is_silent(session.packets_received(), second(n))).collect();
+        assert_eq!(silent, [false, false, false, true, true]);
+
+        broken.store(false, Ordering::Relaxed);
+        let before = session.packets_received();
+        let back = async {
+            while session.packets_received() == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), back).await.expect("nothing arrives");
+        assert!(!link.is_silent(session.packets_received(), second(5)));
+        session.close();
         host.close();
     }
 

@@ -26,6 +26,7 @@ import { DEFAULT_STATE, sendNativeAction } from "./bridge";
 import { Licenses } from "./Licenses";
 import { Wallpaper, paletteFor } from "./Wallpaper";
 import { DeviceBrowser } from "./DeviceBrowser";
+import { explain } from "./explain";
 import { ConnectDialog, type Attempt, type ConnectPayload } from "./ConnectDialog";
 import { DeviceTools, toolTabs, type ToolTab } from "./DeviceTools";
 import type {
@@ -491,13 +492,17 @@ export function App() {
     showToast("正在同步公网在线设备...");
   };
 
-  const renderConnectionError = () =>
-    state.client.lastError && (
-      <div className="status-banner error">
+  const renderConnectionError = () => {
+    const { lastError, errorKind } = state.client;
+    if (!lastError) return null;
+    const { title, hint } = explain(lastError, errorKind);
+    return (
+      <div className="status-banner error" role="alert" title={lastError}>
         <AlertTriangle size={14} />
-        <span>连接失败: {state.client.lastError}</span>
+        <span><strong>{title}</strong>　{hint}</span>
       </div>
     );
+  };
 
   const renderDeviceDetail = (dev: UnifiedDevice) => {
     const connecting = state.client.connecting;
@@ -678,9 +683,9 @@ export function App() {
         </div>
 
         {state.discoveryError && (
-          <div className="warn-box">
+          <div className="warn-box" title={state.discoveryError}>
             <AlertTriangle size={14} />
-            <span>同步公网在线设备失败: {state.discoveryError}</span>
+            <span>连不上中继服务器，暂时无法确认设备是否在线。请检查网络，以及设置里的中继地址。</span>
           </div>
         )}
         {renderConnectionError()}

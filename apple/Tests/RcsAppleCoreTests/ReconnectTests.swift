@@ -154,6 +154,31 @@ final class ReconnectTests: XCTestCase {
         XCTAssertEqual(link.attempts, 1)
     }
 
+    func testAHostThatStoppedSharingIsLeftAlone() async throws {
+        for (reason, returns) in [("[hostStopped] x", false), ("[hostClosed] x", true)] {
+            let (host, link, client) = try await session()
+            defer { host.stop() }
+            link.end(reason)
+            try await wait { client.state.session == nil || link.attempts == 2 }
+            XCTAssertEqual(client.state.session != nil, returns, reason)
+            XCTAssertEqual(link.attempts, returns ? 2 : 1, reason)
+            client.disconnect()
+        }
+    }
+
+    func testSilenceShowsAfterThreeSecondsAndEndsAtOnce() {
+        var link = LinkMonitor<Int>()
+        // A ping a second is enough. The last change is at 9 s.
+        for tick in 0..<100 { XCTAssertFalse(link.isSilent(tick / 10, now: Double(tick) / 10)) }
+        for tick in 100..<200 {
+            XCTAssertEqual(link.isSilent(9, now: Double(tick) / 10), tick >= 120, "\(tick)")
+        }
+        XCTAssertFalse(link.isSilent(10, now: 20))
+        // The app was suspended.
+        XCTAssertFalse(link.isSilent(10, now: 80))
+        XCTAssertFalse(link.isSilent(10, now: 81))
+    }
+
     func testCancellingStopsTheAttempts() async throws {
         let (host, link, client) = try await session()
         defer { host.stop() }
@@ -203,7 +228,7 @@ final class ReconnectTests: XCTestCase {
 
         try await connect("private")
         guard case .connected = client.state else { return XCTFail("\(client.state)") }
-        host?.stop()
+        // Released without stopping it, as when the app restarts.
         host = nil
         try await wait { client.state.isReconnecting }
         for _ in 0..<100 where host == nil {
@@ -216,6 +241,11 @@ final class ReconnectTests: XCTestCase {
         guard case .connected = client.state else { return XCTFail("\(client.state)") }
         restarted.pushVideoFrame(codec: .h264AnnexB, isKeyframe: true, timestampUs: 1, data: Data([0, 0, 0, 1, 0x65]))
         try await wait { client.metrics.videoFramesReceived > 0 }
-        client.disconnect()
+
+        // The user of the host ends it, so there is nothing to come back to.
+        restarted.stop()
+        try await wait { if case .failed = client.state { return true } else { return false } }
+        guard case let .failed(ended) = client.state else { return }
+        XCTAssertEqual(ended.kind, .hostStopped)
     }
 }

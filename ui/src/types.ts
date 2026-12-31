@@ -61,7 +61,7 @@ export interface ClientStatus {
   hostName: string;
   routeLabel: string;
   lastError?: string | null;
-  /** lastError 的分类，见 crates/rcs-net/src/failure.rs；只有 Apple 端会上报 */
+  /** lastError 的分类，见 explain.ts */
   errorKind?: string | null;
 }
 
