@@ -10,7 +10,8 @@ use crate::relay_client::{
 };
 use crate::relay_socket::{canonical, make_client_socket, make_host_socket, RcsUdpSocket};
 use crate::tools;
-use crate::tls::{make_client_config, make_server_config};
+use crate::tls::{make_client_config, make_server_config, trust};
+use crate::waiting::{Entry, Place, WaitingRoom};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
@@ -18,6 +19,7 @@ use rcs_protocol::{
     ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
     StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
 };
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,11 +29,17 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
+/// Enough for every first message. Later ones may be long clipboard texts.
+const MAX_LOGIN_BYTES: usize = 16 * 1024;
 const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 /// How often a client reports the arrival of media packets.
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
 /// Closes connections from a source that sent too many wrong passwords.
 const CLOSE_LOCKED: u32 = 3;
+const CLOSE_LOGIN_TIMEOUT: u32 = 4;
+const CLOSE_BAD_LOGIN: u32 = 5;
+/// The client keeps the connection open but no longer reads what the host sends.
+const CLOSE_STALLED: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -132,10 +140,14 @@ pub async fn read_control(recv: &mut RecvStream) -> Result<ControlMessage> {
 }
 
 async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
+    read_frame_up_to(recv, MAX_CONTROL_MSG_BYTES).await
+}
+
+async fn read_frame_up_to(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_CONTROL_MSG_BYTES {
+    if len == 0 || len > max {
         return Err(anyhow!("invalid control frame length: {len}"));
     }
     let mut buf = vec![0u8; len];
@@ -191,11 +203,65 @@ fn requested_limit(kbps: u32) -> u32 {
 struct ActiveClient {
     requested_kbps: u32,
     conn: Connection,
-    control_tx: Arc<Mutex<SendStream>>,
+    control: Arc<ControlStream>,
     /// Set if the client reports arrivals. Other clients get media at a fixed bitrate.
     link: Option<MediaLink>,
     /// Gets Opus instead of PCM.
     opus: bool,
+}
+
+/// The control stream to one client, which several tasks write to.
+struct ControlStream {
+    conn: Connection,
+    /// Held for a whole message, so messages never mix.
+    stream: Mutex<SendStream>,
+    /// The next text to send. A newer one replaces it, because only the latest is of use.
+    clipboard: std::sync::Mutex<Option<Bytes>>,
+    /// Ends the connection after this long without progress.
+    stall: Duration,
+}
+
+impl ControlStream {
+    async fn send(&self, message: &ControlMessage) -> Result<()> {
+        let message = message.to_bytes()?;
+        let mut stream = self.stream.lock().await;
+        self.write(&mut stream, &message).await
+    }
+
+    /// Must not be cancelled, or later messages would continue inside this one. After a timeout,
+    /// the connection is closed before anybody else gets the stream.
+    async fn write(&self, stream: &mut SendStream, message: &[u8]) -> Result<()> {
+        let len = (message.len() as u32).to_be_bytes();
+        for mut rest in [&len[..], message] {
+            while !rest.is_empty() {
+                // Limits the time without progress, not the total, which may be long on slow links.
+                let Ok(written) = tokio::time::timeout(self.stall, stream.write(rest)).await else {
+                    self.conn.close(CLOSE_STALLED.into(), b"client stopped reading");
+                    return Err(anyhow!("client stopped reading"));
+                };
+                rest = &rest[written?..];
+            }
+        }
+        Ok(())
+    }
+
+    /// Does not wait. At most one text waits behind the one being sent.
+    fn send_clipboard(self: &Arc<Self>, message: Bytes) {
+        let waiting = self.clipboard.lock().unwrap().replace(message);
+        if waiting.is_some() {
+            return;
+        }
+        let control = self.clone();
+        tokio::spawn(async move {
+            let mut stream = control.stream.lock().await;
+            let message = control.clipboard.lock().unwrap().take();
+            if let Some(message) = message {
+                if let Err(err) = control.write(&mut stream, &message).await {
+                    debug!("clipboard not sent to {}: {err:#}", control.conn.remote_address());
+                }
+            }
+        });
+    }
 }
 
 /// Audio waiting to be encoded: codec, timestamp and data.
@@ -334,11 +400,15 @@ impl HostMediaSender {
         let _ = self.audio_tx.try_send((codec, timestamp_us, data));
     }
 
+    /// Hands the text to every client's own sender, so none waits for another.
     pub async fn broadcast_clipboard(&self, text: String) {
-        let clients = self.clients.read().await;
-        for client in clients.iter() {
-            let mut tx = client.control_tx.lock().await;
-            let _ = write_control(&mut tx, &ControlMessage::ClipboardText(text.clone())).await;
+        let message = match ControlMessage::ClipboardText(text).to_bytes() {
+            // Clients drop the connection when a message is longer.
+            Ok(message) if message.len() <= MAX_CONTROL_MSG_BYTES => Bytes::from(message),
+            _ => return warn!("clipboard text is too long to send"),
+        };
+        for client in self.clients.read().await.iter() {
+            client.control.send_clipboard(message.clone());
         }
     }
 
@@ -363,10 +433,10 @@ pub struct HostServer {
 
 impl HostServer {
     pub fn bind(config: HostServerConfig) -> Result<Self> {
-        Self::bind_with(config, Limiter::default())
+        Self::bind_with(config, Limits::default())
     }
 
-    fn bind_with(config: HostServerConfig, limiter: Limiter) -> Result<Self> {
+    fn bind_with(config: HostServerConfig, limits: Limits) -> Result<Self> {
         let server_config = make_server_config()?;
         let password = Password::new(&config.token);
         // IPv6 may make the port reachable from the whole internet.
@@ -430,12 +500,25 @@ impl HostServer {
         };
         let max_video_kbps = media_sender.max_video_kbps.clone();
 
-        let gate = Arc::new(Gate { password, limiter, socket: udp_sock });
+        let gate = Arc::new(Gate { password, limits, socket: udp_sock });
         let accept_endpoint = endpoint.clone();
         let local_addr = udp_local;
         tokio::spawn(async move {
             info!("QUIC host listening on {}", config.bind_addr);
             while let Some(incoming) = accept_endpoint.accept().await {
+                let source = gate.socket.source_ip(incoming.remote_address());
+                let place = match gate.limits.waiting.enter(source, incoming.remote_address_validated()) {
+                    Entry::Enter(place) => place,
+                    Entry::ProveAddress => {
+                        let _ = incoming.retry();
+                        continue;
+                    }
+                    Entry::Full => {
+                        debug!("too many connections without login, refused {source}");
+                        incoming.refuse();
+                        continue;
+                    }
+                };
                 let cfg = config.clone();
                 let gate = gate.clone();
                 let clients_ref = clients.clone();
@@ -443,7 +526,7 @@ impl HostServer {
                 let max_kbps = max_video_kbps.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        handle_incoming(incoming, cfg, gate, clients_ref, ev_tx, max_kbps).await
+                        handle_incoming(incoming, place, cfg, gate, clients_ref, ev_tx, max_kbps).await
                     {
                         warn!("client session ended with error: {err:#}");
                     }
@@ -485,8 +568,28 @@ impl HostServer {
 /// What every way into the host has to pass.
 struct Gate {
     password: Password,
-    limiter: Limiter,
+    limits: Limits,
     socket: Arc<RcsUdpSocket>,
+}
+
+struct Limits {
+    limiter: Limiter,
+    waiting: WaitingRoom,
+    /// From the first packet of a connection until its password has been accepted.
+    login: Duration,
+    /// How long a client may leave the control stream unread.
+    stall: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            limiter: Limiter::default(),
+            waiting: WaitingRoom::default(),
+            login: Duration::from_secs(10),
+            stall: Duration::from_secs(30),
+        }
+    }
 }
 
 impl Gate {
@@ -496,7 +599,7 @@ impl Gate {
             return Err(Refusal::WrongPassword);
         }
         let source = self.socket.source_ip(conn.remote_address());
-        self.limiter.attempt(source, || self.password.accepts_client(conn, proof))
+        self.limits.limiter.attempt(source, || self.password.accepts_client(conn, proof))
     }
 }
 
@@ -514,30 +617,35 @@ async fn finish_answer(send: &mut SendStream) -> Result<()> {
     Ok(())
 }
 
-async fn handle_incoming(
-    incoming: quinn::Incoming,
-    config: HostServerConfig,
-    gate: Arc<Gate>,
-    clients: Arc<RwLock<Vec<ActiveClient>>>,
-    events_tx: mpsc::Sender<HostEvent>,
-    max_video_kbps: Arc<AtomicU32>,
-) -> Result<()> {
+/// A client that proved the password.
+enum Login {
+    Session { hello: Hello, features: u32, send: SendStream, recv: RecvStream },
+    Tools,
+}
+
+/// Reads the first message and answers it. Returns `None` if there is nothing more to do.
+async fn login(conn: &Connection, config: &HostServerConfig, gate: &Gate) -> Result<Option<Login>> {
     let password = &gate.password;
-    let conn = incoming.await.context("accept QUIC connection")?;
     let peer_addr = canonical(conn.remote_address());
     let (mut send, mut recv) = conn.accept_bi().await.context("accept control stream")?;
-
-    let first = read_frame(&mut recv).await.context("read Hello")?;
+    let first = match read_frame_up_to(&mut recv, MAX_LOGIN_BYTES).await {
+        Ok(first) => first,
+        Err(err) => {
+            conn.close(CLOSE_BAD_LOGIN.into(), b"invalid first message");
+            return Err(err.context("read Hello"));
+        }
+    };
     let (first, features) = ControlMessage::from_bytes_with_features(&first)?;
     let hello = match first {
         // From versions whose tools needed an SSH server.
         ControlMessage::OpenSsh { .. } => {
             let answer = Err("两端 RCS 版本不一致，请更新本机的 RCS".into());
             write_control(&mut send, &ControlMessage::SshReady(answer)).await?;
-            return finish_answer(&mut send).await;
+            finish_answer(&mut send).await?;
+            return Ok(None);
         }
         ControlMessage::OpenTools { protocol_version, token } => {
-            match gate.admit(&conn, protocol_version, &token) {
+            match gate.admit(conn, protocol_version, &token) {
                 Ok(()) => {}
                 Err(Refusal::WrongPassword) => {
                     conn.close(1u32.into(), b"unauthorized");
@@ -555,15 +663,13 @@ async fn handle_incoming(
             let refusal = tools::refusal(password);
             let answer = refusal.map_or(Ok(()), |reason| Err(reason.into()));
             write_control(&mut send, &ControlMessage::ToolsReady(answer)).await?;
-            write_message(&mut send, &password.host_proof(&conn)?).await?;
+            write_message(&mut send, &password.host_proof(conn)?).await?;
             if refusal.is_some() {
                 finish_answer(&mut send).await?;
-            } else {
-                send.finish()?;
-                info!("Device tools opened by {peer_addr}");
-                tools::serve(&conn).await;
+                return Ok(None);
             }
-            return Ok(());
+            send.finish()?;
+            return Ok(Some(Login::Tools));
         }
         ControlMessage::Hello(h) => h,
         other => {
@@ -571,7 +677,7 @@ async fn handle_incoming(
         }
     };
 
-    if let Err(refusal) = gate.admit(&conn, hello.protocol_version, &hello.token) {
+    if let Err(refusal) = gate.admit(conn, hello.protocol_version, &hello.token) {
         let locked = match refusal {
             Refusal::WrongPassword => None,
             Refusal::Locked(wait) => Some(locked_message(wait)),
@@ -600,7 +706,7 @@ async fn handle_incoming(
     let ack = HelloAck {
         accepted: true,
         // Older clients only read this when they were rejected.
-        reason: password.host_proof(&conn)?,
+        reason: password.host_proof(conn)?,
         host_name: config.host_name.clone(),
         width: config.width,
         height: config.height,
@@ -613,8 +719,47 @@ async fn handle_incoming(
     write_frame(&mut send, &reply)
         .await
         .context("send HelloAck")?;
+    Ok(Some(Login::Session { hello, features, send, recv }))
+}
 
-    let control_tx = Arc::new(Mutex::new(send));
+async fn handle_incoming(
+    incoming: quinn::Incoming,
+    place: Place,
+    config: HostServerConfig,
+    gate: Arc<Gate>,
+    clients: Arc<RwLock<Vec<ActiveClient>>>,
+    events_tx: mpsc::Sender<HostEvent>,
+    max_video_kbps: Arc<AtomicU32>,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + gate.limits.login;
+    let conn = tokio::time::timeout_at(deadline, incoming.into_future())
+        .await
+        .context("QUIC handshake timed out")?
+        .context("accept QUIC connection")?;
+    let peer_addr = canonical(conn.remote_address());
+    let Ok(login) = tokio::time::timeout_at(deadline, login(&conn, &config, &gate)).await else {
+        conn.close(CLOSE_LOGIN_TIMEOUT.into(), b"login timed out");
+        return Err(anyhow!("{peer_addr} did not log in in time"));
+    };
+    let Some(login) = login? else { return Ok(()) };
+    drop(place);
+    trust(&conn);
+    let (hello, features, send, mut recv) = match login {
+        Login::Tools => {
+            info!("Device tools opened by {peer_addr}");
+            tools::serve(&conn).await;
+            return Ok(());
+        }
+        Login::Session { hello, features, send, recv } => (hello, features, send, recv),
+    };
+
+    let opus = features & FEATURE_OPUS_AUDIO != 0;
+    let control = Arc::new(ControlStream {
+        conn: conn.clone(),
+        stream: Mutex::new(send),
+        clipboard: std::sync::Mutex::new(None),
+        stall: gate.limits.stall,
+    });
     let conn_id = conn.stable_id();
     let adaptive = features & FEATURE_MEDIA_FEEDBACK != 0 && max_video_kbps.load(Ordering::Relaxed) > 0;
     let link = adaptive.then(|| {
@@ -626,7 +771,7 @@ async fn handle_incoming(
     clients.write().await.push(ActiveClient {
         requested_kbps: requested_limit(hello.preferred_bitrate_kbps),
         conn: conn.clone(),
-        control_tx: control_tx.clone(),
+        control: control.clone(),
         link,
         opus,
     });
@@ -661,8 +806,7 @@ async fn handle_incoming(
                     client_time_us,
                     server_time_us: now_micros(),
                 };
-                let mut tx = control_tx.lock().await;
-                if write_control(&mut tx, &pong).await.is_err() {
+                if control.send(&pong).await.is_err() {
                     break;
                 }
             }
@@ -1654,10 +1798,10 @@ mod tests {
     }
 
     fn test_host(bind: &str, password: &str) -> HostServer {
-        limited_host(bind, password, Limiter::default())
+        limited_host(bind, password, Limits::default())
     }
 
-    fn limited_host(bind: &str, password: &str, limiter: Limiter) -> HostServer {
+    fn limited_host(bind: &str, password: &str, limits: Limits) -> HostServer {
         let config = HostServerConfig {
             bind_addr: bind.parse().unwrap(),
             token: password.into(),
@@ -1672,7 +1816,7 @@ mod tests {
             device_id: None,
             platform: None,
         };
-        HostServer::bind_with(config, limiter).unwrap()
+        HostServer::bind_with(config, limits).unwrap()
     }
 
     async fn open_tools(addr: SocketAddr, password: &str) -> Result<tools::ToolClient> {
@@ -1693,7 +1837,11 @@ mod tests {
     #[tokio::test]
     async fn guessing_locks_sessions_and_tools_together() {
         let (time, clock) = crate::limiter::test_clock();
-        let host = limited_host("127.0.0.1:0", "private", Limiter::new(Default::default(), clock));
+        let host = limited_host(
+            "127.0.0.1:0",
+            "private",
+            Limits { limiter: Limiter::new(Default::default(), clock), ..Limits::default() },
+        );
         let v4 = host.local_addr().unwrap();
         let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
         let mut before = connect(v4, "private").await.unwrap();
@@ -1771,6 +1919,231 @@ mod tests {
             conn.closed().await;
         }
         connect(addr, "private").await.unwrap().close();
+        host.close();
+    }
+
+    /// Connects without sending anything.
+    async fn silent(addr: SocketAddr) -> Result<(Endpoint, Connection)> {
+        let bind = if addr.is_ipv4() { "127.0.0.1:0" } else { "[::1]:0" };
+        let mut endpoint = Endpoint::client(bind.parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(make_client_config().unwrap());
+        let conn = endpoint.connect(addr, "rcs.local").unwrap().await?;
+        Ok((endpoint, conn))
+    }
+
+    /// Logs in, and leaves reading and writing to the test.
+    async fn raw_session(addr: SocketAddr) -> (Endpoint, Connection, SendStream, RecvStream) {
+        let (endpoint, conn) = silent(addr).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = ControlMessage::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: Password::new("private").client_proof(&conn).unwrap(),
+            client_name: "raw".into(),
+            profile: StreamProfile::Office,
+            want_audio: false,
+            preferred_fps: 60,
+            preferred_bitrate_kbps: 0,
+            preferred_codec: MediaCodec::H264AnnexB,
+        });
+        write_control(&mut send, &hello).await.unwrap();
+        assert!(matches!(read_control(&mut recv).await.unwrap(), ControlMessage::HelloAck(ack) if ack.accepted));
+        (endpoint, conn, send, recv)
+    }
+
+    /// The code the host closes the connection with.
+    async fn close_code(conn: &Connection) -> u64 {
+        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await.expect("still open");
+        let ConnectionError::ApplicationClosed(close) = reason else { panic!("{reason:?}") };
+        close.error_code.into_inner()
+    }
+
+    #[tokio::test]
+    async fn who_does_not_log_in_is_disconnected() {
+        let limits = Limits { login: Duration::from_secs(1), ..Limits::default() };
+        let host = limited_host("127.0.0.1:0", "private", limits);
+        let addr = host.local_addr().unwrap();
+        let mut session = connect(addr, "private").await.unwrap();
+        let start = Instant::now();
+        let ((_a, quiet), (_b, unfinished)) = tokio::try_join!(silent(addr), silent(addr)).unwrap();
+        // Announces more than it sends.
+        let (mut send, _recv) = unfinished.open_bi().await.unwrap();
+        send.write_all(&[0, 0, 1, 0, 7]).await.unwrap();
+        for conn in [quiet, unfinished] {
+            assert_eq!(close_code(&conn).await, CLOSE_LOGIN_TIMEOUT.into());
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        // Sessions stay open for longer than that.
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9]).await;
+        let event = tokio::time::timeout(Duration::from_secs(3), session.next_event()).await.unwrap();
+        assert!(matches!(event, Some(ClientEvent::VideoFrame(_))), "{event:?}");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn only_the_first_message_has_to_be_short() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let (_endpoint, conn) = silent(addr).await.unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let start = Instant::now();
+        // The length alone is enough.
+        send.write_all(&(MAX_LOGIN_BYTES as u32 + 1).to_be_bytes()).await.unwrap();
+        assert_eq!(close_code(&conn).await, CLOSE_BAD_LOGIN.into());
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let session = connect(addr, "private").await.unwrap();
+        let text = "长".repeat(1_000_000);
+        session.send_clipboard(text.clone()).await.unwrap();
+        let received = async {
+            loop {
+                if let Some(HostEvent::ClipboardText(text)) = host.next_event().await {
+                    break text;
+                }
+            }
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(5), received).await.unwrap() == text);
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn waiting_connections_do_not_shut_others_out() {
+        let limits = Limits { waiting: WaitingRoom::new(6, 4), ..Limits::default() };
+        let host = limited_host("127.0.0.1:0", "private", limits);
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        let mut session = connect(v4, "private").await.unwrap();
+        // Half of them have to prove their address first.
+        let mut waiting = Vec::new();
+        for _ in 0..4 {
+            waiting.push(silent(v4).await.unwrap());
+        }
+        let refused = |result: Result<ClientSession>| {
+            let err = format!("{:#}", result.err().expect("got in"));
+            assert!(err.contains("refused"), "{err}");
+        };
+        refused(connect(v4, "private").await);
+        // Neither other sources nor sessions are affected, and a login frees its place.
+        let mut others = Vec::new();
+        for _ in 0..4 {
+            others.push(connect(v6, "private").await.unwrap());
+        }
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9]).await;
+        let event = tokio::time::timeout(Duration::from_secs(3), session.next_event()).await.unwrap();
+        assert!(matches!(event, Some(ClientEvent::VideoFrame(_))), "{event:?}");
+        for _ in 0..2 {
+            waiting.push(silent(v6).await.unwrap());
+        }
+        refused(connect(v6, "private").await);
+
+        for (_, conn) in &waiting {
+            conn.close(0u32.into(), b"");
+        }
+        let again = async {
+            while connect(v4, "private").await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), again).await.expect("places are not freed");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn many_devices_can_reconnect_at_once() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            attempts.spawn(async move { connect(addr, "private").await.map(|_| ()) });
+        }
+        while let Some(result) = attempts.join_next().await {
+            result.unwrap().unwrap();
+        }
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn a_stuck_client_holds_up_nobody() {
+        let limits = Limits { stall: Duration::from_secs(2), ..Limits::default() };
+        let host = limited_host("127.0.0.1:0", "private", limits);
+        let addr = host.local_addr().unwrap();
+        let media = host.media_sender();
+        let (_endpoint, stuck, _send, _unread) = raw_session(addr).await;
+        let mut session = connect(addr, "private").await.unwrap();
+        let (mut texts, mut slowest) = (Vec::new(), Duration::ZERO);
+        // More than the stuck client's receive window, for less time than it has.
+        for round in 0..10 {
+            let start = Instant::now();
+            media.broadcast_clipboard(format!("{round}{}", "x".repeat(900_000))).await;
+            connect(addr, "private").await.unwrap().close();
+            media.send_video_frame(MediaCodec::H264AnnexB, true, round, &[7; 3000]).await;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), session.next_event()).await {
+                    Ok(Some(ClientEvent::VideoFrame(frame))) if frame.timestamp_us == round => break,
+                    Ok(Some(ClientEvent::ClipboardText(text))) => texts.push(text),
+                    Ok(Some(ClientEvent::VideoFrame(_) | ClientEvent::AudioFrame(_))) => {}
+                    other => panic!("round {round}: {other:?}"),
+                }
+            }
+            slowest = slowest.max(start.elapsed());
+        }
+        println!("slowest round: {slowest:?}");
+        assert!(slowest < Duration::from_millis(1500), "{slowest:?}");
+        while !texts.last().is_some_and(|text| text.starts_with('9')) {
+            match tokio::time::timeout(Duration::from_secs(5), session.next_event()).await.unwrap() {
+                Some(ClientEvent::ClipboardText(text)) => texts.push(text),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(texts.iter().all(|text| text.len() == 900_001));
+
+        assert_eq!(close_code(&stuck).await, CLOSE_STALLED.into());
+        let only_one = async {
+            while media.client_count().await != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), only_one).await.expect("not removed");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn clipboard_texts_and_pongs_do_not_mix() {
+        let host = test_host("127.0.0.1:0", "private");
+        let (_endpoint, _conn, mut send, mut recv) = raw_session(host.local_addr().unwrap()).await;
+        const PINGS: u64 = 300;
+        let pings = tokio::spawn(async move {
+            for seq in 0..PINGS {
+                write_control(&mut send, &ControlMessage::Ping { seq, client_time_us: 0 }).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            send
+        });
+        let media = host.media_sender();
+        let texts = tokio::spawn(async move {
+            for n in 0..=100u32 {
+                media.broadcast_clipboard(format!("{n:03}{}", "长".repeat(70_000))).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let (mut next_pong, mut last_text) = (0, -1);
+        while next_pong < PINGS || last_text < 100 {
+            let message = tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv)).await;
+            match message.expect("nothing more came").expect("broken message") {
+                ControlMessage::Pong { seq, .. } => {
+                    assert_eq!(seq, next_pong);
+                    next_pong += 1;
+                }
+                ControlMessage::ClipboardText(text) => {
+                    assert_eq!(text.len(), 210_003);
+                    let n: i32 = text[..3].parse().unwrap();
+                    assert!(n > last_text);
+                    last_text = n;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        texts.await.unwrap();
+        pings.await.unwrap();
         host.close();
     }
 

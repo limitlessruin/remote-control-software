@@ -44,6 +44,64 @@ struct RelayRoute {
     relay_udp_addr: SocketAddr,
 }
 
+/// More than a host has sessions. The relay can announce new ones without end.
+const MAX_REGISTERED_ROUTES: usize = 1024;
+/// Anybody can create these by sending a packet, so they never take the place of registered ones.
+const MAX_DISCOVERED_ROUTES: usize = 256;
+
+type RouteMap = HashMap<SocketAddr, (RelayRoute, u64)>;
+
+/// Relayed sessions by virtual address, each with the time of its last packet.
+#[derive(Default)]
+struct Routes {
+    registered: RouteMap,
+    /// From packets that arrived without registration, or before it.
+    discovered: RouteMap,
+    /// Counts packets, which is enough to order them.
+    time: u64,
+}
+
+impl Routes {
+    fn get(&self, vaddr: &SocketAddr) -> Option<RelayRoute> {
+        self.registered.get(vaddr).or_else(|| self.discovered.get(vaddr)).map(|(route, _)| *route)
+    }
+
+    fn register(&mut self, vaddr: SocketAddr, route: RelayRoute) {
+        self.time += 1;
+        self.discovered.remove(&vaddr);
+        insert_bounded(&mut self.registered, MAX_REGISTERED_ROUTES, vaddr, (route, self.time));
+    }
+
+    /// Notes that a packet arrived that claims to belong to `route`.
+    fn receive(&mut self, vaddr: SocketAddr, route: RelayRoute) {
+        self.time += 1;
+        let known = match self.registered.get_mut(&vaddr) {
+            Some(known) => Some(known),
+            None => self.discovered.get_mut(&vaddr),
+        };
+        match known {
+            // Packets from elsewhere neither change a route nor keep it.
+            Some((known, last_used)) => {
+                if known.relay_udp_addr == route.relay_udp_addr {
+                    *last_used = self.time;
+                }
+            }
+            None => insert_bounded(&mut self.discovered, MAX_DISCOVERED_ROUTES, vaddr, (route, self.time)),
+        }
+    }
+}
+
+/// Replaces the entry unused for longest if there are already `max`.
+fn insert_bounded(map: &mut RouteMap, max: usize, vaddr: SocketAddr, entry: (RelayRoute, u64)) {
+    if map.len() >= max && !map.contains_key(&vaddr) {
+        let oldest = map.iter().min_by_key(|(_, (_, last_used))| *last_used).map(|(vaddr, _)| *vaddr);
+        if let Some(oldest) = oldest {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(vaddr, entry);
+}
+
 /// Multiplexed UDP socket for Quinn that transparently supports:
 /// 1. Direct LAN / Tailscale / P2P hole-punched QUIC traffic (zero overhead)
 /// 2. STUN public-address reflection probes on the exact same UDP port
@@ -53,7 +111,7 @@ pub struct RcsUdpSocket {
     /// Separate from `inner`, so a device without IPv6 works as before.
     v6: Option<Arc<UdpSocket>>,
     local_role: u8,
-    routes: RwLock<HashMap<SocketAddr, RelayRoute>>,
+    routes: RwLock<Routes>,
     probe_waiters: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
     next_nonce: AtomicU64,
 }
@@ -89,7 +147,7 @@ impl RcsUdpSocket {
             inner: Arc::new(inner),
             v6,
             local_role,
-            routes: RwLock::new(HashMap::new()),
+            routes: RwLock::default(),
             probe_waiters: Mutex::new(HashMap::new()),
             next_nonce: AtomicU64::new(1),
         }))
@@ -123,7 +181,7 @@ impl RcsUdpSocket {
     /// address of its own, so those count as the relay, or as whoever imitates one.
     pub(crate) fn source_ip(&self, peer: SocketAddr) -> IpAddr {
         let peer = canonical(peer);
-        let route = self.routes.read().ok().and_then(|routes| routes.get(&peer).copied());
+        let route = self.routes.read().ok().and_then(|routes| routes.get(&peer));
         route.map_or(peer, |route| route.relay_udp_addr).ip()
     }
 
@@ -140,7 +198,7 @@ impl RcsUdpSocket {
             relay_udp_addr,
         };
         if let Ok(mut map) = self.routes.write() {
-            map.insert(vaddr, route);
+            map.register(vaddr, route);
         }
         let reg = encode_relay_reg(session_id, self.local_role);
         let _ = self.inner.try_send_to(&reg, relay_udp_addr);
@@ -235,7 +293,7 @@ impl AsyncUdpSocket for RcsUdpSocket {
                 .routes
                 .read()
                 .ok()
-                .and_then(|m| m.get(&dst).copied());
+                .and_then(|m| m.get(&dst));
             if let Some(r) = route {
                 let wrapped = encode_relay_data(r.session_id, r.local_role, transmit.contents);
                 self.inner.try_send_to(&wrapped, r.relay_udp_addr)?;
@@ -291,7 +349,7 @@ impl AsyncUdpSocket for RcsUdpSocket {
                         if let Some((session_id, _sender_role, payload)) = decode_relay_data(pkt) {
                             let vaddr = virtual_addr_for_session(session_id);
                             if let Ok(mut map) = self.routes.write() {
-                                map.entry(vaddr).or_insert(RelayRoute {
+                                map.receive(vaddr, RelayRoute {
                                     session_id,
                                     local_role: self.local_role,
                                     relay_udp_addr: src,
@@ -369,4 +427,86 @@ pub fn make_host_socket(bind_addr: SocketAddr, relay: &str, v6: bool) -> io::Res
 
 pub fn make_client_socket(relay: &str) -> io::Result<Arc<RcsUdpSocket>> {
     RcsUdpSocket::bind("0.0.0.0:0".parse().unwrap(), relay, true, RELAY_ROLE_CLIENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(session_id: u64, from: &str) -> (SocketAddr, RelayRoute) {
+        let relay_udp_addr = from.parse().unwrap();
+        (virtual_addr_for_session(session_id), RelayRoute { session_id, local_role: RELAY_ROLE_HOST, relay_udp_addr })
+    }
+
+    #[test]
+    fn made_up_sessions_do_not_replace_registered_ones() {
+        let mut routes = Routes::default();
+        for id in 2_000..2_010 {
+            let (vaddr, relay) = route(id, "10.0.0.1:29601");
+            routes.register(vaddr, relay);
+        }
+        // One that started without registration, and stays in use.
+        let (active, relay) = route(3_000, "10.0.0.1:29601");
+        for id in 100_000..150_000 {
+            let (vaddr, forged) = route(id, "6.6.6.6:6");
+            routes.receive(vaddr, forged);
+            if id % 100 == 0 {
+                routes.receive(active, relay);
+            }
+            assert!(routes.discovered.len() <= MAX_DISCOVERED_ROUTES);
+        }
+        assert_eq!(routes.registered.len(), 10);
+        assert!(routes.get(&active).is_some());
+        // A forged packet for a registered session does not redirect it.
+        let (vaddr, forged) = route(2_000, "6.6.6.6:6");
+        routes.receive(vaddr, forged);
+        assert_eq!(routes.get(&vaddr).unwrap().relay_udp_addr, "10.0.0.1:29601".parse().unwrap());
+    }
+
+    #[test]
+    fn registered_routes_are_bounded_and_replace_discovered_ones() {
+        let mut routes = Routes::default();
+        let (active, relay) = route(2_000, "10.0.0.1:29601");
+        routes.receive(active, route(2_000, "6.6.6.6:6").1);
+        routes.register(active, relay);
+        assert!(routes.discovered.is_empty());
+        for id in 100_000..120_000 {
+            let (vaddr, relay) = route(id, "10.0.0.1:29601");
+            routes.register(vaddr, relay);
+            routes.receive(active, relay);
+        }
+        assert_eq!(routes.registered.len(), MAX_REGISTERED_ROUTES);
+        assert_eq!(routes.get(&active).unwrap().relay_udp_addr, relay.relay_udp_addr);
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_relay_packets_fills_no_memory() {
+        let socket = make_host_socket("127.0.0.1:0".parse().unwrap(), "", false).unwrap();
+        let addr = socket.local_addr_direct().unwrap();
+        // Its driver receives the packets.
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(crate::tls::make_server_config().unwrap()),
+            socket.clone(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let registered = socket.register_relay_route(2_000, "127.0.0.1:9".parse().unwrap());
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for id in 100_000..110_000 {
+            sender.send_to(&encode_relay_data(id, RELAY_ROLE_CLIENT, b"x"), addr).await.unwrap();
+            if id % 50 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let full = async {
+            while socket.routes.read().unwrap().discovered.len() < MAX_DISCOVERED_ROUTES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), full).await.unwrap();
+        let routes = socket.routes.read().unwrap();
+        assert_eq!((routes.registered.len(), routes.discovered.len()), (1, MAX_DISCOVERED_ROUTES));
+        assert!(routes.get(&registered).is_some());
+    }
 }

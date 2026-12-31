@@ -15,6 +15,7 @@ mod shell;
 mod terminal;
 pub mod tls;
 pub mod tools;
+mod waiting;
 
 pub use fragment::{
     fragment_media_frame, fragment_media_frame_default, FrameReassembler, ReassembleOutput,

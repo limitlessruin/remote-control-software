@@ -120,7 +120,7 @@ impl Limiter {
 }
 
 /// What counts as one source. An IPv6 user usually has a whole /64 network to pick addresses from.
-fn source(ip: IpAddr) -> IpAddr {
+pub(crate) fn source(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) >> 64 << 64).into(),
         v4 => v4,
