@@ -119,6 +119,14 @@ impl RcsUdpSocket {
         self.inner.local_addr()
     }
 
+    /// Where the packets of a Quinn peer really come from. Each relayed session has a virtual
+    /// address of its own, so those count as the relay, or as whoever imitates one.
+    pub(crate) fn source_ip(&self, peer: SocketAddr) -> IpAddr {
+        let peer = canonical(peer);
+        let route = self.routes.read().ok().and_then(|routes| routes.get(&peer).copied());
+        route.map_or(peer, |route| route.relay_udp_addr).ip()
+    }
+
     /// Registers a relayed session and returns its virtual `SocketAddr` for Quinn.
     pub fn register_relay_route(
         &self,

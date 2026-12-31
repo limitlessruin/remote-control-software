@@ -1,6 +1,7 @@
 use crate::auth::Password;
 use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
+use crate::limiter::{Limiter, Refusal};
 use crate::media_link::MediaLink;
 use crate::opus::{AudioReceiver, Encoder, FRAME_BYTES};
 use crate::relay_client::{
@@ -29,6 +30,8 @@ const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 /// How often a client reports the arrival of media packets.
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
+/// Closes connections from a source that sent too many wrong passwords.
+const CLOSE_LOCKED: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -360,6 +363,10 @@ pub struct HostServer {
 
 impl HostServer {
     pub fn bind(config: HostServerConfig) -> Result<Self> {
+        Self::bind_with(config, Limiter::default())
+    }
+
+    fn bind_with(config: HostServerConfig, limiter: Limiter) -> Result<Self> {
         let server_config = make_server_config()?;
         let password = Password::new(&config.token);
         // IPv6 may make the port reachable from the whole internet.
@@ -402,7 +409,7 @@ impl HostServer {
                     platform,
                     quic_port: actual_port,
                 },
-                udp_sock,
+                udp_sock.clone(),
                 stop_rx,
             );
             Some(stop_tx)
@@ -423,19 +430,20 @@ impl HostServer {
         };
         let max_video_kbps = media_sender.max_video_kbps.clone();
 
+        let gate = Arc::new(Gate { password, limiter, socket: udp_sock });
         let accept_endpoint = endpoint.clone();
         let local_addr = udp_local;
         tokio::spawn(async move {
             info!("QUIC host listening on {}", config.bind_addr);
             while let Some(incoming) = accept_endpoint.accept().await {
                 let cfg = config.clone();
-                let password = password.clone();
+                let gate = gate.clone();
                 let clients_ref = clients.clone();
                 let ev_tx = events_tx.clone();
                 let max_kbps = max_video_kbps.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        handle_incoming(incoming, cfg, password, clients_ref, ev_tx, max_kbps).await
+                        handle_incoming(incoming, cfg, gate, clients_ref, ev_tx, max_kbps).await
                     {
                         warn!("client session ended with error: {err:#}");
                     }
@@ -474,14 +482,47 @@ impl HostServer {
     }
 }
 
+/// What every way into the host has to pass.
+struct Gate {
+    password: Password,
+    limiter: Limiter,
+    socket: Arc<RcsUdpSocket>,
+}
+
+impl Gate {
+    fn admit(&self, conn: &Connection, version: u32, proof: &str) -> Result<(), Refusal> {
+        // Says nothing about the password, so it does not count as a guess.
+        if version != PROTOCOL_VERSION {
+            return Err(Refusal::WrongPassword);
+        }
+        let source = self.socket.source_ip(conn.remote_address());
+        self.limiter.attempt(source, || self.password.accepts_client(conn, proof))
+    }
+}
+
+fn locked_message(wait: Duration) -> String {
+    let seconds = wait.as_millis().div_ceil(1000);
+    let wait = if seconds > 90 { format!("{} 分钟", seconds.div_ceil(60)) } else { format!("{seconds} 秒") };
+    format!("连接密码错误次数过多，请在 {wait}后再试")
+}
+
+/// Ends the stream and waits a little until the client has all of it. Closing the connection
+/// earlier could lose the answer.
+async fn finish_answer(send: &mut SendStream) -> Result<()> {
+    send.finish()?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+    Ok(())
+}
+
 async fn handle_incoming(
     incoming: quinn::Incoming,
     config: HostServerConfig,
-    password: Password,
+    gate: Arc<Gate>,
     clients: Arc<RwLock<Vec<ActiveClient>>>,
     events_tx: mpsc::Sender<HostEvent>,
     max_video_kbps: Arc<AtomicU32>,
 ) -> Result<()> {
+    let password = &gate.password;
     let conn = incoming.await.context("accept QUIC connection")?;
     let peer_addr = canonical(conn.remote_address());
     let (mut send, mut recv) = conn.accept_bi().await.context("accept control stream")?;
@@ -493,23 +534,32 @@ async fn handle_incoming(
         ControlMessage::OpenSsh { .. } => {
             let answer = Err("两端 RCS 版本不一致，请更新本机的 RCS".into());
             write_control(&mut send, &ControlMessage::SshReady(answer)).await?;
-            send.finish()?;
-            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-            return Ok(());
+            return finish_answer(&mut send).await;
         }
         ControlMessage::OpenTools { protocol_version, token } => {
-            if protocol_version != PROTOCOL_VERSION || !password.accepts_client(&conn, &token) {
-                conn.close(1u32.into(), b"unauthorized");
-                return Err(anyhow!("rejected tool connection from {peer_addr}"));
+            match gate.admit(&conn, protocol_version, &token) {
+                Ok(()) => {}
+                Err(Refusal::WrongPassword) => {
+                    conn.close(1u32.into(), b"unauthorized");
+                    return Err(anyhow!("rejected tool connection from {peer_addr}"));
+                }
+                Err(Refusal::Locked(wait)) => {
+                    let reason = locked_message(wait);
+                    let answer = ControlMessage::ToolsReady(Err(reason.clone()));
+                    write_control(&mut send, &answer).await?;
+                    finish_answer(&mut send).await?;
+                    conn.close(CLOSE_LOCKED.into(), reason.as_bytes());
+                    return Err(anyhow!("rejected tool connection from {peer_addr}: {reason}"));
+                }
             }
-            let refusal = tools::refusal(&password);
+            let refusal = tools::refusal(password);
             let answer = refusal.map_or(Ok(()), |reason| Err(reason.into()));
             write_control(&mut send, &ControlMessage::ToolsReady(answer)).await?;
             write_message(&mut send, &password.host_proof(&conn)?).await?;
-            send.finish()?;
             if refusal.is_some() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+                finish_answer(&mut send).await?;
             } else {
+                send.finish()?;
                 info!("Device tools opened by {peer_addr}");
                 tools::serve(&conn).await;
             }
@@ -521,10 +571,14 @@ async fn handle_incoming(
         }
     };
 
-    if hello.protocol_version != PROTOCOL_VERSION || !password.accepts_client(&conn, &hello.token) {
+    if let Err(refusal) = gate.admit(&conn, hello.protocol_version, &hello.token) {
+        let locked = match refusal {
+            Refusal::WrongPassword => None,
+            Refusal::Locked(wait) => Some(locked_message(wait)),
+        };
         let ack = HelloAck {
             accepted: false,
-            reason: Some("invalid protocol version or token".into()),
+            reason: Some(locked.clone().unwrap_or_else(|| "invalid protocol version or token".into())),
             host_name: config.host_name.clone(),
             width: config.width,
             height: config.height,
@@ -533,6 +587,11 @@ async fn handle_incoming(
             audio_codec: config.audio_codec,
         };
         let _ = write_control(&mut send, &ControlMessage::HelloAck(ack)).await;
+        if let Some(reason) = locked {
+            let _ = finish_answer(&mut send).await;
+            conn.close(CLOSE_LOCKED.into(), reason.as_bytes());
+            return Err(anyhow!("rejected client {peer_addr}: {reason}"));
+        }
         conn.close(1u32.into(), b"unauthorized");
         return Err(anyhow!("rejected client {peer_addr}: bad token or version"));
     }
@@ -1595,7 +1654,11 @@ mod tests {
     }
 
     fn test_host(bind: &str, password: &str) -> HostServer {
-        HostServer::bind(HostServerConfig {
+        limited_host(bind, password, Limiter::default())
+    }
+
+    fn limited_host(bind: &str, password: &str, limiter: Limiter) -> HostServer {
+        let config = HostServerConfig {
             bind_addr: bind.parse().unwrap(),
             token: password.into(),
             relay_token: String::new(),
@@ -1608,8 +1671,116 @@ mod tests {
             relay_addr: None,
             device_id: None,
             platform: None,
-        })
-        .unwrap()
+        };
+        HostServer::bind_with(config, limiter).unwrap()
+    }
+
+    async fn open_tools(addr: SocketAddr, password: &str) -> Result<tools::ToolClient> {
+        let address = addr.to_string();
+        let target =
+            ToolTarget { relay: "", relay_token: "", device: "", address: &address, token: password, force_relay: false };
+        let connect = tools::ToolClient::connect(&target);
+        Ok(tokio::time::timeout(Duration::from_secs(5), connect).await.expect("no answer")?.0)
+    }
+
+    /// Fails with what the application would show.
+    async fn error_of<T>(attempt: impl std::future::Future<Output = Result<T>>) -> String {
+        format!("{:#}", attempt.await.err().expect("got in"))
+    }
+
+    const LOCKED: &str = "密码错误次数过多";
+
+    #[tokio::test]
+    async fn guessing_locks_sessions_and_tools_together() {
+        let (time, clock) = crate::limiter::test_clock();
+        let host = limited_host("127.0.0.1:0", "private", Limiter::new(Default::default(), clock));
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        let mut before = connect(v4, "private").await.unwrap();
+
+        // Neither way alone reaches the limit of five.
+        for _ in 0..2 {
+            assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+            assert!(error_of(open_tools(v4, "wrong")).await.contains("密码不正确"));
+        }
+        // Success starts the count again.
+        open_tools(v4, "private").await.unwrap();
+        for _ in 0..2 {
+            assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+            assert!(error_of(open_tools(v4, "wrong")).await.contains("密码不正确"));
+        }
+        assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+
+        for password in ["private", "wrong"] {
+            for err in [error_of(connect(v4, password)).await, error_of(open_tools(v4, password)).await] {
+                assert!(err.contains("连接密码错误次数过多，请在 30 秒后再试"), "{err}");
+            }
+        }
+        // Others are not affected, nor are sessions that are already open.
+        connect(v6, "private").await.unwrap().close();
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9]).await;
+        let event = tokio::time::timeout(Duration::from_secs(3), before.next_event()).await.unwrap();
+        assert!(matches!(event, Some(ClientEvent::VideoFrame(_))), "{event:?}");
+
+        *time.lock().unwrap() += Duration::from_secs(30);
+        open_tools(v4, "private").await.unwrap();
+        // The count is gone, too.
+        assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+        connect(v4, "private").await.unwrap().close();
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn relayed_sessions_share_a_source() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        // Each session has another virtual address. The host itself stands in for the relay.
+        let relayed = |session: u64, password: &'static str| async move {
+            let socket = make_client_socket("").unwrap();
+            let mut endpoint = Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(), None, socket.clone(), Arc::new(TokioRuntime),
+            )
+            .unwrap();
+            endpoint.set_default_client_config(make_client_config().unwrap());
+            let virtual_addr = socket.register_relay_route(session, addr);
+            let conn = endpoint.connect(virtual_addr, "rcs.local").unwrap().await.unwrap();
+            let (password, route) = (Password::new(password), ConnectionRoute::PublicRelay);
+            ClientSession::finish_handshake(endpoint, conn, route, password, "c".into(), StreamProfile::Office).await
+        };
+        relayed(70_001, "private").await.unwrap().close();
+        for session in 70_002..70_007 {
+            assert!(!error_of(relayed(session, "wrong")).await.contains(LOCKED));
+        }
+        assert!(error_of(relayed(70_007, "private")).await.contains(LOCKED));
+        // Imitating a relay is no second chance for a direct client.
+        assert!(error_of(connect(addr, "private")).await.contains(LOCKED));
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn an_old_client_is_not_a_guess() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        for _ in 0..8 {
+            let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(make_client_config().unwrap());
+            let conn = endpoint.connect(addr, "rcs.local").unwrap().await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let request = ControlMessage::OpenTools { protocol_version: PROTOCOL_VERSION + 1, token: "x".into() };
+            write_control(&mut send, &request).await.unwrap();
+            conn.closed().await;
+        }
+        connect(addr, "private").await.unwrap().close();
+        host.close();
+    }
+
+    #[test]
+    fn the_wait_is_rounded_up() {
+        let message = |ms| locked_message(Duration::from_millis(ms));
+        assert!(message(1).contains("1 秒后"));
+        assert!(message(30_000).contains("30 秒后"));
+        assert!(message(90_001).contains("2 分钟后"));
+        assert!(message(900_000).contains("15 分钟后"));
     }
 
     async fn connect(addr: SocketAddr, password: &str) -> Result<ClientSession> {
