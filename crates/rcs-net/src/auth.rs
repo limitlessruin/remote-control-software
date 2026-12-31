@@ -3,6 +3,7 @@
 //! Hosts use self-signed certificates and anybody may claim a device ID at the relay, so a client
 //! cannot tell who answers. Both proofs therefore depend on the secrets of this very TLS
 //! connection: whoever sits in between can neither read the password nor pass a proof on.
+use crate::failure::{ConnectFailure, FailureKind};
 use anyhow::{anyhow, Result};
 use quinn::Connection;
 use ring::{hmac, pbkdf2};
@@ -68,7 +69,8 @@ impl Password {
             return Ok(());
         }
         conn.close(1u32.into(), b"host not verified");
-        Err(anyhow!("host identity not verified: 对方不知道连接密码，可能不是你的设备"))
+        let message = "host identity not verified: 对方不知道连接密码，可能不是你的设备";
+        Err(ConnectFailure::new(FailureKind::HostNotVerified, message).into())
     }
 
     fn verify(&self, conn: &Connection, side: &str, proof: &str) -> bool {

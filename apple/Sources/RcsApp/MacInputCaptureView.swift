@@ -18,7 +18,7 @@ struct MacInputCaptureView: NSViewRepresentable {
     func updateNSView(_ nsView: MacInputNSView, context: Context) {
         nsView.client = client
         nsView.toggleMenu = { menuOpen.toggle() }
-        nsView.setPointerLocked(client.isGamingMode && !menuOpen)
+        nsView.setPointerLocked(client.isGamingMode && !menuOpen && !client.state.isReconnecting)
     }
 }
 
@@ -114,6 +114,8 @@ final class MacInputNSView: NSView {
     }
 
     private func sendPointerPosition(from event: NSEvent) {
+        // The pointer stays free for the button that ends the attempts.
+        guard !client.state.isReconnecting else { return }
         if client.isGamingMode {
             setPointerLocked(true)
             let dx = Int32(event.deltaX.rounded())

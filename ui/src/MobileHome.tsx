@@ -163,7 +163,8 @@ export function MobileHome(props: Props) {
     const online = found.filter(dev => statusOf(dev, state) === "online");
     const others = found.filter(dev => statusOf(dev, state) !== "online");
     const pastFound = filter === "all" ? past.filter(dev => matchesDevice(dev, query)) : [];
-    const lost = state.client.lastError;
+    const { lastError, errorKind } = state.client;
+    const lost = lastError ? explain(lastError, errorKind) : null;
     const last = devices.find(dev => cacheKey(dev) === recent[0]);
     return <PullPage busy={state.isRefreshing} refresh={refresh}>
       <header className="m-heading">
@@ -175,7 +176,7 @@ export function MobileHome(props: Props) {
       </header>
 
       {!attempt && lost && <div className="m-notice" role="alert">
-        <div><strong>{explain(lost).title}</strong><p>{explain(lost).hint}</p></div>
+        <div><strong>{lost.title}</strong><p>{lost.hint}</p></div>
         {last && <button className="m-go" onClick={() => props.connect(last)}>重新连接</button>}
         <button className="m-icon" aria-label="关闭提示" onClick={props.cancelConnect}><X /></button>
       </div>}

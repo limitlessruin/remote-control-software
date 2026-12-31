@@ -80,6 +80,7 @@ private struct BridgeHostStatus: Encodable {
 private struct BridgeClientStatus: Encodable {
     var attempt = 0
     var stage: String?
+    var errorKind: String?
     let connecting: Bool
     let connected: Bool
     let hostName: String
@@ -229,7 +230,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                 guard let self else { return }
                 switch self.client.state {
                 case .disconnected, .failed: self.refreshPeers(silent: true)
-                case .connecting, .connected: break
+                case .connecting, .connected, .reconnecting: break
                 }
             }
         }
@@ -590,7 +591,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                 return BridgeClientStatus(connecting: false, connected: false, hostName: "", routeLabel: "", lastError: nil)
             case .connecting:
                 return BridgeClientStatus(connecting: true, connected: false, hostName: "", routeLabel: "", lastError: nil)
-            case let .connected(info):
+            case let .connected(info), let .reconnecting(info):
                 return BridgeClientStatus(
                     connecting: false,
                     connected: true,
@@ -598,8 +599,11 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                     routeLabel: info.route.displayName,
                     lastError: nil
                 )
-            case let .failed(msg):
-                return BridgeClientStatus(connecting: false, connected: false, hostName: "", routeLabel: "", lastError: msg)
+            case let .failed(failure):
+                return BridgeClientStatus(
+                    errorKind: failure.kind.rawValue, connecting: false, connected: false,
+                    hostName: "", routeLabel: "", lastError: failure.message
+                )
             }
         }()
         clientStatus.attempt = client.attempt

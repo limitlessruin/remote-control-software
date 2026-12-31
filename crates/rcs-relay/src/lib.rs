@@ -6,7 +6,7 @@ mod tests;
 
 use anyhow::{bail, Result};
 use rcs_guard::{wait_text, Entry, Limiter, Place, Refusal, WaitingRoom};
-use rcs_protocol::{decode_probe, decode_relay_data, decode_relay_reg, encode_probe_ack, PeerInfo, RelayMessage};
+use rcs_protocol::{decode_probe, decode_relay_data, decode_relay_reg, encode_probe_ack, PeerInfo, RelayMessage, RelayRefusal};
 use sessions::Sessions;
 use std::{
     collections::HashMap,
@@ -146,12 +146,12 @@ impl State {
     }
 
     /// Returns the reason if the token is refused.
-    fn check(&self, from: IpAddr, token: &str) -> Result<(), String> {
+    fn check(&self, from: IpAddr, token: &str) -> Result<(), RelayRefusal> {
         // A device with an outdated token tries it again and again. That is one guess, and must not
         // lock out the other devices behind the same address.
         self.limiter.attempt_guess(from, token, || token == self.token).map_err(|refusal| match refusal {
-            Refusal::WrongPassword => "invalid token".into(),
-            Refusal::Locked(wait) => format!("中继密码错误次数过多，请在 {}后再试", wait_text(wait)),
+            Refusal::WrongPassword => RelayRefusal::WrongToken,
+            Refusal::Locked(wait) => RelayRefusal::LockedOut(wait_text(wait)),
         })
     }
 
@@ -215,7 +215,7 @@ impl Connection {
         match message {
             RelayMessage::RegisterHost { token, mut peer } => {
                 let refused = self.check(&token);
-                let reason = refused.as_ref().err().cloned();
+                let reason = refused.as_ref().err().map(RelayRefusal::to_string);
                 if refused.is_ok() {
                     // A first guess until the device has found out its address by UDP.
                     let guess = SocketAddr::new(self.from.ip(), peer.quic_port);
@@ -251,7 +251,7 @@ impl Connection {
                     },
                     Err(reason) => RelayMessage::ConnectOffer {
                         accepted: false,
-                        reason: Some(reason),
+                        reason: Some(reason.to_string()),
                         session_id: 0,
                         host_public_addr: None,
                         host_lan_addrs: vec![],
@@ -278,7 +278,7 @@ impl Connection {
         }
     }
 
-    fn check(&mut self, token: &str) -> Result<(), String> {
+    fn check(&mut self, token: &str) -> Result<(), RelayRefusal> {
         let result = self.state.check(self.from.ip(), token);
         match &result {
             Ok(()) => self.place = None,
@@ -315,21 +315,21 @@ impl Connection {
         device: &str,
         client_public_addr: Option<String>,
         client_lan_addrs: Vec<String>,
-    ) -> Result<(u64, PeerInfo), String> {
-        let offline = || format!("device '{device}' is offline");
+    ) -> Result<(u64, PeerInfo), RelayRefusal> {
+        let offline = || RelayRefusal::Offline { device: device.into() };
         let (host, push) = {
             let peers = self.state.peers();
             let peer = peers.get(device).ok_or_else(offline)?;
             (peer.info.clone(), peer.push.clone())
         };
-        let session_id = self.state.sessions().create(Instant::now()).ok_or("relay is busy")?;
+        let session_id = self.state.sessions().create(Instant::now()).ok_or(RelayRefusal::Busy)?;
         let message = RelayMessage::IncomingConnect {
             session_id,
             client_public_addr,
             client_lan_addrs,
             relay_udp_port: self.state.udp_port,
         };
-        let message = message.to_bytes_with_client_ip(self.from.ip()).map_err(|err| err.to_string())?;
+        let message = message.to_bytes_with_client_ip(self.from.ip()).map_err(|err| RelayRefusal::Other(err.to_string()))?;
         // Not waiting: a host that reads nothing must not hold up its clients.
         push.try_send(message).map_err(|_| offline())?;
         info!("Coordinating session: {} -> {} [{device}]", self.from, host.name);

@@ -446,6 +446,51 @@ pub enum RelayMessage {
     },
 }
 
+/// The reasons in `RelayMessage`. They are texts, so older apps show them as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayRefusal {
+    WrongToken,
+    /// Contains how long to wait.
+    LockedOut(String),
+    Offline { device: String },
+    Busy,
+    Other(String),
+}
+
+const WRONG_TOKEN: &str = "invalid token";
+const LOCKED_OUT: (&str, &str) = ("中继密码错误次数过多，请在 ", "后再试");
+const OFFLINE: (&str, &str) = ("device '", "' is offline");
+const BUSY: &str = "relay is busy";
+
+impl std::fmt::Display for RelayRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongToken => f.write_str(WRONG_TOKEN),
+            Self::LockedOut(wait) => write!(f, "{}{wait}{}", LOCKED_OUT.0, LOCKED_OUT.1),
+            Self::Offline { device } => write!(f, "{}{device}{}", OFFLINE.0, OFFLINE.1),
+            Self::Busy => f.write_str(BUSY),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<&str> for RelayRefusal {
+    fn from(reason: &str) -> Self {
+        let inner = |(start, end): (&str, &str)| Some(reason.strip_prefix(start)?.strip_suffix(end)?.to_owned());
+        if reason == WRONG_TOKEN {
+            Self::WrongToken
+        } else if reason == BUSY {
+            Self::Busy
+        } else if let Some(wait) = inner(LOCKED_OUT) {
+            Self::LockedOut(wait)
+        } else if let Some(device) = inner(OFFLINE) {
+            Self::Offline { device }
+        } else {
+            Self::Other(reason.into())
+        }
+    }
+}
+
 const CLIENT_IP_MAGIC: [u8; 4] = *b"RCSI";
 
 impl RelayMessage {
@@ -620,6 +665,22 @@ mod tests {
             ControlMessage::from_bytes_with_features(&extended).unwrap(),
             (msg, FEATURE_MEDIA_FEEDBACK)
         );
+    }
+
+    #[test]
+    fn relay_refusals_survive_as_texts() {
+        for refusal in [
+            RelayRefusal::WrongToken,
+            RelayRefusal::LockedOut("30 秒".into()),
+            RelayRefusal::Offline { device: "WIN-1".into() },
+            RelayRefusal::Busy,
+            RelayRefusal::Other("new".into()),
+        ] {
+            assert_eq!(RelayRefusal::from(&*refusal.to_string()), refusal);
+        }
+        // What relays that are in use send.
+        assert_eq!(RelayRefusal::from("invalid token"), RelayRefusal::WrongToken);
+        assert_eq!(RelayRefusal::from("device 'a' is offline"), RelayRefusal::Offline { device: "a".into() });
     }
 
     #[test]

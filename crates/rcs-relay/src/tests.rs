@@ -6,7 +6,7 @@ use rcs_net::{
     relay_client::{read_relay_msg, write_relay_msg},
     relay_socket::make_client_socket,
     tls::make_client_config,
-    ClientEvent, ClientSession, ConnectionRoute, HostServer, HostServerConfig,
+    ClientEvent, ClientSession, ConnectFailure, ConnectionRoute, FailureKind, HostServer, HostServerConfig,
 };
 use rcs_protocol::{encode_probe, encode_relay_data, encode_relay_reg, MediaCodec, StreamProfile};
 use rcs_protocol::{RELAY_ROLE_CLIENT, RELAY_ROLE_HOST};
@@ -328,6 +328,16 @@ async fn hosts_tell_relayed_clients_apart() {
     let host = host(relay.addr);
     wait_online(relay.addr).await;
     let (a, b) = (relay.seen_from("203.0.113.7").await, relay.seen_from("2408:1:2:3::4").await);
+
+    let relay_name = relay.addr.to_string();
+    for (token, device, kind) in
+        [("wrong", "pc", FailureKind::WrongRelayPassword), (TOKEN, "nobody", FailureKind::Offline)]
+    {
+        let attempt = ClientSession::connect_via_relay(
+            &relay_name, token.into(), device.into(), "private".into(), "c".into(), StreamProfile::Office, true,
+        );
+        assert_eq!(ConnectFailure::of(&attempt.await.err().unwrap()).kind, kind);
+    }
 
     let mut session = connect(b, "private").await.unwrap();
     assert_eq!(session.route, ConnectionRoute::PublicRelay);

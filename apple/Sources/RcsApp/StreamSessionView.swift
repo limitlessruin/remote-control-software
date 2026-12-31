@@ -110,6 +110,12 @@ struct StreamSessionView: View {
                 VStack { Spacer(); iosQuickKeysBar }.padding(.horizontal, 14).padding(.bottom, 26)
             }
             #endif
+            if client.state.isReconnecting { reconnectNotice }
+        }
+        .onChange(of: client.state.isReconnecting) { _, lost in
+            guard lost else { return }
+            showHud = false
+            confirmDisconnect = false
         }
         #if os(iOS)
         .onAppear { client.frameStore.stretchesToFill = stretchVideo }
@@ -121,6 +127,25 @@ struct StreamSessionView: View {
             Button("断开连接", role: .destructive) { client.disconnect() }
             Button("取消", role: .cancel) {}
         }
+    }
+
+    private var reconnectNotice: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea().contentShape(Rectangle())
+            VStack(spacing: 14) {
+                ProgressView().controlSize(.large)
+                Text("正在重连…").font(.headline)
+                Text("网络中断，画面停在断开前的一刻").font(.caption).foregroundStyle(.secondary)
+                Button("断开连接", role: .destructive) { client.disconnect() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(24)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+            .shadow(color: .black.opacity(0.25), radius: 14)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("正在重连")
     }
 
     private var bottomReserve: CGFloat {

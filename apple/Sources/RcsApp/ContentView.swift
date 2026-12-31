@@ -13,8 +13,7 @@ struct ContentView: View {
     @State private var isFullScreen = false
 
     private var isStreaming: Bool {
-        if case .connected = client.state { return true }
-        return false
+        client.state.session != nil
     }
     #endif
 
@@ -28,7 +27,8 @@ struct ContentView: View {
 
     @ViewBuilder
     private var content: some View {
-        if case let .connected(info) = client.state {
+        // One branch for both, so that the last picture stays while the session is brought back.
+        if let info = client.state.session {
             StreamSessionView(client: client, sessionInfo: info)
                 #if os(iOS)
                 .ignoresSafeArea()

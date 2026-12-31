@@ -10,22 +10,25 @@ const STAGES = {
   handshake: "正在等待对方响应",
 };
 
+type Explanation = { title: string; hint: string; password?: boolean };
+
+const KINDS: Record<string, Explanation> = {
+  wrongPassword: { title: "连接密码不正确", hint: "请确认手机和电脑的连接密码相同，并且电脑上的 RCS 已更新。", password: true },
+  wrongRelayPassword: { title: "中继密码不正确", hint: "请在设置里检查中继密码。", password: true },
+  hostNotVerified: { title: "无法确认对方身份", hint: "对方没能证明它知道你的连接密码，可能不是你的电脑，已停止连接。" },
+  incompatible: { title: "版本不兼容", hint: "请把两台设备上的 RCS 都更新到最新版。" },
+  offline: { title: "设备不在线", hint: "请在那台电脑上打开 RCS，并开启「允许控制本机」。" },
+  hostClosed: { title: "对方已断开", hint: "对方关闭了 RCS，或者正在重新启动。" },
+  gaveUp: { title: "远控已断开", hint: "网络中断后自动重连没有成功。请检查两边的网络，再重新连接。" },
+};
+
 /** Turns the transport's errors into something to act on. The raw text stays available. */
-export function explain(raw: string): { title: string; hint: string; password?: boolean } {
+export function explain(raw: string, kind?: string | null): Explanation {
+  if (kind && KINDS[kind]) return KINDS[kind];
   const has = (pattern: RegExp) => pattern.test(raw);
-  if (has(/relay rejected.*invalid token/i))
-    return { title: "中继密码不正确", hint: "请在设置里检查中继密码。", password: true };
-  if (has(/host identity not verified/i))
-    return { title: "无法确认对方身份", hint: "对方没能证明它知道你的连接密码，可能不是你的电脑，已停止连接。" };
   const locked = raw.match(/(中继|连接)密码错误次数过多，(请在 .+?后再试)/);
   if (locked)
     return { title: `${locked[1]}密码错误次数过多`, hint: `对方已暂停验证密码，${locked[2]}。重试前请先核对${locked[1]}密码。`, password: true };
-  if (has(/invalid token|bad token|version or token|unauthorized|密码不正确/i))
-    return { title: "连接密码不正确", hint: "请确认手机和电脑的连接密码相同，并且电脑上的 RCS 已更新。", password: true };
-  if (has(/is offline/i))
-    return { title: "设备不在线", hint: "请在那台电脑上打开 RCS，并开启「允许控制本机」。" };
-  if (has(/^Disconnected|session ended/i))
-    return { title: "远控已断开", hint: "可能是网络中断，或对方关闭了 RCS。" };
   if (has(/invalid socket address/i))
     return { title: "地址格式不正确", hint: "请填写 IP 和端口，例如 192.168.1.10:29500。" };
   if (has(/public relay server|relay ConnectOffer|resolve address|no addresses/i))
@@ -89,7 +92,7 @@ export function ConnectSheet({ attempt, client, cancel, retry, openSettings }: {
   }, [attempt.payload, error]);
 
   if (error) {
-    const { title, hint, password } = explain(error);
+    const { title, hint, password } = explain(error, client.errorKind);
     return <Sheet label={title} onClose={cancel}>
       <div className="m-connect" role="alert">
         <span className="m-connect-icon failed"><AlertTriangle /></span>

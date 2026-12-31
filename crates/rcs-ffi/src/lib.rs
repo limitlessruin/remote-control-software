@@ -1,11 +1,12 @@
 use rcs_net::{
-    list_online_peers as net_list_online_peers, ClientEvent, ClientSession, ConnectStage, ConnectionRoute,
+    list_online_peers as net_list_online_peers, ClientEvent, ClientSession, ConnectFailure, FailureKind, ConnectStage, ConnectionRoute,
     HostEvent, HostMediaSender, HostServer, HostServerConfig,
 };
 use rcs_protocol::{GamepadState, InputEvent, MediaCodec, MouseButton, PeerInfo, StreamProfile};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tokio::runtime::Runtime;
+use std::time::Duration;
+use tokio::{runtime::Runtime, task::JoinHandle};
 
 uniffi::setup_scaffolding!();
 
@@ -348,6 +349,8 @@ impl ConnectCancel {
     }
 }
 
+// The messages of failed attempts and of `on_disconnected` begin with the kind of the failure, as in
+// `[offline] …`. See `ConnectFailure::coded`.
 fn run_attempt(
     rt: &Runtime,
     cancel: &ConnectCancel,
@@ -360,10 +363,10 @@ fn run_attempt(
             result = attempt => Some(result),
         };
         match result {
-            Some(result) => result.map_err(|e| RcsError::Network { msg: format!("{e:#}") }),
+            Some(result) => result.map_err(|e| RcsError::Network { msg: ConnectFailure::of(&e).coded() }),
             None => {
                 // Let QUIC tell the host that the connection is gone.
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 Err(RcsError::Closed)
             }
         }
@@ -395,6 +398,22 @@ pub struct RcsClient {
     info: FfiSessionInfo,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<ClientCmd>,
     stats: Arc<Mutex<FfiClientStats>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for RcsClient {
+    fn drop(&mut self) {
+        self.disconnect();
+        finish(&self.rt, self.task.take());
+    }
+}
+
+/// Lets the task of a session say goodbye, which it cannot once its runtime is gone. That task ends
+/// soon by itself. On a thread of a runtime, tokio does not allow waiting.
+fn finish(rt: &Runtime, task: Option<JoinHandle<()>>) {
+    if let (Some(task), Err(_)) = (task, tokio::runtime::Handle::try_current()) {
+        let _ = rt.block_on(async { tokio::time::timeout(Duration::from_millis(500), task).await });
+    }
 }
 
 enum ClientCmd {
@@ -558,7 +577,7 @@ impl RcsClient {
         let stats_clone = stats.clone();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        rt.spawn(async move {
+        let task = rt.spawn(async move {
             let mut stats_tick = tokio::time::interval(std::time::Duration::from_millis(500));
             let mut preview = Box::pin(session.receive_wallpaper());
             let mut awaiting_preview = true;
@@ -593,11 +612,11 @@ impl RcsClient {
                                 callback.on_clipboard_text(text);
                             }
                             Some(ClientEvent::Disconnected(reason)) => {
-                                callback.on_disconnected(reason);
+                                callback.on_disconnected(reason.coded());
                                 break;
                             }
                             None => {
-                                callback.on_disconnected("session ended".into());
+                                callback.on_disconnected(ConnectFailure::new(FailureKind::Interrupted, "session ended").coded());
                                 break;
                             }
                         }
@@ -617,7 +636,7 @@ impl RcsClient {
                                 let _ = session.update_config(fps, bitrate_kbps, profile).await;
                             }
                             Some(ClientCmd::Close) | None => {
-                                session.close();
+                                session.shutdown().await;
                                 break;
                             }
                         }
@@ -640,6 +659,7 @@ impl RcsClient {
             info,
             cmd_tx,
             stats,
+            task: Some(task),
         })
     }
 }
@@ -669,6 +689,14 @@ pub struct RcsHost {
     media_tx: HostMediaSender,
     local_port: u16,
     stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for RcsHost {
+    fn drop(&mut self) {
+        self.stop();
+        finish(&self.rt, self.task.take());
+    }
 }
 
 #[uniffi::export]
@@ -753,7 +781,7 @@ impl RcsHost {
         let media_tx = server.media_sender();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
 
-        rt.spawn(async move {
+        let task = rt.spawn(async move {
             loop {
                 tokio::select! {
                     ev = server.next_event() => {
@@ -781,7 +809,7 @@ impl RcsHost {
                         for input in server.release_held() {
                             callback.on_input(input.into());
                         }
-                        server.close();
+                        server.shutdown().await;
                         break;
                     }
                 }
@@ -793,6 +821,7 @@ impl RcsHost {
             media_tx,
             local_port,
             stop_tx: Mutex::new(Some(stop_tx)),
+            task: Some(task),
         }))
     }
 
@@ -863,7 +892,7 @@ impl RcsHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     struct Stages(std::sync::mpsc::Sender<FfiConnectStage>);
     impl RcsClientCallback for Stages {
@@ -895,6 +924,60 @@ mod tests {
         cancel.cancel();
         assert!(matches!(attempt.join().unwrap(), Err(RcsError::Closed)));
         assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    }
+
+    struct Seen(std::sync::mpsc::Sender<String>);
+    impl RcsHostCallback for Seen {
+        fn on_client_connected(&self, _: String, _: String, _: FfiStreamProfile) {
+            self.0.send("connected".into()).unwrap();
+        }
+        fn on_client_disconnected(&self, _: String) {
+            self.0.send("disconnected".into()).unwrap();
+        }
+        fn on_input(&self, _: FfiInputEvent) {}
+        fn on_request_keyframe(&self) {}
+        fn on_clipboard_text(&self, _: String) {}
+    }
+    impl RcsClientCallback for Seen {
+        fn on_connect_stage(&self, _: FfiConnectStage) {}
+        fn on_wallpaper(&self, _: Vec<u8>) {}
+        fn on_video_frame(&self, _: FfiVideoFrame) {}
+        fn on_audio_frame(&self, _: FfiAudioFrame) {}
+        fn on_clipboard_text(&self, _: String) {}
+        fn on_disconnected(&self, reason: String) {
+            self.0.send(reason).unwrap();
+        }
+    }
+
+    /// The apps stop a session and release it at once.
+    #[test]
+    fn both_sides_say_goodbye() {
+        let (tx, host_saw) = std::sync::mpsc::channel();
+        let host = RcsHost::start(
+            "127.0.0.1:0".into(), "t".into(), "h".into(), 640, 480, 30, FfiMediaCodec::H264AnnexB, Box::new(Seen(tx)),
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", host.local_port());
+        let connect = || {
+            let (tx, client_saw) = std::sync::mpsc::channel();
+            let profile = FfiStreamProfile::Office;
+            let seen = Box::new(Seen(tx));
+            let client = RcsClient::connect(addr.clone(), "t".into(), "c".into(), profile, ConnectCancel::new(), seen);
+            (client.unwrap(), client_saw)
+        };
+        let soon = Duration::from_secs(3);
+        let (client, _) = connect();
+        assert_eq!(host_saw.recv_timeout(soon).unwrap(), "connected");
+        client.disconnect();
+        drop(client);
+        assert_eq!(host_saw.recv_timeout(soon).unwrap(), "disconnected");
+
+        let (_client, client_saw) = connect();
+        assert_eq!(host_saw.recv_timeout(soon).unwrap(), "connected");
+        host.stop();
+        drop(host);
+        let reason = client_saw.recv_timeout(soon).unwrap();
+        assert!(reason.starts_with("[hostClosed] "), "{reason}");
     }
 
     struct HoldsHost(Mutex<Option<Arc<RcsHost>>>, std::sync::mpsc::Sender<bool>);

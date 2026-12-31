@@ -5,7 +5,7 @@ pub mod window;
 use crate::clipboard::ClipboardSync;
 use crate::log_store::LogStore;
 use anyhow::{Context, Result};
-use rcs_net::{ClientEvent, ClientSession};
+use rcs_net::{ClientEvent, ClientSession, ConnectFailure, FailureKind, ReconnectPolicy};
 use rcs_protocol::{MediaCodec, StreamProfile};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +81,29 @@ impl ClientLauncher {
     }
 }
 
+async fn open_session(params: &ClientConnectParams, client_name: &str) -> Result<ClientSession> {
+    match &params.target {
+        ClientTarget::Direct(addr) => {
+            let addr: SocketAddr = addr.parse().with_context(|| {
+                format!("无效的地址格式 '{addr}'（应为 IP:端口，如 192.168.1.10:29500）")
+            })?;
+            ClientSession::connect(addr, params.token.clone(), client_name.into(), params.profile).await
+        }
+        ClientTarget::RelayDevice { relay_addr, relay_token, device_id, force_relay } => {
+            ClientSession::connect_via_relay(
+                relay_addr,
+                relay_token.clone(),
+                device_id.clone(),
+                params.token.clone(),
+                client_name.into(),
+                params.profile,
+                *force_relay,
+            )
+            .await
+        }
+    }
+}
+
 pub fn run_blocking_session(
     params: ClientConnectParams,
     status: Arc<Mutex<ClientLiveStatus>>,
@@ -93,43 +116,17 @@ pub fn run_blocking_session(
 
     let client_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Client".into());
 
-    let wallpaper_key = params.wallpaper_key.unwrap_or_else(|| match &params.target {
+    let wallpaper_key = params.wallpaper_key.clone().unwrap_or_else(|| match &params.target {
         ClientTarget::Direct(addr) => format!("addr:{addr}"),
         ClientTarget::RelayDevice { device_id, .. } => format!("id:{device_id}"),
     });
-    let mut session = match params.target {
-        ClientTarget::Direct(addr_str) => {
-            let addr: SocketAddr = addr_str.parse().with_context(|| {
-                format!("无效的地址格式 '{addr_str}'（应为 IP:端口，如 192.168.1.10:29500）")
-            })?;
-            logs.info(format!("正在直连远程主机 {addr} ..."));
-            rt.block_on(ClientSession::connect(
-                addr,
-                params.token,
-                client_name,
-                params.profile,
-            ))?
-        }
-        ClientTarget::RelayDevice {
-            relay_addr,
-            relay_token,
-            device_id,
-            force_relay,
-        } => {
-            logs.info(format!(
-                "正在通过公网服务器 {relay_addr} 连接设备 [{device_id}]（P2P 打洞优先，自动中继兜底）..."
-            ));
-            rt.block_on(ClientSession::connect_via_relay(
-                &relay_addr,
-                relay_token,
-                device_id,
-                params.token,
-                client_name,
-                params.profile,
-                force_relay,
-            ))?
-        }
-    };
+    match &params.target {
+        ClientTarget::Direct(addr) => logs.info(format!("正在直连远程主机 {addr} ...")),
+        ClientTarget::RelayDevice { relay_addr, device_id, .. } => logs.info(format!(
+            "正在通过公网服务器 {relay_addr} 连接设备 [{device_id}]（P2P 打洞优先，自动中继兜底）..."
+        )),
+    }
+    let mut session = rt.block_on(open_session(&params, &client_name))?;
 
     let preview = session.receive_wallpaper();
     let preview_status = status.clone();
@@ -166,7 +163,6 @@ pub fn run_blocking_session(
 
     let (quick_tx, mut quick_rx) = tokio::sync::mpsc::unbounded_channel();
     let profile = params.profile;
-    let fps = session.ack.fps;
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
     let window_open = Arc::new(AtomicBool::new(true));
     let win_open_worker = window_open.clone();
@@ -176,7 +172,8 @@ pub fn run_blocking_session(
     let init_title =
         format!("RCS - {host_name} [{route_label}] ({width}x{height}) [F8: 快捷菜单 · F9: 指针锁定]");
     let host_name_worker = host_name.clone();
-    let route_worker = route_label.clone();
+    let mut route_worker = route_label.clone();
+    let status_worker = status.clone();
     let window_res = window::run_window_loop(&init_title, width, height, input_tx, session.can_switch_display, quick_tx, move |win_handle| {
         std::thread::spawn(move || {
             let host_name = host_name_worker;
@@ -196,6 +193,7 @@ pub fn run_blocking_session(
 
             rt.block_on(async move {
                 let mut frames_in_sec = 0u32;
+                let mut limit = None;
                 let mut last_hud = Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_millis(100));
                 let clipboard = ClipboardSync::new();
@@ -211,7 +209,8 @@ pub fn run_blocking_session(
                         Some(action) = quick_rx.recv() => {
                             match action {
                                 window::QuickAction::Limit(kbps) => {
-                                    if let Err(err) = session.update_config(fps, kbps, profile).await {
+                                    limit = Some(kbps);
+                                    if let Err(err) = session.update_config(session.ack.fps, kbps, profile).await {
                                         logs_worker.warn(format!("调整码率失败: {err}"));
                                     }
                                 }
@@ -260,14 +259,58 @@ pub fn run_blocking_session(
                                         Err(err) => logs_worker.warn(format!("写入本机剪贴板失败: {err:#}")),
                                     }
                                 }
-                                Some(ClientEvent::Disconnected(reason)) => {
-                                    logs_worker.warn(format!("与 '{host_name}' 断开连接: {reason}"));
-                                    win_handle.request_close();
-                                    break;
-                                }
-                                None => {
-                                    win_handle.request_close();
-                                    break;
+                                ended => {
+                                    let lost = match ended {
+                                        Some(ClientEvent::Disconnected(failure)) => failure,
+                                        _ => ConnectFailure::new(FailureKind::Interrupted, "连接已结束"),
+                                    };
+                                    logs_worker.warn(format!("与 '{host_name}' 断开连接: {lost}"));
+                                    session.close();
+                                    // Keeps the last picture, and releases what is held.
+                                    win_handle.set_reconnecting(true);
+                                    let policy = ReconnectPolicy::default();
+                                    let reconnect = policy.run(lost, || open_session(&params, &client_name));
+                                    let result = tokio::select! {
+                                        result = reconnect => result,
+                                        // Closing the window also ends the attempts.
+                                        _ = async {
+                                            while win_open_worker.load(Ordering::Acquire) {
+                                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                            }
+                                        } => break,
+                                    };
+                                    let decoder_for = |s: &ClientSession| decoder::MfH264Decoder::new(s.ack.width, s.ack.height);
+                                    let result = result.and_then(|s| match decoder_for(&s) {
+                                        Ok(decoder) => Ok((s, decoder)),
+                                        Err(err) => Err(ConnectFailure::of(&err)),
+                                    });
+                                    match result {
+                                        Ok((again, new_decoder)) => {
+                                            session = again;
+                                            decoder = new_decoder;
+                                        }
+                                        Err(failure) => {
+                                            logs_worker.error(format!("重连失败: {failure}"));
+                                            if let Ok(mut st) = status_worker.lock() {
+                                                st.last_error = Some(failure.message);
+                                            }
+                                            win_handle.request_close();
+                                            break;
+                                        }
+                                    }
+                                    // Input from before belongs to the lost session.
+                                    while input_rx.try_recv().is_ok() {}
+                                    clipboard.refresh_baseline();
+                                    if let Some(kbps) = limit {
+                                        let _ = session.update_config(session.ack.fps, kbps, profile).await;
+                                    }
+                                    let _ = session.request_keyframe().await;
+                                    route_worker = session.route.label().to_string();
+                                    if let Ok(mut st) = status_worker.lock() {
+                                        st.route_label = route_worker.clone();
+                                    }
+                                    win_handle.set_reconnecting(false);
+                                    logs_worker.info(format!("已重新连接到 '{host_name}' [{route_worker}]"));
                                 }
                             }
                         }
@@ -285,7 +328,7 @@ pub fn run_blocking_session(
                         last_hud = Instant::now();
                     }
                 }
-                session.close();
+                session.shutdown().await;
                 drop(audio_player);
             });
         });

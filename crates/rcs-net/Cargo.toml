@@ -26,6 +26,9 @@ tracing.workspace = true
 # libopus translated to Rust, so no platform needs a C build of it.
 unsafe-libopus = "0.2"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 portable-pty = "0.9"
 

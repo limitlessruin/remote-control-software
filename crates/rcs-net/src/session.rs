@@ -1,4 +1,8 @@
 use crate::auth::Password;
+use crate::failure::{
+    ConnectFailure, FailureKind, CLOSE_BAD_LOGIN, CLOSE_LOCKED, CLOSE_LOGIN_TIMEOUT, CLOSE_STALLED, CLOSE_UNAUTHORIZED,
+    CLOSE_VERSION,
+};
 use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
 use crate::input::{ClientInput, Held};
@@ -16,7 +20,7 @@ use bytes::Bytes;
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
 use rcs_guard::{wait_text, Entry, Limiter, Place, Refusal, WaitingRoom};
 use rcs_protocol::{
-    ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
+    ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage, RelayRefusal,
     StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
 };
 use std::future::IntoFuture;
@@ -34,12 +38,8 @@ const MAX_LOGIN_BYTES: usize = 16 * 1024;
 const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 /// How often a client reports the arrival of media packets.
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
-/// Closes connections from a source that sent too many wrong passwords.
-const CLOSE_LOCKED: u32 = 3;
-const CLOSE_LOGIN_TIMEOUT: u32 = 4;
-const CLOSE_BAD_LOGIN: u32 = 5;
-/// The client keeps the connection open but no longer reads what the host sends.
-const CLOSE_STALLED: u32 = 6;
+/// The longest time to spend on telling the other side that a connection ends.
+const GOODBYE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -116,7 +116,7 @@ pub(crate) async fn open_tool(
         // Hosts close with 1 for a wrong password. Those that do not know the request drop the
         // connection, which closes it with 0.
         Err(err) => return Err(match conn.close_reason() {
-            Some(ConnectionError::ApplicationClosed(close)) if close.error_code == 1u32.into() => {
+            Some(ConnectionError::ApplicationClosed(close)) if close.error_code == CLOSE_UNAUTHORIZED.into() => {
                 anyhow!("连接密码不正确，请确认两台设备的连接密码一致，并且 RCS 都已更新")
             }
             Some(ConnectionError::ApplicationClosed(close)) if close.reason.is_empty() => {
@@ -572,6 +572,13 @@ impl HostServer {
         }
         self.endpoint.close(0u32.into(), b"host shutdown");
     }
+
+    /// Like [`Self::close`], and waits until the clients have been told. Use it before the runtime
+    /// ends, because they would otherwise only notice after 15 seconds.
+    pub async fn shutdown(&self) {
+        self.close();
+        let _ = tokio::time::timeout(GOODBYE, self.endpoint.wait_idle()).await;
+    }
 }
 
 /// What every way into the host has to pass.
@@ -602,14 +609,26 @@ impl Default for Limits {
     }
 }
 
+/// Why a client may not enter: what the connection is closed with, and what the client is told.
+struct Denied {
+    code: u32,
+    reason: String,
+}
+
 impl Gate {
-    fn admit(&self, conn: &Connection, version: u32, proof: &str) -> Result<(), Refusal> {
+    fn admit(&self, conn: &Connection, version: u32, proof: &str) -> Result<(), Denied> {
         // Says nothing about the password, so it does not count as a guess.
         if version != PROTOCOL_VERSION {
-            return Err(Refusal::WrongPassword);
+            return Err(Denied { code: CLOSE_VERSION, reason: "两端 RCS 版本不兼容，请都更新到最新版".into() });
         }
         let source = self.socket.source_ip(conn.remote_address());
-        self.limits.limiter.attempt(source, || self.password.accepts_client(conn, proof))
+        self.limits.limiter.attempt(source, || self.password.accepts_client(conn, proof)).map_err(|refusal| match refusal {
+            // Older apps look for this text.
+            Refusal::WrongPassword => {
+                Denied { code: CLOSE_UNAUTHORIZED, reason: "invalid protocol version or token".into() }
+            }
+            Refusal::Locked(wait) => Denied { code: CLOSE_LOCKED, reason: locked_message(wait) },
+        })
     }
 }
 
@@ -653,20 +672,14 @@ async fn login(conn: &Connection, config: &HostServerConfig, gate: &Gate) -> Res
             return Ok(None);
         }
         ControlMessage::OpenTools { protocol_version, token } => {
-            match gate.admit(conn, protocol_version, &token) {
-                Ok(()) => {}
-                Err(Refusal::WrongPassword) => {
-                    conn.close(1u32.into(), b"unauthorized");
-                    return Err(anyhow!("rejected tool connection from {peer_addr}"));
-                }
-                Err(Refusal::Locked(wait)) => {
-                    let reason = locked_message(wait);
-                    let answer = ControlMessage::ToolsReady(Err(reason.clone()));
-                    write_control(&mut send, &answer).await?;
+            if let Err(Denied { code, reason }) = gate.admit(conn, protocol_version, &token) {
+                // Clients have their own text for a wrong password.
+                if code != CLOSE_UNAUTHORIZED {
+                    write_control(&mut send, &ControlMessage::ToolsReady(Err(reason.clone()))).await?;
                     finish_answer(&mut send).await?;
-                    conn.close(CLOSE_LOCKED.into(), reason.as_bytes());
-                    return Err(anyhow!("rejected tool connection from {peer_addr}: {reason}"));
                 }
+                conn.close(code.into(), reason.as_bytes());
+                return Err(anyhow!("rejected tool connection from {peer_addr}: {reason}"));
             }
             let refusal = tools::refusal(password);
             let answer = refusal.map_or(Ok(()), |reason| Err(reason.into()));
@@ -685,14 +698,10 @@ async fn login(conn: &Connection, config: &HostServerConfig, gate: &Gate) -> Res
         }
     };
 
-    if let Err(refusal) = gate.admit(conn, hello.protocol_version, &hello.token) {
-        let locked = match refusal {
-            Refusal::WrongPassword => None,
-            Refusal::Locked(wait) => Some(locked_message(wait)),
-        };
+    if let Err(Denied { code, reason }) = gate.admit(conn, hello.protocol_version, &hello.token) {
         let ack = HelloAck {
             accepted: false,
-            reason: Some(locked.clone().unwrap_or_else(|| "invalid protocol version or token".into())),
+            reason: Some(reason.clone()),
             host_name: config.host_name.clone(),
             width: config.width,
             height: config.height,
@@ -701,13 +710,9 @@ async fn login(conn: &Connection, config: &HostServerConfig, gate: &Gate) -> Res
             audio_codec: config.audio_codec,
         };
         let _ = write_control(&mut send, &ControlMessage::HelloAck(ack)).await;
-        if let Some(reason) = locked {
-            let _ = finish_answer(&mut send).await;
-            conn.close(CLOSE_LOCKED.into(), reason.as_bytes());
-            return Err(anyhow!("rejected client {peer_addr}: {reason}"));
-        }
-        conn.close(1u32.into(), b"unauthorized");
-        return Err(anyhow!("rejected client {peer_addr}: bad token or version"));
+        let _ = finish_answer(&mut send).await;
+        conn.close(code.into(), reason.as_bytes());
+        return Err(anyhow!("rejected client {peer_addr}: {reason}"));
     }
 
     let opus = features & FEATURE_OPUS_AUDIO != 0;
@@ -884,7 +889,7 @@ pub enum ClientEvent {
     VideoFrame(ReassembledFrame),
     AudioFrame(ReassembledFrame),
     ClipboardText(String),
-    Disconnected(String),
+    Disconnected(ConnectFailure),
 }
 
 /// What a connection attempt is doing, reported as it happens.
@@ -1081,10 +1086,16 @@ impl ClientSession {
                 reason,
                 ..
             } => {
-                return Err(anyhow!(
-                    "relay rejected connection to '{target_device_id}': {}",
-                    reason.unwrap_or_else(|| "unknown".into())
-                ));
+                let refusal = RelayRefusal::from(reason.as_deref().unwrap_or("unknown"));
+                let kind = match refusal {
+                    RelayRefusal::WrongToken => FailureKind::WrongRelayPassword,
+                    RelayRefusal::LockedOut(_) => FailureKind::LockedOut,
+                    RelayRefusal::Offline { .. } => FailureKind::Offline,
+                    RelayRefusal::Busy => FailureKind::Interrupted,
+                    RelayRefusal::Other(_) => FailureKind::Unknown,
+                };
+                let message = format!("relay rejected connection to '{target_device_id}': {refusal}");
+                return Err(ConnectFailure::new(kind, message).into());
             }
             other => return Err(anyhow!("unexpected relay response: {other:?}")),
         };
@@ -1163,6 +1174,8 @@ impl ClientSession {
         client_name: String,
         profile: StreamProfile,
     ) -> Result<Self> {
+        // A closed connection says more than the stream that broke because of it.
+        let failed = |err: anyhow::Error| closed_by(&conn, err);
         let (mut send, mut recv) = conn.open_bi().await.context("open control stream")?;
 
         let hello = Hello {
@@ -1185,18 +1198,22 @@ impl ClientSession {
         };
         let hello = ControlMessage::Hello(hello)
             .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO | FEATURE_DISPLAY_SWITCH)?;
-        write_frame(&mut send, &hello).await?;
+        write_frame(&mut send, &hello).await.map_err(failed)?;
 
-        let (reply, features) = ControlMessage::from_bytes_with_features(&read_frame(&mut recv).await?)?;
+        let reply = read_frame(&mut recv).await.map_err(failed)?;
+        let (reply, features) = ControlMessage::from_bytes_with_features(&reply)?;
         let ack = match reply {
             ControlMessage::HelloAck(ack) => ack,
             other => return Err(anyhow!("unexpected handshake response: {other:?}")),
         };
         if !ack.accepted {
-            return Err(anyhow!(
-                "host rejected session: {}",
-                ack.reason.unwrap_or_else(|| "unknown".into())
-            ));
+            // The code that follows tells the reason. Hosts have always sent one.
+            let kind = match tokio::time::timeout(Duration::from_secs(1), conn.closed()).await {
+                Ok(closed) => FailureKind::of_connection(&closed),
+                Err(_) => FailureKind::WrongPassword,
+            };
+            let reason = ack.reason.unwrap_or_else(|| "unknown".into());
+            return Err(ConnectFailure::new(kind, format!("host rejected session: {reason}")).into());
         }
         password.check_host(&conn, ack.reason.as_deref())?;
 
@@ -1210,6 +1227,7 @@ impl ClientSession {
         // Task 1: control stream receiver
         let ctrl_events = events_tx.clone();
         let ctrl_rtt = rtt_us.clone();
+        let ctrl_conn = conn.clone();
         tokio::spawn(async move {
             loop {
                 match read_control(&mut recv).await {
@@ -1223,7 +1241,7 @@ impl ClientSession {
                     Ok(_) => {}
                     Err(err) => {
                         let _ = ctrl_events
-                            .send(ClientEvent::Disconnected(err.to_string()))
+                            .send(ClientEvent::Disconnected(ConnectFailure::of(&closed_by(&ctrl_conn, err))))
                             .await;
                         break;
                     }
@@ -1310,7 +1328,7 @@ impl ClientSession {
                     }
                     Err(err) => {
                         let _ = dg_events
-                            .send(ClientEvent::Disconnected(err.to_string()))
+                            .send(ClientEvent::Disconnected(ConnectFailure::of(&err.into())))
                             .await;
                         break;
                     }
@@ -1409,6 +1427,17 @@ impl ClientSession {
         self.conn.close(0u32.into(), b"client disconnect");
         self.endpoint.close(0u32.into(), b"client shutdown");
     }
+
+    /// Like [`Self::close`], and waits until the host has been told. See [`HostServer::shutdown`].
+    pub async fn shutdown(&self) {
+        self.close();
+        let _ = tokio::time::timeout(GOODBYE, self.endpoint.wait_idle()).await;
+    }
+}
+
+/// Replaces an error by the reason why the connection was closed, if it was.
+fn closed_by(conn: &Connection, err: anyhow::Error) -> anyhow::Error {
+    conn.close_reason().map_or(err, anyhow::Error::from)
 }
 
 async fn race_direct_connect(
@@ -1445,6 +1474,7 @@ async fn race_direct_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconnectPolicy;
     use rcs_protocol::{
         MouseButton,
         decode_probe, decode_relay_data, decode_relay_reg, encode_probe_ack, PeerInfo,
@@ -2329,6 +2359,109 @@ mod tests {
         host.close();
     }
 
+    /// Lets a session that ended come back, quickly enough for a test.
+    const QUICK: ReconnectPolicy = ReconnectPolicy {
+        first_delay: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+        patience: Duration::from_secs(5),
+        limit: Duration::from_secs(10),
+    };
+
+    async fn next_video(session: &mut ClientSession) -> Result<Bytes, ConnectFailure> {
+        let next = async {
+            loop {
+                match session.next_event().await.expect("no reason given") {
+                    ClientEvent::VideoFrame(frame) => return Ok(frame.data),
+                    ClientEvent::Disconnected(failure) => return Err(failure),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), next).await.expect("nothing happened")
+    }
+
+    /// Starts a host on a port that an earlier one may still be giving back.
+    async fn restart_host(addr: SocketAddr, password: &str) -> HostServer {
+        let start = Instant::now();
+        while std::net::UdpSocket::bind(addr).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the port stays in use");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        test_host(&addr.to_string(), password)
+    }
+
+    #[tokio::test]
+    async fn a_session_comes_back_after_the_host_restarts() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let mut session = connect(addr, "private").await.unwrap();
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, b"before").await;
+        assert_eq!(next_video(&mut session).await.unwrap(), "before");
+
+        host.close();
+        drop(host);
+        let lost = next_video(&mut session).await.unwrap_err();
+        assert_eq!(lost.kind, FailureKind::HostClosed, "{lost}");
+        drop(session);
+        let restart = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            restart_host(addr, "private").await
+        };
+        let (session, host) = tokio::join!(QUICK.run(lost, || connect(addr, "private")), restart);
+        let mut session = session.unwrap();
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, b"after").await;
+        assert_eq!(next_video(&mut session).await.unwrap(), "after");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn refused_clients_try_only_once() {
+        let start = Instant::now();
+        let (time, clock) = rcs_guard::manual_clock();
+        let host = limited_host(
+            "127.0.0.1:0",
+            "changed",
+            Limits { limiter: Limiter::new(Default::default(), clock), ..Limits::default() },
+        );
+        let addr = host.local_addr().unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let reconnect = |password: &'static str| {
+            attempts.set(0);
+            let lost = ConnectFailure::new(FailureKind::Interrupted, "lost");
+            let attempts = &attempts;
+            async move {
+                let connect = || {
+                    attempts.set(attempts.get() + 1);
+                    connect(addr, password)
+                };
+                QUICK.run(lost, connect).await.err().expect("got in").kind
+            }
+        };
+        for _ in 0..5 {
+            assert_eq!(reconnect("old").await, FailureKind::WrongPassword);
+            assert_eq!(attempts.get(), 1);
+        }
+        assert_eq!(reconnect("changed").await, FailureKind::LockedOut);
+        assert_eq!(attempts.get(), 1);
+        *time.lock().unwrap() += Duration::from_secs(30);
+        connect(addr, "changed").await.unwrap().close();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn an_incompatible_version_is_told_apart_from_a_wrong_password() {
+        let host = test_host("127.0.0.1:0", "private");
+        let (_endpoint, conn) = silent(host.local_addr().unwrap()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let request = ControlMessage::OpenTools { protocol_version: PROTOCOL_VERSION + 1, token: "x".into() };
+        write_control(&mut send, &request).await.unwrap();
+        let answer = read_control(&mut recv).await.unwrap();
+        assert!(matches!(&answer, ControlMessage::ToolsReady(Err(text)) if text.contains("版本不兼容")), "{answer:?}");
+        assert_eq!(close_code(&conn).await, CLOSE_VERSION.into());
+        host.close();
+    }
+
     #[test]
     fn deriving_the_key_is_quick_enough() {
         let start = Instant::now();
@@ -2372,6 +2505,7 @@ mod tests {
         });
         let err = connect(addr, "private").await.err().unwrap();
         assert!(err.to_string().contains("host identity not verified"), "{err:#}");
+        assert_eq!(ConnectFailure::of(&err).kind, FailureKind::HostNotVerified);
         let seen = impostor.await.unwrap();
         assert!(!seen.contains("private"));
         // What it saw does not open the real host either.

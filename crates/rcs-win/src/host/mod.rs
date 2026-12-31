@@ -403,7 +403,7 @@ async fn run_host_async(
     for event in server.release_held() {
         input::inject_input(&event, *bounds.lock().unwrap());
     }
-    server.close();
+    server.shutdown().await;
     let _ = video_thread.join();
     if let Some(h) = audio_thread {
         let _ = h.join();

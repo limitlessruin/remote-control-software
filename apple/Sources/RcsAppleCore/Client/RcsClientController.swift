@@ -44,7 +44,29 @@ public enum ClientConnectionState: Equatable {
     case disconnected
     case connecting
     case connected(FfiSessionInfo)
-    case failed(String)
+    /// The session was lost and comes back if possible. Its last picture stays on screen.
+    case reconnecting(FfiSessionInfo)
+    case failed(ConnectionFailure)
+
+    /// The session on screen, also while it is being brought back.
+    public var session: FfiSessionInfo? {
+        switch self {
+        case let .connected(info), let .reconnecting(info): return info
+        case .disconnected, .connecting, .failed: return nil
+        }
+    }
+
+    public var isReconnecting: Bool {
+        if case .reconnecting = self { return true }
+        return false
+    }
+}
+
+/// All it takes to connect, and to connect again.
+struct ConnectionRequest {
+    let profile: RcsProfileChoice
+    let key: String
+    let connector: @Sendable (ConnectCancel, RcsClientCallback) throws -> RcsClient
 }
 
 public struct ClientHudMetrics: Equatable {
@@ -137,6 +159,12 @@ public final class RcsClientController: ObservableObject {
     /// The relay has answered at least once, so a device missing from `onlinePeers` is not registered.
     @Published public private(set) var hasPeerList = false
     private var pendingConnect: ConnectCancel?
+    private let reconnectPolicy: ReconnectPolicy
+    private var request: ConnectionRequest?
+    private var lostAt: ContinuousClock.Instant?
+    private var reconnectAttempts = 0
+    /// Waits for the next attempt, or for the current one to take too long.
+    private var reconnectTimer: Task<Void, Never>?
     private var peerQuery = 0
     @Published public private(set) var metrics = ClientHudMetrics()
     @Published public private(set) var onlinePeers: [FfiPeerInfo] = []
@@ -188,7 +216,8 @@ public final class RcsClientController: ObservableObject {
     private var decodedFramesSinceTick: UInt64 = 0
     private var lastTickTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
 
-    public init() {
+    public init(reconnectPolicy: ReconnectPolicy = ReconnectPolicy()) {
+        self.reconnectPolicy = reconnectPolicy
         decoder.onFrameDecoded = { [weak self] pixelBuffer, _ in
             guard let self else { return }
             self.frameStore.update(pixelBuffer: pixelBuffer)
@@ -215,17 +244,14 @@ public final class RcsClientController: ObservableObject {
         if decodedSize.width > 0 && decodedSize.height > 0 {
             return decodedSize
         }
-        if case let .connected(info) = state {
+        if let info = state.session {
             return CGSize(width: CGFloat(info.width), height: CGFloat(info.height))
         }
         return CGSize(width: 1920, height: 1080)
     }
 
     public var activeRoute: FfiConnectionRoute? {
-        if case let .connected(info) = state {
-            return info.route
-        }
-        return nil
+        state.session?.route
     }
 
     public func listOnlinePeers(relayAddr: String, token: String) async throws -> [FfiPeerInfo] {
@@ -286,11 +312,11 @@ public final class RcsClientController: ObservableObject {
         disconnect()
         let trimmedAddr = serverAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAddr.isEmpty else {
-            state = .failed("Please enter a host address (e.g. 100.112.200.79:29500)")
+            fail("Please enter a host address (e.g. 100.112.200.79:29500)")
             return
         }
 
-        startConnection(profile: profile, key: wallpaperKey ?? "addr:" + trimmedAddr) { cancel, bridge in
+        start(ConnectionRequest(profile: profile, key: wallpaperKey ?? "addr:" + trimmedAddr) { cancel, bridge in
             try RcsClient.connect(
                 serverAddr: trimmedAddr,
                 token: token,
@@ -299,7 +325,7 @@ public final class RcsClientController: ObservableObject {
                 cancel: cancel,
                 callback: bridge
             )
-        }
+        })
     }
 
     public func connectViaRelay(
@@ -316,18 +342,18 @@ public final class RcsClientController: ObservableObject {
         let trimmedRelay = relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRelay.isEmpty else {
-            state = .failed("Please enter a public relay server address (e.g. IP:29600)")
+            fail("Please enter a public relay server address (e.g. IP:29600)")
             return
         }
         guard !trimmedDeviceId.isEmpty else {
-            state = .failed("Please enter a target Device ID (e.g. 123-456-789)")
+            fail("Please enter a target Device ID (e.g. 123-456-789)")
             return
         }
 
         let trimmedName = clientName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedName = trimmedName.isEmpty ? Self.defaultClientName() : trimmedName
 
-        startConnection(profile: profile, key: wallpaperKey ?? "id:" + trimmedDeviceId) { cancel, bridge in
+        start(ConnectionRequest(profile: profile, key: wallpaperKey ?? "id:" + trimmedDeviceId) { cancel, bridge in
             try RcsClient.connectViaRelay(
                 relayAddr: trimmedRelay,
                 relayToken: relayToken,
@@ -339,19 +365,16 @@ public final class RcsClientController: ObservableObject {
                 cancel: cancel,
                 callback: bridge
             )
-        }
+        })
     }
 
-    private func startConnection(
-        profile: RcsProfileChoice,
-        key: String,
-        connector: @escaping @Sendable (ConnectCancel, RcsClientCallback) throws -> RcsClient
-    ) {
-        attempt += 1
-        let current = attempt
-        let cancel = ConnectCancel()
-        pendingConnect = cancel
-        connectStage = nil
+    private func fail(_ message: String) {
+        state = .failed(ConnectionFailure(kind: .unknown, message: message))
+    }
+
+    func start(_ request: ConnectionRequest) {
+        self.request = request
+        let profile = request.profile
         state = .connecting
         sessionProfile = profile
         bitrateLimit = profile.defaultBitrateKbps
@@ -364,6 +387,17 @@ public final class RcsClientController: ObservableObject {
         isGamingMode = (profile == .gaming)
         #endif
         frameStore.clear()
+        open(request)
+    }
+
+    private func open(_ request: ConnectionRequest) {
+        attempt += 1
+        let current = attempt
+        let key = request.key
+        let connector = request.connector
+        let cancel = ConnectCancel()
+        pendingConnect = cancel
+        connectStage = nil
 
         let bridge = ClientCallbackBridge()
         bridge.wallpaperKey = key
@@ -372,7 +406,7 @@ public final class RcsClientController: ObservableObject {
 
         bridge.onStage = { [weak self] stage in
             Task { @MainActor [weak self] in
-                guard let self, self.attempt == current, self.state == .connecting else { return }
+                guard let self, self.attempt == current, self.isOpening else { return }
                 self.connectStage = stage
             }
         }
@@ -406,9 +440,8 @@ public final class RcsClientController: ObservableObject {
         bridge.onDisconnect = { [weak self] reason in
             Task { @MainActor [weak self] in
                 guard let self, self.attempt == current else { return }
-                if case .connected = self.state {
-                    self.teardownSession()
-                    self.state = .failed("Disconnected: \(reason)")
+                if case let .connected(info) = self.state {
+                    self.sessionLost(info, ConnectionFailure(coded: reason))
                 }
             }
         }
@@ -420,10 +453,12 @@ public final class RcsClientController: ObservableObject {
                 let connectedClient = try connector(cancel, bridge)
                 let info = connectedClient.sessionInfo()
                 await MainActor.run { [weak self] in
-                    guard let self, self.attempt == current, self.state == .connecting else {
+                    guard let self, self.attempt == current, self.isOpening else {
                         connectedClient.disconnect()
                         return
                     }
+                    let isBack = self.state.isReconnecting
+                    self.endReconnecting()
                     self.pendingConnect = nil
                     self.client = connectedClient
                     let recent = WallpaperCache.recentKeys.filter { $0 != key }
@@ -437,16 +472,75 @@ public final class RcsClientController: ObservableObject {
                     self.audioPlayer.start()
                     self.gamepadMonitor.start()
                     self.startStatsTimer()
+                    if isBack && self.bitrateLimit != request.profile.defaultBitrateKbps {
+                        self.setBitrateLimit(self.bitrateLimit)
+                    }
                     try? connectedClient.requestKeyframe()
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self, self.attempt == current, self.state == .connecting else { return }
-                    self.teardownSession()
-                    self.state = .failed(error.localizedDescription)
+                    guard let self, self.attempt == current, self.isOpening else { return }
+                    var failure = ConnectionFailure(error)
+                    if self.state.isReconnecting {
+                        // The user's own cancelling ends the attempt before this, so it was the timer.
+                        if failure.kind == .cancelled {
+                            failure = ConnectionFailure(kind: .interrupted, message: "对方没有及时回应")
+                        }
+                        self.tryAgain(after: failure)
+                    } else {
+                        self.teardownSession()
+                        self.state = .failed(failure)
+                    }
                 }
             }
         }
+    }
+
+    /// Whether the result of an attempt is still wanted.
+    private var isOpening: Bool {
+        client == nil && (state == .connecting || state.isReconnecting)
+    }
+
+    // MARK: - Reconnecting
+
+    /// Keeps the last picture and the settings of the session, and stops everything else.
+    private func sessionLost(_ info: FfiSessionInfo, _ failure: ConnectionFailure) {
+        releaseHeldInput()
+        closeClient()
+        state = .reconnecting(info)
+        lostAt = .now
+        reconnectAttempts = 0
+        tryAgain(after: failure)
+    }
+
+    private func tryAgain(after failure: ConnectionFailure) {
+        reconnectTimer?.cancel()
+        let elapsed = lostAt.map { ContinuousClock.now - $0 } ?? .zero
+        let seconds = elapsed / .seconds(1)
+        guard let request,
+              let delay = reconnectPolicy.delay(after: failure.kind, attempts: reconnectAttempts, elapsed: seconds)
+        else {
+            teardownSession()
+            state = .failed(ReconnectPolicy.final(failure))
+            return
+        }
+        reconnectAttempts += 1
+        let patience = min(reconnectPolicy.patience, reconnectPolicy.limit - seconds - delay)
+        reconnectTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            self.open(request)
+            let cancel = self.pendingConnect
+            try? await Task.sleep(for: .seconds(patience))
+            guard !Task.isCancelled else { return }
+            cancel?.cancel()
+        }
+    }
+
+    private func endReconnecting() {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
+        lostAt = nil
     }
 
     public static func defaultClientName() -> String {
@@ -482,6 +576,14 @@ public final class RcsClientController: ObservableObject {
     }
 
     private func teardownSession() {
+        endReconnecting()
+        request = nil
+        closeClient()
+        frameStore.clear()
+        isGamingMode = false
+    }
+
+    private func closeClient() {
         pendingConnect?.cancel()
         pendingConnect = nil
         connectStage = nil
@@ -490,16 +592,16 @@ public final class RcsClientController: ObservableObject {
         gamepadMonitor.stop()
         audioPlayer.stop()
         decoder.invalidate()
-        frameStore.clear()
 
         if let activeClient = client {
             activeClient.disconnect()
             client = nil
+            // Releasing it waits a moment for the host to be told, which must not hold up the app.
+            Task.detached { withExtendedLifetime(activeClient) {} }
         }
         heldInputs = HeldInputs()
         callbackBridge = nil
         lastSyncedClipboardText = nil
-        isGamingMode = false
         metrics = ClientHudMetrics()
     }
 

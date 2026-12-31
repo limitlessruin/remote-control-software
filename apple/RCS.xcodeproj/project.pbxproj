@@ -11,10 +11,12 @@
 		084EEBC3C443975F63218402 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 10EDF581ABBE5F50B422A38C /* WebKit.framework */; };
 		09DB86D3EA24704E90821C0D /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585B86807E432F36963C7653 /* MetalVideoView.swift */; };
 		0A794E9D1FE1F6F6AE953727 /* H264VideoToolboxEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF1E2DA1D0DCF58EB364D9A2 /* H264VideoToolboxEncoder.swift */; };
+		0CEB915F45C0C13547379619 /* Reconnect.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BADD8F47866309EF19E884F /* Reconnect.swift */; };
 		0F5E979A4D8B899F3BF4596B /* RcsFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */; };
 		109A378CFA5116963EAD4BD3 /* index.html in Resources */ = {isa = PBXBuildFile; fileRef = 5E2EE3BD2497D75B78B0D825 /* index.html */; };
 		18804A9624D57868FB331F41 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 10EDF581ABBE5F50B422A38C /* WebKit.framework */; };
 		1A0115BDEB4C3454F9FB90CA /* H264AnnexBParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39E669600D7630B546A6C9C5 /* H264AnnexBParser.swift */; };
+		1B1F7BB9153006AF0CA37F22 /* Reconnect.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BADD8F47866309EF19E884F /* Reconnect.swift */; };
 		1D3E46406FFF37FEEEF85220 /* GameController.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 567738EAEC1CF625343519B4 /* GameController.framework */; };
 		2526519288E95BB0079B1A88 /* RcsAppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8AA13D0299E9C2E9CF48E57 /* RcsAppStore.swift */; };
 		271D155CF289BAD4DE17024A /* RcsClientController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AEBDA558F9C764A32FF467C /* RcsClientController.swift */; };
@@ -143,6 +145,7 @@
 		3D12F27D7AB8F44BB88BFD15 /* RcsFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = RcsFFI.xcframework; path = Frameworks/RcsFFI.xcframework; sourceTree = "<group>"; };
 		3F9F7679CA9D43A81706ECDC /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		415EC564745F827783594CC1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		4BADD8F47866309EF19E884F /* Reconnect.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reconnect.swift; sourceTree = "<group>"; };
 		556775937176FF5A3A60DBA8 /* libRcsFFI.a */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = archive.ar; path = libRcsFFI.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		567738EAEC1CF625343519B4 /* GameController.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = GameController.framework; path = System/Library/Frameworks/GameController.framework; sourceTree = SDKROOT; };
 		585B86807E432F36963C7653 /* MetalVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoView.swift; sourceTree = "<group>"; };
@@ -252,6 +255,7 @@
 			isa = PBXGroup;
 			children = (
 				0AEBDA558F9C764A32FF467C /* RcsClientController.swift */,
+				4BADD8F47866309EF19E884F /* Reconnect.swift */,
 			);
 			path = Client;
 			sourceTree = "<group>";
@@ -666,6 +670,7 @@
 				50AC147258156677E22E13BE /* PcmAudioPlayer.swift in Sources */,
 				271D155CF289BAD4DE17024A /* RcsClientController.swift in Sources */,
 				8320B54D685876543B609689 /* RcsHostController.swift in Sources */,
+				0CEB915F45C0C13547379619 /* Reconnect.swift in Sources */,
 				BA4160B5ED4D2359FE05D09E /* ScreenCaptureHost.swift in Sources */,
 				3E2170C538C4BC08F89A60BF /* StillFrameRefiner.swift in Sources */,
 			);
@@ -685,6 +690,7 @@
 				DFEFE7E093F2AE52AA7D68FD /* PcmAudioPlayer.swift in Sources */,
 				9F6A24094AB4333E0EE09D34 /* RcsClientController.swift in Sources */,
 				968044D284AEDA00C52A59EE /* RcsHostController.swift in Sources */,
+				1B1F7BB9153006AF0CA37F22 /* Reconnect.swift in Sources */,
 				4EB46C955C273D43A9C9EF37 /* ScreenCaptureHost.swift in Sources */,
 				784092C4070DE524C3B60A3B /* StillFrameRefiner.swift in Sources */,
 			);

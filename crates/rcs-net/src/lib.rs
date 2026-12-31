@@ -1,4 +1,6 @@
 mod auth;
+mod failure;
+mod reconnect;
 pub mod bandwidth;
 pub mod feedback;
 pub mod files;
@@ -16,6 +18,8 @@ mod terminal;
 pub mod tls;
 pub mod tools;
 
+pub use failure::{ConnectFailure, FailureKind};
+pub use reconnect::ReconnectPolicy;
 pub use fragment::{
     fragment_media_frame, fragment_media_frame_default, FrameReassembler, ReassembleOutput,
     ReassembledFrame,
