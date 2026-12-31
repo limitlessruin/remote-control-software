@@ -2,7 +2,6 @@ use crate::auth::Password;
 use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
 use crate::input::{ClientInput, Held};
-use crate::limiter::{Limiter, Refusal};
 use crate::media_link::MediaLink;
 use crate::opus::{AudioReceiver, Encoder, FRAME_BYTES};
 use crate::relay_client::{
@@ -12,10 +11,10 @@ use crate::relay_client::{
 use crate::relay_socket::{canonical, make_client_socket, make_host_socket, RcsUdpSocket};
 use crate::tools;
 use crate::tls::{make_client_config, make_server_config, trust};
-use crate::waiting::{Entry, Place, WaitingRoom};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
+use rcs_guard::{wait_text, Entry, Limiter, Place, Refusal, WaitingRoom};
 use rcs_protocol::{
     ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
     StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
@@ -615,9 +614,7 @@ impl Gate {
 }
 
 fn locked_message(wait: Duration) -> String {
-    let seconds = wait.as_millis().div_ceil(1000);
-    let wait = if seconds > 90 { format!("{} 分钟", seconds.div_ceil(60)) } else { format!("{seconds} 秒") };
-    format!("连接密码错误次数过多，请在 {wait}后再试")
+    format!("连接密码错误次数过多，请在 {}后再试", wait_text(wait))
 }
 
 /// Ends the stream and waits a little until the client has all of it. Closing the connection
@@ -1867,7 +1864,7 @@ mod tests {
 
     #[tokio::test]
     async fn guessing_locks_sessions_and_tools_together() {
-        let (time, clock) = crate::limiter::test_clock();
+        let (time, clock) = rcs_guard::manual_clock();
         let host = limited_host(
             "127.0.0.1:0",
             "private",
@@ -2292,15 +2289,6 @@ mod tests {
         texts.await.unwrap();
         pings.await.unwrap();
         host.close();
-    }
-
-    #[test]
-    fn the_wait_is_rounded_up() {
-        let message = |ms| locked_message(Duration::from_millis(ms));
-        assert!(message(1).contains("1 秒后"));
-        assert!(message(30_000).contains("30 秒后"));
-        assert!(message(90_001).contains("2 分钟后"));
-        assert!(message(900_000).contains("15 分钟后"));
     }
 
     async fn connect(addr: SocketAddr, password: &str) -> Result<ClientSession> {

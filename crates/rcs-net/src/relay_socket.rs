@@ -42,6 +42,8 @@ struct RelayRoute {
     session_id: u64,
     local_role: u8,
     relay_udp_addr: SocketAddr,
+    /// Where the relay says the client is. Only from the connection to the configured relay.
+    client_ip: Option<IpAddr>,
 }
 
 /// More than a host has sessions. The relay can announce new ones without end.
@@ -72,21 +74,26 @@ impl Routes {
         insert_bounded(&mut self.registered, MAX_REGISTERED_ROUTES, vaddr, (route, self.time));
     }
 
-    /// Notes that a packet arrived that claims to belong to `route`.
-    fn receive(&mut self, vaddr: SocketAddr, route: RelayRoute) {
+    /// Notes that a packet arrived that claims to belong to `route`. Returns whether it does.
+    fn receive(&mut self, vaddr: SocketAddr, route: RelayRoute) -> bool {
         self.time += 1;
         let known = match self.registered.get_mut(&vaddr) {
             Some(known) => Some(known),
             None => self.discovered.get_mut(&vaddr),
         };
         match known {
-            // Packets from elsewhere neither change a route nor keep it.
+            // Packets from elsewhere would count as those of the client.
             Some((known, last_used)) => {
-                if known.relay_udp_addr == route.relay_udp_addr {
+                let genuine = known.relay_udp_addr == route.relay_udp_addr;
+                if genuine {
                     *last_used = self.time;
                 }
+                genuine
             }
-            None => insert_bounded(&mut self.discovered, MAX_DISCOVERED_ROUTES, vaddr, (route, self.time)),
+            None => {
+                insert_bounded(&mut self.discovered, MAX_DISCOVERED_ROUTES, vaddr, (route, self.time));
+                true
+            }
         }
     }
 }
@@ -178,11 +185,12 @@ impl RcsUdpSocket {
     }
 
     /// Where the packets of a Quinn peer really come from. Each relayed session has a virtual
-    /// address of its own, so those count as the relay, or as whoever imitates one.
+    /// address of its own. Older relays do not tell where the client is, so there those sessions
+    /// count as the relay. Without registration they count as whoever sent the packets.
     pub(crate) fn source_ip(&self, peer: SocketAddr) -> IpAddr {
         let peer = canonical(peer);
         let route = self.routes.read().ok().and_then(|routes| routes.get(&peer));
-        route.map_or(peer, |route| route.relay_udp_addr).ip()
+        route.map_or(peer.ip(), |route| route.client_ip.unwrap_or(route.relay_udp_addr.ip()))
     }
 
     /// Registers a relayed session and returns its virtual `SocketAddr` for Quinn.
@@ -191,11 +199,22 @@ impl RcsUdpSocket {
         session_id: u64,
         relay_udp_addr: SocketAddr,
     ) -> SocketAddr {
+        self.register_client_route(session_id, relay_udp_addr, None)
+    }
+
+    /// For a host that the relay told about a client.
+    pub(crate) fn register_client_route(
+        &self,
+        session_id: u64,
+        relay_udp_addr: SocketAddr,
+        client_ip: Option<IpAddr>,
+    ) -> SocketAddr {
         let vaddr = virtual_addr_for_session(session_id);
         let route = RelayRoute {
             session_id,
             local_role: self.local_role,
             relay_udp_addr,
+            client_ip,
         };
         if let Ok(mut map) = self.routes.write() {
             map.register(vaddr, route);
@@ -348,12 +367,14 @@ impl AsyncUdpSocket for RcsUdpSocket {
                         }
                         if let Some((session_id, _sender_role, payload)) = decode_relay_data(pkt) {
                             let vaddr = virtual_addr_for_session(session_id);
-                            if let Ok(mut map) = self.routes.write() {
-                                map.receive(vaddr, RelayRoute {
-                                    session_id,
-                                    local_role: self.local_role,
-                                    relay_udp_addr: src,
-                                });
+                            let route = RelayRoute {
+                                session_id,
+                                local_role: self.local_role,
+                                relay_udp_addr: src,
+                                client_ip: None,
+                            };
+                            if !self.routes.write().is_ok_and(|mut routes| routes.receive(vaddr, route)) {
+                                continue;
                             }
                             let copy_len = payload.len().min(bufs[0].len());
                             bufs[0][..copy_len].copy_from_slice(&payload[..copy_len]);
@@ -435,7 +456,7 @@ mod tests {
 
     fn route(session_id: u64, from: &str) -> (SocketAddr, RelayRoute) {
         let relay_udp_addr = from.parse().unwrap();
-        (virtual_addr_for_session(session_id), RelayRoute { session_id, local_role: RELAY_ROLE_HOST, relay_udp_addr })
+        (virtual_addr_for_session(session_id), RelayRoute { session_id, local_role: RELAY_ROLE_HOST, relay_udp_addr, client_ip: None })
     }
 
     #[test]
@@ -459,7 +480,8 @@ mod tests {
         assert!(routes.get(&active).is_some());
         // A forged packet for a registered session does not redirect it.
         let (vaddr, forged) = route(2_000, "6.6.6.6:6");
-        routes.receive(vaddr, forged);
+        assert!(!routes.receive(vaddr, forged));
+        assert!(routes.receive(vaddr, relay));
         assert_eq!(routes.get(&vaddr).unwrap().relay_udp_addr, "10.0.0.1:29601".parse().unwrap());
     }
 
@@ -477,6 +499,21 @@ mod tests {
         }
         assert_eq!(routes.registered.len(), MAX_REGISTERED_ROUTES);
         assert_eq!(routes.get(&active).unwrap().relay_udp_addr, relay.relay_udp_addr);
+    }
+
+    #[tokio::test]
+    async fn only_the_relay_says_where_a_client_is() {
+        let socket = make_host_socket("127.0.0.1:0".parse().unwrap(), "", false).unwrap();
+        let relay: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let client: IpAddr = "203.0.113.7".parse().unwrap();
+        let known = socket.register_client_route(2_000, relay, Some(client));
+        let old_relay = socket.register_client_route(3_000, relay, None);
+        assert_eq!(socket.source_ip(known), client);
+        assert_eq!(socket.source_ip(old_relay), relay.ip());
+        // Somebody who imitates the relay counts as himself.
+        let (vaddr, forged) = route(4_000, "6.6.6.6:6");
+        socket.routes.write().unwrap().receive(vaddr, forged);
+        assert_eq!(socket.source_ip(vaddr), forged.relay_udp_addr.ip());
     }
 
     #[tokio::test]

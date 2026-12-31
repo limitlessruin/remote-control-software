@@ -8,6 +8,8 @@ mod clipboard;
 mod config;
 #[cfg(any(windows, test))]
 mod downmix;
+#[cfg(any(windows, test))]
+mod held;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

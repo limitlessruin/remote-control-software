@@ -1,13 +1,14 @@
-//! Slows down guessing the connection password, which anybody who reaches the port can try.
+//! Slows down guessing a password.
 use std::{
-    collections::HashMap,
+    collections::{hash_map::RandomState, HashMap},
+    hash::BuildHasher,
     net::{IpAddr, Ipv6Addr},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy)]
-pub(crate) struct Policy {
+pub struct Policy {
     /// This many wrong passwords in a row lock a source out.
     pub failures: u32,
     /// Doubles with each further failure.
@@ -35,21 +36,24 @@ struct Record {
     failures: u32,
     last_failure: Instant,
     locked_until: Instant,
+    /// Hashes of the latest wrong passwords, where they are known.
+    guesses: Vec<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     WrongPassword,
     /// The password was not even checked. Contains the remaining time.
     Locked(Duration),
 }
 
-type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+pub type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 
-pub(crate) struct Limiter {
+pub struct Limiter {
     policy: Policy,
     clock: Clock,
     sources: Mutex<HashMap<IpAddr, Record>>,
+    hasher: RandomState,
 }
 
 impl Default for Limiter {
@@ -60,12 +64,22 @@ impl Default for Limiter {
 
 impl Limiter {
     pub fn new(policy: Policy, clock: Clock) -> Self {
-        Self { policy, clock, sources: Mutex::default() }
+        Self { policy, clock, sources: Mutex::default(), hasher: RandomState::new() }
     }
 
     /// Runs `verify` unless the source is locked out. Attempts that arrive at the same time take
     /// turns, so they cannot all pass before the first failure counts.
     pub fn attempt(&self, from: IpAddr, verify: impl FnOnce() -> bool) -> Result<(), Refusal> {
+        self.attempt_hashed(from, None, verify)
+    }
+
+    /// Like [`Self::attempt`], but trying the same wrong password again does not count, because
+    /// nothing is learned from it.
+    pub fn attempt_guess(&self, from: IpAddr, guess: &str, verify: impl FnOnce() -> bool) -> Result<(), Refusal> {
+        self.attempt_hashed(from, Some(self.hasher.hash_one(guess)), verify)
+    }
+
+    fn attempt_hashed(&self, from: IpAddr, guess: Option<u64>, verify: impl FnOnce() -> bool) -> Result<(), Refusal> {
         let source = source(from);
         let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
         let now = (self.clock)();
@@ -77,12 +91,24 @@ impl Limiter {
             sources.remove(&source);
             return Ok(());
         }
+        let known = |record: &Record| guess.is_some_and(|guess| record.guesses.contains(&guess));
+        if sources.get(&source).is_some_and(|record| known(record) && !self.is_over(record, now)) {
+            return Err(Refusal::WrongPassword);
+        }
         if !sources.contains_key(&source) {
             self.make_room(&mut sources, now);
         }
-        let record = sources.entry(source).or_insert(Record { failures: 0, last_failure: now, locked_until: now });
+        let new = Record { failures: 0, last_failure: now, locked_until: now, guesses: Vec::new() };
+        let record = sources.entry(source).or_insert(new);
         if self.is_over(record, now) {
             record.failures = 0;
+            record.guesses.clear();
+        }
+        if let Some(guess) = guess {
+            if record.guesses.len() >= self.policy.failures as usize {
+                record.guesses.remove(0);
+            }
+            record.guesses.push(guess);
         }
         record.failures = record.failures.saturating_add(1);
         record.last_failure = now;
@@ -120,17 +146,22 @@ impl Limiter {
 }
 
 /// What counts as one source. An IPv6 user usually has a whole /64 network to pick addresses from.
-pub(crate) fn source(ip: IpAddr) -> IpAddr {
+pub fn source(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) >> 64 << 64).into(),
         v4 => v4,
     }
 }
 
-/// A clock that only moves when told to.
-#[cfg(test)]
-pub(crate) fn test_clock() -> (std::sync::Arc<Mutex<Instant>>, Clock) {
-    let time = std::sync::Arc::new(Mutex::new(Instant::now()));
+/// How long a lock still lasts, for people.
+pub fn wait_text(wait: Duration) -> String {
+    let seconds = wait.as_millis().div_ceil(1000);
+    if seconds > 90 { format!("{} 分钟", seconds.div_ceil(60)) } else { format!("{seconds} 秒") }
+}
+
+/// For tests: a clock that only moves when told to.
+pub fn manual_clock() -> (Arc<Mutex<Instant>>, Clock) {
+    let time = Arc::new(Mutex::new(Instant::now()));
     let read = time.clone();
     (time, Box::new(move || *read.lock().unwrap()))
 }
@@ -162,7 +193,7 @@ mod tests {
 
     #[test]
     fn locks_grow_and_end() {
-        let (time, clock) = test_clock();
+        let (time, clock) = manual_clock();
         let limiter = Limiter::new(Policy::default(), clock);
         fail(&limiter, "10.0.0.1", 5);
         for expected in [30, 60, 120, 240, 480, 900, 900] {
@@ -181,7 +212,7 @@ mod tests {
 
     #[test]
     fn success_and_time_clear_the_count() {
-        let (time, clock) = test_clock();
+        let (time, clock) = manual_clock();
         let limiter = Limiter::new(Policy::default(), clock);
         for _ in 0..3 {
             fail(&limiter, "10.0.0.1", 4);
@@ -191,6 +222,36 @@ mod tests {
         *time.lock().unwrap() += Policy::default().memory;
         fail(&limiter, "10.0.0.1", 4);
         assert_eq!(limiter.attempt(ip("10.0.0.1"), || true), Ok(()));
+    }
+
+    #[test]
+    fn repeating_a_wrong_password_is_one_guess() {
+        let (time, clock) = manual_clock();
+        let limiter = Limiter::new(Policy::default(), clock);
+        let guess = |guess: &str| limiter.attempt_guess(ip("10.0.0.1"), guess, || guess == "right");
+        // Several devices with outdated passwords do not lock out the others.
+        for _ in 0..100 {
+            for old in ["a", "b", "c", "d"] {
+                assert_eq!(guess(old), Err(WrongPassword));
+            }
+        }
+        assert_eq!(guess("right"), Ok(()));
+        for n in 0..5 {
+            assert_eq!(guess(&n.to_string()), Err(WrongPassword));
+        }
+        assert!(matches!(guess("right"), Err(Locked(_))));
+        *time.lock().unwrap() += Policy::default().first_lock;
+        assert_eq!(guess("4"), Err(WrongPassword));
+        assert_eq!(guess("5"), Err(WrongPassword));
+        assert_eq!(guess("right"), Err(Locked(2 * Policy::default().first_lock)));
+        assert!(limiter.sources.lock().unwrap().values().all(|record| record.guesses.len() <= 5));
+    }
+
+    #[test]
+    fn the_wait_is_rounded_up() {
+        let text = |ms| wait_text(Duration::from_millis(ms));
+        assert_eq!((text(1), text(30_000)), ("1 秒".into(), "30 秒".into()));
+        assert_eq!((text(90_001), text(900_000)), ("2 分钟".into(), "15 分钟".into()));
     }
 
     #[test]
@@ -219,7 +280,7 @@ mod tests {
 
     #[test]
     fn the_table_stays_small_and_keeps_locks() {
-        let (time, clock) = test_clock();
+        let (time, clock) = manual_clock();
         let limiter = Limiter::new(Policy { max_sources: 8, ..Policy::default() }, clock);
         fail(&limiter, "10.0.0.1", 5);
         for i in 0..1000u32 {

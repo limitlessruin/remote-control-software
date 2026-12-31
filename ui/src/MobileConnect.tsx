@@ -17,9 +17,9 @@ export function explain(raw: string): { title: string; hint: string; password?: 
     return { title: "中继密码不正确", hint: "请在设置里检查中继密码。", password: true };
   if (has(/host identity not verified/i))
     return { title: "无法确认对方身份", hint: "对方没能证明它知道你的连接密码，可能不是你的电脑，已停止连接。" };
-  const locked = raw.match(/密码错误次数过多，(请在 .+?后再试)/);
+  const locked = raw.match(/(中继|连接)密码错误次数过多，(请在 .+?后再试)/);
   if (locked)
-    return { title: "密码错误次数过多", hint: `对方已暂停验证密码，${locked[1]}。重试前请先核对连接密码。`, password: true };
+    return { title: `${locked[1]}密码错误次数过多`, hint: `对方已暂停验证密码，${locked[2]}。重试前请先核对${locked[1]}密码。`, password: true };
   if (has(/invalid token|bad token|version or token|unauthorized|密码不正确/i))
     return { title: "连接密码不正确", hint: "请确认手机和电脑的连接密码相同，并且电脑上的 RCS 已更新。", password: true };
   if (has(/is offline/i))

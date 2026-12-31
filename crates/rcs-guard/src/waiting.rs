@@ -6,14 +6,14 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-pub(crate) struct WaitingRoom {
+pub struct WaitingRoom {
     total: usize,
     /// Keeps one source from shutting everybody else out.
     per_source: usize,
     inside: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
-pub(crate) enum Entry {
+pub enum Entry {
     Enter(Place),
     /// The client first has to show that it receives what is sent to its address. That needs no
     /// memory here, and otherwise made-up addresses could fill the room.
@@ -22,7 +22,7 @@ pub(crate) enum Entry {
 }
 
 /// Free again once dropped.
-pub(crate) struct Place {
+pub struct Place {
     inside: Arc<Mutex<HashMap<IpAddr, usize>>>,
     source: IpAddr,
 }

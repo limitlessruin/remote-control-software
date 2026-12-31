@@ -16,6 +16,7 @@ rand = "0.8"
 rcgen.workspace = true
 ring = "0.17"
 socket2 = { version = "0.6", features = ["all"] }
+rcs-guard = { path = "../rcs-guard" }
 rcs-protocol = { path = "../rcs-protocol" }
 rustls.workspace = true
 serde.workspace = true

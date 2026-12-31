@@ -20,6 +20,10 @@ pub async fn write_relay_msg<W: AsyncWriteExt + Unpin>(
 }
 
 pub async fn read_relay_msg<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<RelayMessage> {
+    Ok(read_with_client_ip(reader).await?.0)
+}
+
+async fn read_with_client_ip<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<(RelayMessage, Option<IpAddr>)> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -28,7 +32,7 @@ pub async fn read_relay_msg<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<R
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
-    Ok(bincode::deserialize(&buf)?)
+    Ok(RelayMessage::from_bytes_with_client_ip(&buf)?)
 }
 
 /// Resolves a `host:port` string (supporting DNS names or IP literals) to a `SocketAddr`.
@@ -177,7 +181,7 @@ async fn run_host_relay_once(
 
     loop {
         // Keep partially received frames alive when a heartbeat wins the select.
-        let message = read_relay_msg(&mut reader);
+        let message = read_with_client_ip(&mut reader);
         tokio::pin!(message);
         loop {
             tokio::select! {
@@ -192,7 +196,8 @@ async fn run_host_relay_once(
                     .await?;
                 }
                 msg = &mut message => {
-                    match msg? {
+                    let (msg, client_ip) = msg?;
+                    match msg {
                         RelayMessage::IncomingConnect {
                             session_id,
                             client_public_addr,
@@ -220,7 +225,7 @@ async fn run_host_relay_once(
                             let sock_punch = udp_sock.clone();
                             tokio::spawn(async move {
                                 // Register relay endpoint immediately so fallback is instant if P2P fails
-                                sock_punch.register_relay_route(session_id, r_udp);
+                                sock_punch.register_client_route(session_id, r_udp, client_ip);
                                 tokio::join!(
                                     sock_punch.send_relay_reg(session_id, r_udp),
                                     sock_punch.send_punch_burst(&targets, session_id)

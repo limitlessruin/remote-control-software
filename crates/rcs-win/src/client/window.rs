@@ -1,4 +1,5 @@
 use crate::client::decoder::DecodedFrame;
+use crate::held::HeldInputs;
 use anyhow::Result;
 use rcs_protocol::{win_vk_to_hid, InputEvent, MouseButton};
 use std::collections::HashMap;
@@ -14,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
     RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
@@ -22,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetWindowTextW, ShowCursor, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
@@ -40,6 +42,7 @@ struct WindowState {
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     input_tx: UnboundedSender<InputEvent>,
     gaming_lock: bool,
+    held: HeldInputs,
 }
 
 static CLASS_REG: Once = Once::new();
@@ -137,6 +140,7 @@ pub fn run_window_loop(
                 can_switch,
                 quick_tx,
                 gaming_lock: false,
+                held: HeldInputs::default(),
             },
         );
 
@@ -278,12 +282,12 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_LBUTTONDOWN => send_btn(key, MouseButton::Left, true),
-        WM_LBUTTONUP => send_btn(key, MouseButton::Left, false),
-        WM_RBUTTONDOWN => send_btn(key, MouseButton::Right, true),
-        WM_RBUTTONUP => send_btn(key, MouseButton::Right, false),
-        WM_MBUTTONDOWN => send_btn(key, MouseButton::Middle, true),
-        WM_MBUTTONUP => send_btn(key, MouseButton::Middle, false),
+        WM_LBUTTONDOWN => send_btn(hwnd, MouseButton::Left, true),
+        WM_LBUTTONUP => send_btn(hwnd, MouseButton::Left, false),
+        WM_RBUTTONDOWN => send_btn(hwnd, MouseButton::Right, true),
+        WM_RBUTTONUP => send_btn(hwnd, MouseButton::Right, false),
+        WM_MBUTTONDOWN => send_btn(hwnd, MouseButton::Middle, true),
+        WM_MBUTTONUP => send_btn(hwnd, MouseButton::Middle, false),
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let btn = if xbtn == 1 {
@@ -291,7 +295,7 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 MouseButton::Forward
             };
-            send_btn(key, btn, msg == WM_XBUTTONDOWN);
+            send_btn(hwnd, btn, msg == WM_XBUTTONDOWN);
             return LRESULT(1);
         }
         WM_MOUSEWHEEL => {
@@ -343,7 +347,17 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        // From here on, releases go to another window.
+        WM_KILLFOCUS => {
+            // Otherwise the mouse would go on moving the remote pointer.
+            if is_locked(key) {
+                toggle_gaming_lock(hwnd, key);
+            }
+            release(key, HeldInputs::release);
+        }
+        WM_CAPTURECHANGED if lparam.0 != key => release(key, HeldInputs::release_buttons),
         WM_CLOSE => {
+            release(key, HeldInputs::release);
             let _ = ClipCursor(None);
             ShowCursor(true);
             let _ = DestroyWindow(hwnd);
@@ -365,7 +379,9 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
         TPM_RETURNCMD, TPM_NONOTIFY,
     };
     let Ok(menu) = CreatePopupMenu() else { return };
-    let locked = windows_map().lock().unwrap().get(&key).is_some_and(|s| s.gaming_lock);
+    // The menu gets the keyboard and the mouse until it closes.
+    release(key, HeldInputs::release);
+    let locked = is_locked(key);
     if locked {
         toggle_gaming_lock(hwnd, key);
     }
@@ -410,7 +426,12 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
     }
 }
 
+fn is_locked(key: isize) -> bool {
+    windows_map().lock().unwrap().get(&key).is_some_and(|s| s.gaming_lock)
+}
+
 unsafe fn toggle_gaming_lock(hwnd: HWND, key: isize) {
+    release(key, HeldInputs::release);
     if let Ok(mut map) = windows_map().lock() {
         if let Some(state) = map.get_mut(&key) {
             state.gaming_lock = !state.gaming_lock;
@@ -443,14 +464,41 @@ unsafe fn toggle_gaming_lock(hwnd: HWND, key: isize) {
     }
 }
 
-fn send_btn(key: isize, button: MouseButton, pressed: bool) {
+/// Captures the mouse while a button is held, so that its release arrives outside the window too.
+unsafe fn send_btn(hwnd: HWND, button: MouseButton, pressed: bool) {
+    let key = hwnd.0 as isize;
+    let has_buttons = || windows_map().lock().unwrap().get(&key).is_some_and(|s| s.held.has_buttons());
+    let before = has_buttons();
     send_ev(key, InputEvent::MouseButton { button, pressed });
+    // Both calls may run `wnd_proc`, which locks the map.
+    match (before, has_buttons()) {
+        (false, true) => {
+            SetCapture(hwnd);
+        }
+        (true, false) => {
+            let _ = ReleaseCapture();
+        }
+        _ => {}
+    }
 }
 
 fn send_ev(key: isize, event: InputEvent) {
-    if let Ok(map) = windows_map().lock() {
-        if let Some(state) = map.get(&key) {
-            let _ = state.input_tx.send(event);
+    if let Ok(mut map) = windows_map().lock() {
+        if let Some(state) = map.get_mut(&key) {
+            if state.held.update(&event) {
+                let _ = state.input_tx.send(event);
+            }
+        }
+    }
+}
+
+/// Sends the releases that `take` returns.
+fn release(key: isize, take: fn(&mut HeldInputs) -> Vec<InputEvent>) {
+    if let Ok(mut map) = windows_map().lock() {
+        if let Some(state) = map.get_mut(&key) {
+            for event in take(&mut state.held) {
+                let _ = state.input_tx.send(event);
+            }
         }
     }
 }

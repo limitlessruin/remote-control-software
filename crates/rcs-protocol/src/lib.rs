@@ -446,6 +446,33 @@ pub enum RelayMessage {
     },
 }
 
+const CLIENT_IP_MAGIC: [u8; 4] = *b"RCSI";
+
+impl RelayMessage {
+    /// Appends where the relay saw the client. Hosts that do not know this ignore the extra bytes.
+    pub fn to_bytes_with_client_ip(&self, ip: IpAddr) -> Result<Vec<u8>, ProtocolError> {
+        let mut out = bincode::serialize(self)?;
+        out.extend_from_slice(&CLIENT_IP_MAGIC);
+        let ip = match ip {
+            IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            IpAddr::V6(ip) => ip,
+        };
+        out.extend_from_slice(&ip.octets());
+        Ok(out)
+    }
+
+    /// The address is `None` if the relay is older.
+    pub fn from_bytes_with_client_ip(bytes: &[u8]) -> Result<(Self, Option<IpAddr>), ProtocolError> {
+        let msg: Self = bincode::deserialize(bytes)?;
+        let rest = bytes.get(bincode::serialized_size(&msg)? as usize..).unwrap_or_default();
+        let ip = rest
+            .strip_prefix(&CLIENT_IP_MAGIC)
+            .and_then(|rest| rest.first_chunk::<16>())
+            .map(|octets| IpAddr::from(*octets).to_canonical());
+        Ok((msg, ip))
+    }
+}
+
 /// Convert a Windows virtual-key code (VK_*) to USB HID Usage Page 0x07 code.
 pub fn win_vk_to_hid(vk: u16) -> Option<u16> {
     let hid = match vk {
@@ -593,6 +620,27 @@ mod tests {
             ControlMessage::from_bytes_with_features(&extended).unwrap(),
             (msg, FEATURE_MEDIA_FEEDBACK)
         );
+    }
+
+    #[test]
+    fn the_client_ip_is_optional_in_both_directions() {
+        let msg = RelayMessage::IncomingConnect {
+            session_id: 7,
+            client_public_addr: Some("1.2.3.4:5".into()),
+            client_lan_addrs: vec![],
+            relay_udp_port: 29601,
+        };
+        for ip in ["203.0.113.7", "2408:1:2:3::4"] {
+            let ip = ip.parse().unwrap();
+            let extended = msg.to_bytes_with_client_ip(ip).unwrap();
+            // What older hosts do.
+            assert_eq!(bincode::deserialize::<RelayMessage>(&extended).unwrap(), msg);
+            assert_eq!(RelayMessage::from_bytes_with_client_ip(&extended).unwrap(), (msg.clone(), Some(ip)));
+            assert_eq!(RelayMessage::from_bytes_with_client_ip(&extended[..extended.len() - 1]).unwrap().1, None);
+        }
+        // What older relays send.
+        let plain = bincode::serialize(&msg).unwrap();
+        assert_eq!(RelayMessage::from_bytes_with_client_ip(&plain).unwrap(), (msg, None));
     }
 
     #[test]

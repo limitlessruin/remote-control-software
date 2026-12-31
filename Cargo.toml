@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rcs-protocol",
+    "crates/rcs-guard",
     "crates/rcs-net",
     "crates/rcs-tools",
     "crates/rcs-relay",

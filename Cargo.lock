@@ -2665,6 +2665,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcs-guard"
+version = "0.1.0"
+
+[[package]]
 name = "rcs-net"
 version = "0.1.0"
 dependencies = [
@@ -2678,6 +2682,7 @@ dependencies = [
  "quinn-proto",
  "rand 0.8.8",
  "rcgen",
+ "rcs-guard",
  "rcs-protocol",
  "ring",
  "rustls",
@@ -2706,6 +2711,10 @@ dependencies = [
  "anyhow",
  "bincode",
  "clap",
+ "quinn",
+ "rand 0.8.8",
+ "rcs-guard",
+ "rcs-net",
  "rcs-protocol",
  "tokio",
  "tracing",
