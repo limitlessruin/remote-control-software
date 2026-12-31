@@ -400,6 +400,9 @@ async fn run_host_async(
     }
 
     running.store(false, Ordering::Release);
+    for event in server.release_held() {
+        input::inject_input(&event, *bounds.lock().unwrap());
+    }
     server.close();
     let _ = video_thread.join();
     if let Some(h) = audio_thread {

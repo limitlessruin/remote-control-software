@@ -778,6 +778,9 @@ impl RcsHost {
                         }
                     }
                     _ = &mut stop_rx => {
+                        for input in server.release_held() {
+                            callback.on_input(input.into());
+                        }
                         server.close();
                         break;
                     }

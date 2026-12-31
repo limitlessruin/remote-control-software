@@ -1,6 +1,7 @@
 use crate::auth::Password;
 use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
+use crate::input::{ClientInput, Held};
 use crate::limiter::{Limiter, Refusal};
 use crate::media_link::MediaLink;
 use crate::opus::{AudioReceiver, Encoder, FRAME_BYTES};
@@ -21,7 +22,7 @@ use rcs_protocol::{
 };
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -428,6 +429,7 @@ pub struct HostServer {
     local_addr: SocketAddr,
     media_sender: HostMediaSender,
     events_rx: mpsc::Receiver<HostEvent>,
+    held: Held,
     relay_stop_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -500,7 +502,8 @@ impl HostServer {
         };
         let max_video_kbps = media_sender.max_video_kbps.clone();
 
-        let gate = Arc::new(Gate { password, limits, socket: udp_sock });
+        let held = Held::default();
+        let gate = Arc::new(Gate { password, limits, socket: udp_sock, held: held.clone() });
         let accept_endpoint = endpoint.clone();
         let local_addr = udp_local;
         tokio::spawn(async move {
@@ -539,6 +542,7 @@ impl HostServer {
             local_addr,
             media_sender,
             events_rx,
+            held,
             relay_stop_tx: std::sync::Mutex::new(relay_stop_tx),
         })
     }
@@ -553,6 +557,12 @@ impl HostServer {
 
     pub async fn next_event(&mut self) -> Option<HostEvent> {
         self.events_rx.recv().await
+    }
+
+    /// Releases for everything the clients still hold down. Inject them when you stop handling
+    /// events, because those of the closed connections are not seen then.
+    pub fn release_held(&self) -> Vec<InputEvent> {
+        self.held.release_all()
     }
 
     pub fn close(&self) {
@@ -570,6 +580,7 @@ struct Gate {
     password: Password,
     limits: Limits,
     socket: Arc<RcsUdpSocket>,
+    held: Held,
 }
 
 struct Limits {
@@ -764,8 +775,20 @@ async fn handle_incoming(
     let adaptive = features & FEATURE_MEDIA_FEEDBACK != 0 && max_video_kbps.load(Ordering::Relaxed) > 0;
     let link = adaptive.then(|| {
         let ev_tx = events_tx.clone();
+        let waiting = Arc::new(AtomicBool::new(false));
         MediaLink::spawn(conn.clone(), max_video_kbps, opus, move || {
-            let _ = ev_tx.try_send(HostEvent::RequestKeyFrame);
+            // One request in line is enough for all that come meanwhile.
+            if waiting.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let (ev_tx, waiting) = (ev_tx.clone(), waiting.clone());
+            tokio::spawn(async move {
+                let permit = ev_tx.reserve().await;
+                waiting.store(false, Ordering::Release);
+                if let Ok(permit) = permit {
+                    permit.send(HostEvent::RequestKeyFrame);
+                }
+            });
         })
     });
     clients.write().await.push(ActiveClient {
@@ -786,16 +809,22 @@ async fn handle_incoming(
         .await;
     let _ = events_tx.send(HostEvent::RequestKeyFrame).await;
 
+    let mut inputs = ClientInput::new(conn_id, events_tx.clone(), gate.held.clone());
     loop {
-        match read_control(&mut recv).await {
+        let message = read_control(&mut recv).await;
+        // Clients send a ping every second, so no motion waits for longer.
+        inputs.try_flush();
+        match message {
             Ok(ControlMessage::Input(input)) => {
-                let _ = events_tx.try_send(HostEvent::Input(input));
+                if inputs.push(input).await.is_err() {
+                    break;
+                }
             }
             Ok(ControlMessage::ClipboardText(text)) => {
                 let _ = events_tx.send(HostEvent::ClipboardText(text)).await;
             }
             Ok(ControlMessage::RequestKeyFrame) => {
-                let _ = events_tx.try_send(HostEvent::RequestKeyFrame);
+                let _ = events_tx.send(HostEvent::RequestKeyFrame).await;
             }
             Ok(ControlMessage::Ping {
                 seq,
@@ -837,6 +866,7 @@ async fn handle_incoming(
         .write()
         .await
         .retain(|c| c.conn.stable_id() != conn_id);
+    let _ = inputs.finish().await;
     let _ = events_tx
         .send(HostEvent::ClientDisconnected { peer_addr })
         .await;
@@ -1419,6 +1449,7 @@ async fn race_direct_connect(
 mod tests {
     use super::*;
     use rcs_protocol::{
+        MouseButton,
         decode_probe, decode_relay_data, decode_relay_reg, encode_probe_ack, PeerInfo,
         RELAY_ROLE_HOST,
     };
@@ -2103,6 +2134,122 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(5), only_one).await.expect("not removed");
+        host.close();
+    }
+
+    async fn next_input(host: &mut HostServer) -> InputEvent {
+        let next = async {
+            loop {
+                if let HostEvent::Input(input) = host.next_event().await.unwrap() {
+                    break input;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), next).await.expect("no input")
+    }
+
+    fn key(hid_usage: u16, pressed: bool) -> InputEvent {
+        InputEvent::Key { hid_usage, pressed }
+    }
+
+    fn button(button: MouseButton, pressed: bool) -> InputEvent {
+        InputEvent::MouseButton { button, pressed }
+    }
+
+    #[tokio::test]
+    async fn a_lost_client_holds_no_keys() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let session = connect(addr, "private").await.unwrap();
+        let pressed =
+            [key(0xE0, true), key(0xE1, true), key(4, true), button(MouseButton::Left, true), button(MouseButton::Back, true)];
+        for event in &pressed {
+            session.send_input(event.clone()).await.unwrap();
+        }
+        // Released by the client itself, so not again by the host.
+        session.send_input(key(4, false)).await.unwrap();
+        for event in pressed.iter().chain([&key(4, false)]) {
+            assert_eq!(next_input(&mut host).await, *event);
+        }
+        session.close();
+        let released = [button(MouseButton::Back, false), button(MouseButton::Left, false), key(0xE1, false), key(0xE0, false)];
+        for event in released {
+            assert_eq!(next_input(&mut host).await, event);
+        }
+        let event = tokio::time::timeout(Duration::from_secs(3), host.next_event()).await.unwrap();
+        assert!(matches!(event, Some(HostEvent::ClientDisconnected { .. })), "{event:?}");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn a_key_two_clients_hold_stays_down_until_both_are_gone() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let (a, b) = (connect(addr, "private").await.unwrap(), connect(addr, "private").await.unwrap());
+        for client in [&a, &b] {
+            client.send_input(key(0xE0, true)).await.unwrap();
+            assert_eq!(next_input(&mut host).await, key(0xE0, true));
+        }
+        a.close();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), host.next_event()).await.unwrap().unwrap() {
+                HostEvent::ClientDisconnected { .. } => break,
+                HostEvent::Input(input) => panic!("{input:?}"),
+                _ => {}
+            }
+        }
+        b.send_input(key(5, true)).await.unwrap();
+        assert_eq!(next_input(&mut host).await, key(5, true));
+        // Stopping the host leaves nothing pressed either.
+        assert_eq!(host.release_held(), [key(5, false), key(0xE0, false)]);
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_motion_loses_no_click_and_no_distance() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let (_endpoint, conn, mut send, _recv) = raw_session(addr).await;
+        let other = connect(addr, "private").await.unwrap();
+        const MOVES: i32 = 20_000;
+        // Far more than the queue holds, while nobody takes anything out of it.
+        for n in 1..=MOVES {
+            let motion = InputEvent::MouseMoveRelative { dx: 1, dy: 0 };
+            write_control(&mut send, &ControlMessage::Input(motion)).await.unwrap();
+            if n % 1000 == 0 {
+                for pressed in [true, false] {
+                    write_control(&mut send, &ControlMessage::Input(key((n / 1000) as u16, pressed))).await.unwrap();
+                }
+            }
+        }
+        write_control(&mut send, &ControlMessage::Input(button(MouseButton::Left, true))).await.unwrap();
+        send.finish().unwrap();
+        let full = async {
+            while host.events_rx.len() < 512 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Gives the rest time to arrive at the full queue.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), full).await.expect("the queue never filled");
+
+        let (mut distance, mut keys) = (0, Vec::new());
+        loop {
+            match next_input(&mut host).await {
+                InputEvent::MouseMoveRelative { dx, .. } => distance += dx,
+                InputEvent::Key { hid_usage, pressed } => {
+                    assert_eq!(distance, i32::from(hid_usage) * 1000);
+                    keys.push((hid_usage, pressed));
+                }
+                InputEvent::MouseButton { pressed: true, .. } => assert_eq!(distance, MOVES),
+                InputEvent::MouseButton { pressed: false, .. } => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(keys, (1..=20).flat_map(|hid| [(hid, true), (hid, false)]).collect::<Vec<_>>());
+        other.send_input(key(4, true)).await.unwrap();
+        assert_eq!(next_input(&mut host).await, key(4, true));
+        conn.close(0u32.into(), b"");
         host.close();
     }
 

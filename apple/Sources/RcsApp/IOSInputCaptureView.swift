@@ -32,7 +32,6 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIP
     private var lastPanPoint: CGPoint = .zero
     private var lastScrollPoint: CGPoint = .zero
     private var mouseObservers: [NSObjectProtocol] = []
-    private var pressedKeys: Set<UInt16> = []
     private var softKeyboardVisible = false
     private let hiddenKeyboard = UIView()
     private let secondaryClick = UITapGestureRecognizer()
@@ -87,15 +86,10 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIP
     }
 
     override func resignFirstResponder() -> Bool {
-        releaseKeys()
+        client.releaseHeldInput()
         let resigned = super.resignFirstResponder()
         if resigned && softKeyboardVisible { onKeyboardDismissed?() }
         return resigned
-    }
-
-    private func releaseKeys() {
-        for hid in pressedKeys { client.sendKey(hidUsage: hid, pressed: false) }
-        pressedKeys.removeAll()
     }
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
@@ -141,7 +135,6 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIP
             if let key = press.key {
                 let hid = UInt16(key.keyCode.rawValue)
                 if hid != 0 {
-                    pressedKeys.insert(hid)
                     client.sendKey(hidUsage: hid, pressed: true)
                     handled = true
                 }
@@ -158,7 +151,6 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIP
             if let key = press.key {
                 let hid = UInt16(key.keyCode.rawValue)
                 if hid != 0 {
-                    pressedKeys.remove(hid)
                     client.sendKey(hidUsage: hid, pressed: false)
                     handled = true
                 }
@@ -170,7 +162,7 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIP
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        releaseKeys()
+        client.releaseHeldInput()
         super.pressesCancelled(presses, with: event)
     }
 
@@ -341,7 +333,14 @@ final class IOSInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIP
         ) { [weak self] _ in
             self?.attachMice()
         }
-        mouseObservers = [connectObs]
+        let inactiveObs = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.client.releaseHeldInput() }
+        }
+        mouseObservers = [connectObs, inactiveObs]
         attachMice()
     }
 

@@ -142,7 +142,10 @@ public final class RcsClientController: ObservableObject {
     @Published public private(set) var onlinePeers: [FfiPeerInfo] = []
     @Published public private(set) var isRefreshingPeers: Bool = false
     @Published public private(set) var peerDiscoveryError: String?
-    @Published public var isGamingMode = false
+    @Published public var isGamingMode = false {
+        // The two modes watch the mouse in different ways, so a release could be missed.
+        didSet { if isGamingMode != oldValue { releaseHeldInput() } }
+    }
     @Published public private(set) var bitrateLimit: UInt32 = 0
     @Published public private(set) var qualityError: String?
     private var sessionProfile = RcsProfileChoice.balanced
@@ -159,7 +162,11 @@ public final class RcsClientController: ObservableObject {
     }
 
     @Published public var isAudioMuted: Bool = false
-    @Published public var swapCommandAndControl: Bool = true
+    @Published public var swapCommandAndControl: Bool = true {
+        // Keys held now would be released as other keys.
+        didSet { if swapCommandAndControl != oldValue { releaseHeldInput() } }
+    }
+    private var heldInputs = HeldInputs()
     @Published public private(set) var lastClipboardNotice: String?
 
     public let frameStore = MetalFrameStore()
@@ -489,6 +496,7 @@ public final class RcsClientController: ObservableObject {
             activeClient.disconnect()
             client = nil
         }
+        heldInputs = HeldInputs()
         callbackBridge = nil
         lastSyncedClipboardText = nil
         isGamingMode = false
@@ -496,7 +504,22 @@ public final class RcsClientController: ObservableObject {
     }
 
     public func sendInput(_ event: FfiInputEvent) {
-        try? client?.sendInput(event: event)
+        guard let client, heldInputs.update(event) else { return }
+        try? client.sendInput(event: event)
+    }
+
+    /// Call when releases may no longer arrive here, such as when the window loses focus.
+    public func releaseHeldInput() {
+        sendReleases(heldInputs.release())
+    }
+
+    /// macOS does not report the release of a key while Command is held.
+    public func releaseHeldOrdinaryKeys() {
+        sendReleases(heldInputs.release(where: HeldInputs.isOrdinaryKey))
+    }
+
+    private func sendReleases(_ events: [FfiInputEvent]) {
+        for event in events { try? client?.sendInput(event: event) }
     }
 
     public func sendMouseMoveAbsolute(x: Float, y: Float) {

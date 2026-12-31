@@ -27,7 +27,6 @@ final class MacInputNSView: NSView {
     var toggleMenu: (() -> Void)?
     private var trackingArea: NSTrackingArea?
     private var isPointerLocked = false
-    private var lastModifierFlags: NSEvent.ModifierFlags = []
     private var resignObserver: NSObjectProtocol?
 
     init(client: RcsClientController) {
@@ -37,8 +36,16 @@ final class MacInputNSView: NSView {
             forName: NSWindow.didResignKeyNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            self?.releasePointerLock()
+        ) { [weak self] note in
+            let resigned = (note.object as? NSWindow).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.releasePointerLock()
+                // Also sent when the whole app goes to the background.
+                if let window = self.window, resigned == ObjectIdentifier(window) {
+                    self.client.releaseHeldInput()
+                }
+            }
         }
     }
 
@@ -55,6 +62,11 @@ final class MacInputNSView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func resignFirstResponder() -> Bool {
+        client.releaseHeldInput()
+        return super.resignFirstResponder()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
@@ -62,6 +74,7 @@ final class MacInputNSView: NSView {
             window?.makeFirstResponder(self)
         } else {
             releasePointerLock()
+            client.releaseHeldInput()
         }
     }
 
@@ -89,6 +102,7 @@ final class MacInputNSView: NSView {
             isPointerLocked = true
         } else {
             releasePointerLock()
+            client.releaseHeldInput()
         }
     }
 
@@ -219,25 +233,20 @@ final class MacInputNSView: NSView {
     }
 
     override func flagsChanged(with event: NSEvent) {
-        let flags = event.modifierFlags
         let keyCode = event.keyCode
-
-        let isDown: Bool
-        switch keyCode {
-        case 0x3B, 0x3E: isDown = flags.contains(.control)
-        case 0x38, 0x3C: isDown = flags.contains(.shift)
-        case 0x3A, 0x3D: isDown = flags.contains(.option)
-        case 0x37, 0x36: isDown = flags.contains(.command)
-        case 0x39: isDown = flags.contains(.capsLock)
-        default:
-            lastModifierFlags = flags
+        guard let hid = HidKeyMapper.macKeyCodeToHid(keyCode) else { return }
+        if keyCode == 0x39 {
+            // Caps Lock reports being switched on or off, not being held.
+            client.sendKey(hidUsage: hid, pressed: true)
+            client.sendKey(hidUsage: hid, pressed: false)
             return
         }
-
-        lastModifierFlags = flags
-        if let hid = HidKeyMapper.macKeyCodeToHid(keyCode) {
-            client.sendKey(hidUsage: hid, pressed: isDown)
+        guard let isDown = HidKeyMapper.isModifierDown(macKeyCode: keyCode, flags: event.modifierFlags.rawValue)
+        else { return }
+        if !isDown && (keyCode == 0x37 || keyCode == 0x36) {
+            client.releaseHeldOrdinaryKeys()
         }
+        client.sendKey(hidUsage: hid, pressed: isDown)
     }
 }
 #endif

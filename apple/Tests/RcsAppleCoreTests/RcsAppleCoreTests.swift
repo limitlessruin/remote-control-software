@@ -52,6 +52,54 @@ final class RcsAppleCoreTests: XCTestCase {
         )
     }
 
+    func testHeldInputsAreReleasedOnceAndOnlyIfPressed() {
+        func key(_ hid: UInt16, _ pressed: Bool) -> FfiInputEvent { .key(hidUsage: hid, pressed: pressed) }
+        let ctrl = HidKeyMapper.hidLeftControl
+        var held = HeldInputs()
+        XCTAssertFalse(held.update(key(0xE3, false)), "never pressed")
+        XCTAssertTrue(held.release().isEmpty)
+
+        XCTAssertTrue(held.update(key(ctrl, true)))
+        XCTAssertTrue(held.update(key(0x04, true)))
+        XCTAssertTrue(held.update(key(0x04, true)), "keys repeat")
+        XCTAssertTrue(held.update(.mouseButton(button: .left, pressed: true)))
+        XCTAssertTrue(held.update(.mouseMoveRelative(dx: 1, dy: 1)))
+        XCTAssertTrue(held.update(key(0x05, true)))
+        XCTAssertTrue(held.update(key(0x05, false)))
+        // The window loses focus.
+        XCTAssertEqual(
+            held.release(),
+            [.mouseButton(button: .left, pressed: false), key(0x04, false), key(ctrl, false)]
+        )
+        // The real releases come later, if at all.
+        XCTAssertFalse(held.update(key(0x04, false)))
+        XCTAssertFalse(held.update(.mouseButton(button: .left, pressed: false)))
+        XCTAssertTrue(held.release().isEmpty)
+        XCTAssertTrue(held.update(key(0x04, true)))
+        XCTAssertTrue(held.update(key(0x04, false)))
+    }
+
+    func testReleasingCommandReleasesOnlyOrdinaryKeys() {
+        var held = HeldInputs()
+        for hid in [HidKeyMapper.hidLeftControl, 0x06, HidKeyMapper.hidLeftShift] {
+            XCTAssertTrue(held.update(.key(hidUsage: hid, pressed: true)))
+        }
+        XCTAssertTrue(held.update(.mouseButton(button: .left, pressed: true)))
+        XCTAssertEqual(held.release(where: HeldInputs.isOrdinaryKey), [.key(hidUsage: 0x06, pressed: false)])
+        XCTAssertEqual(held.release().count, 3)
+    }
+
+    func testModifiersOfBothSidesAreToldApart() {
+        let shift: UInt = 1 << 17
+        // Left and right Shift are down, then the left one is released.
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x3C, flags: shift | 0x6), true)
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x38, flags: shift | 0x4), false)
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x3C, flags: 0), false)
+        // Without the bits of the sides, the general flag decides.
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x38, flags: shift), true)
+        XCTAssertNil(HidKeyMapper.isModifierDown(macKeyCode: 0x39, flags: 1 << 16))
+    }
+
     func testAspectFitMapperLetterboxAndPillarbox() {
         // 16:9 video in 16:10 view -> letterboxed vertically
         let rect = AspectFitMapper.videoRect(
@@ -106,6 +154,7 @@ final class RcsAppleCoreTests: XCTestCase {
                 receivedFrame = frame
                 videoExpectation.fulfill()
             }
+            func onConnectStage(stage: FfiConnectStage) {}
             func onWallpaper(jpeg: Data) {}
             func onAudioFrame(frame: FfiAudioFrame) {}
             func onClipboardText(text: String) {}
@@ -137,6 +186,7 @@ final class RcsAppleCoreTests: XCTestCase {
             token: "test-token",
             clientName: "apple-test-client",
             profile: .gaming,
+            cancel: ConnectCancel(),
             callback: clientCb
         )
         defer { client.disconnect() }
