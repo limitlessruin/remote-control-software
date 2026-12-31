@@ -63,6 +63,7 @@ struct BridgeStatePayload {
 struct BridgeConfig {
     allow_tools: bool,
     relay_addr: String,
+    relay_token: String,
     token: String,
     client_name: String,
     force_relay: bool,
@@ -157,6 +158,7 @@ struct IncomingPayload {
 
     // saveConfig
     relay_addr: Option<String>,
+    relay_token: Option<String>,
     client_audio: Option<bool>,
     host_port: Option<u16>,
     host_fps: Option<u32>,
@@ -418,6 +420,7 @@ impl RcsApp {
                     if !relay.is_empty() {
                         ClientTarget::RelayDevice {
                             relay_addr: relay,
+                            relay_token: self.config.relay_token(),
                             device_id: dev_id,
                             force_relay,
                         }
@@ -457,6 +460,10 @@ impl RcsApp {
                 }
                 if let Some(v) = p.relay_addr {
                     self.config.relay_addr = v;
+                    dirty = true;
+                }
+                if let Some(v) = p.relay_token {
+                    self.config.relay_token = Some(v);
                     dirty = true;
                 }
                 if let Some(v) = p.token {
@@ -515,7 +522,9 @@ impl RcsApp {
                 let token = p
                     .token
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| self.config.host_token.clone());
+                    // Empty follows the shared password when that changes.
+                    .filter(|s| *s != self.config.host_token)
+                    .unwrap_or_default();
                 self.config.devices.push(SavedDevice {
                     name: name.clone(),
                     address: addr,
@@ -576,6 +585,7 @@ impl RcsApp {
             } else {
                 Some(relay.to_string())
             },
+            relay_token: self.config.relay_token(),
             device_id: self.config.device_id.clone(),
         };
         if let Err(err) = self.host.start(params, self.logs.clone()) {
@@ -591,7 +601,7 @@ impl RcsApp {
         if relay.is_empty() {
             return;
         }
-        let token = self.config.host_token.clone();
+        let token = self.config.relay_token();
         let disc = self.discovery.clone();
         let logs = self.logs.clone();
         let proxy = self.proxy.clone();
@@ -644,6 +654,7 @@ impl RcsApp {
             config: BridgeConfig {
                 allow_tools: self.config.allow_tools,
                 relay_addr: self.config.relay_addr.clone(),
+                relay_token: self.config.relay_token(),
                 token: self.config.host_token.clone(),
                 client_name: comp_name.clone(),
                 force_relay: self.force_relay,

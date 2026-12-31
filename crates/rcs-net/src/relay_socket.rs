@@ -8,11 +8,11 @@ use rcs_protocol::{
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
@@ -50,6 +50,8 @@ struct RelayRoute {
 /// 3. Encrypted QUIC-over-UDP relay fallback via virtual addresses
 pub struct RcsUdpSocket {
     inner: Arc<UdpSocket>,
+    /// Separate from `inner`, so a device without IPv6 works as before.
+    v6: Option<Arc<UdpSocket>>,
     local_role: u8,
     routes: RwLock<HashMap<SocketAddr, RelayRoute>>,
     probe_waiters: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
@@ -66,12 +68,26 @@ impl fmt::Debug for RcsUdpSocket {
 }
 
 impl RcsUdpSocket {
-    pub fn bind(bind_addr: SocketAddr, local_role: u8) -> io::Result<Arc<Self>> {
+    /// With `v6`, the same port is also opened for IPv6 if the system can.
+    pub fn bind(bind_addr: SocketAddr, relay: &str, v6: bool, local_role: u8) -> io::Result<Arc<Self>> {
         let std_sock = std::net::UdpSocket::bind(bind_addr)?;
         std_sock.set_nonblocking(true)?;
+        #[cfg(target_os = "macos")]
+        crate::relay_client::bind_interface(&std_sock, relay, false)?;
+        let port = std_sock.local_addr()?.port();
         let inner = UdpSocket::from_std(std_sock)?;
+        let v6 = if v6 && bind_addr.is_ipv4() {
+            let all = bind_addr.ip().is_unspecified();
+            bind_v6(if all { Ipv6Addr::UNSPECIFIED } else { Ipv6Addr::LOCALHOST }, port, relay)
+                .inspect_err(|err| tracing::info!("IPv6 is not available: {err}"))
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             inner: Arc::new(inner),
+            v6,
             local_role,
             routes: RwLock::new(HashMap::new()),
             probe_waiters: Mutex::new(HashMap::new()),
@@ -79,9 +95,24 @@ impl RcsUdpSocket {
         }))
     }
 
-    #[cfg(target_os = "macos")]
-    pub fn bind_interface(&self, relay: &str) -> io::Result<()> {
-        crate::relay_client::bind_interface(self.inner.as_ref(), relay)
+    pub fn has_v6(&self) -> bool {
+        self.v6.is_some()
+    }
+
+    fn socket_for(&self, dst: SocketAddr) -> io::Result<&UdpSocket> {
+        match &self.v6 {
+            _ if dst.is_ipv4() => Ok(&self.inner),
+            Some(v6) => Ok(v6),
+            None => Err(io::ErrorKind::AddrNotAvailable.into()),
+        }
+    }
+
+    /// Quinn wants all addresses of an endpoint that can use IPv6 in its form.
+    fn for_quinn(&self, addr: SocketAddr) -> SocketAddr {
+        match addr.ip() {
+            IpAddr::V4(ip) if self.has_v6() => SocketAddr::new(ip.to_ipv6_mapped().into(), addr.port()),
+            _ => addr,
+        }
     }
 
     pub fn local_addr_direct(&self) -> io::Result<SocketAddr> {
@@ -116,7 +147,9 @@ impl RcsUdpSocket {
         let pkt = encode_punch(session_id);
         for _ in 0..5 {
             for &dst in targets {
-                let _ = self.inner.send_to(&pkt, dst).await;
+                if let Ok(socket) = self.socket_for(dst) {
+                    let _ = socket.send_to(&pkt, dst).await;
+                }
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
@@ -159,6 +192,7 @@ impl RcsUdpSocket {
 
 struct TokioUdpPoller {
     sock: Arc<UdpSocket>,
+    v6: Option<Arc<UdpSocket>>,
 }
 
 impl fmt::Debug for TokioUdpPoller {
@@ -169,7 +203,12 @@ impl fmt::Debug for TokioUdpPoller {
 
 impl UdpPoller for TokioUdpPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        self.sock.poll_send_ready(cx)
+        // It is not known here which one the next packet needs.
+        ready!(self.sock.poll_send_ready(cx))?;
+        match &self.v6 {
+            Some(v6) => v6.poll_send_ready(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
@@ -177,11 +216,12 @@ impl AsyncUdpSocket for RcsUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(TokioUdpPoller {
             sock: self.inner.clone(),
+            v6: self.v6.clone(),
         })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let dst = transmit.destination;
+        let dst = canonical(transmit.destination);
         if is_virtual_relay_addr(dst) {
             let route = self
                 .routes
@@ -195,7 +235,7 @@ impl AsyncUdpSocket for RcsUdpSocket {
             }
             return Ok(());
         }
-        self.inner.try_send_to(transmit.contents, dst)?;
+        self.socket_for(dst)?.try_send_to(transmit.contents, dst)?;
         Ok(())
     }
 
@@ -212,7 +252,11 @@ impl AsyncUdpSocket for RcsUdpSocket {
         let mut scratch = [0u8; 65535];
         loop {
             let mut rbuf = ReadBuf::new(&mut scratch);
-            match self.inner.poll_recv_from(cx, &mut rbuf) {
+            let received = match (self.inner.poll_recv_from(cx, &mut rbuf), &self.v6) {
+                (Poll::Pending, Some(v6)) => v6.poll_recv_from(cx, &mut rbuf),
+                (received, _) => received,
+            };
+            match received {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => {
                     // On Windows, ICMP port-unreachable causes WSAECONNRESET (10054) on UDP recv; ignore and retry.
@@ -248,7 +292,7 @@ impl AsyncUdpSocket for RcsUdpSocket {
                             let copy_len = payload.len().min(bufs[0].len());
                             bufs[0][..copy_len].copy_from_slice(&payload[..copy_len]);
                             meta[0] = RecvMeta {
-                                addr: vaddr,
+                                addr: self.for_quinn(vaddr),
                                 len: copy_len,
                                 stride: copy_len,
                                 ecn: None,
@@ -264,7 +308,7 @@ impl AsyncUdpSocket for RcsUdpSocket {
                     let copy_len = pkt.len().min(bufs[0].len());
                     bufs[0][..copy_len].copy_from_slice(&pkt[..copy_len]);
                     meta[0] = RecvMeta {
-                        addr: src,
+                        addr: self.for_quinn(src),
                         len: copy_len,
                         stride: copy_len,
                         ecn: None,
@@ -277,7 +321,8 @@ impl AsyncUdpSocket for RcsUdpSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        // Quinn takes from this whether it may use IPv6.
+        self.v6.as_ref().unwrap_or(&self.inner).local_addr()
     }
 
     fn max_transmit_segments(&self) -> usize {
@@ -293,10 +338,27 @@ impl AsyncUdpSocket for RcsUdpSocket {
     }
 }
 
-pub fn make_host_socket(bind_addr: SocketAddr) -> io::Result<Arc<RcsUdpSocket>> {
-    RcsUdpSocket::bind(bind_addr, RELAY_ROLE_HOST)
+/// The form of an address without Quinn's IPv6 notation of IPv4 addresses.
+pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
-pub fn make_client_socket() -> io::Result<Arc<RcsUdpSocket>> {
-    RcsUdpSocket::bind("0.0.0.0:0".parse().unwrap(), RELAY_ROLE_CLIENT)
+fn bind_v6(ip: Ipv6Addr, port: u16, relay: &str) -> io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
+    // IPv4 has its own socket on the same port.
+    socket.set_only_v6(true)?;
+    socket.set_nonblocking(true)?;
+    #[cfg(target_os = "macos")]
+    crate::relay_client::bind_interface(&socket, relay, true)?;
+    let _ = relay;
+    socket.bind(&SocketAddr::from((ip, port)).into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+pub fn make_host_socket(bind_addr: SocketAddr, relay: &str, v6: bool) -> io::Result<Arc<RcsUdpSocket>> {
+    RcsUdpSocket::bind(bind_addr, relay, v6, RELAY_ROLE_HOST)
+}
+
+pub fn make_client_socket(relay: &str) -> io::Result<Arc<RcsUdpSocket>> {
+    RcsUdpSocket::bind("0.0.0.0:0".parse().unwrap(), relay, true, RELAY_ROLE_CLIENT)
 }

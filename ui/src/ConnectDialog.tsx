@@ -10,6 +10,7 @@ export interface Attempt {
   route: string;
   /** 发起时已有的旧错误，用来区分本次失败 */
   staleError?: string | null;
+  staleAttempt?: number;
   /** 原生端是否已经响应过本次连接 */
   started: boolean;
 }

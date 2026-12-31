@@ -17,6 +17,8 @@ use tokio::{
 #[derive(Deserialize)]
 struct Target {
     relay: String,
+    #[serde(rename = "relayToken")]
+    relay_token: String,
     device: String,
     address: String,
     token: String,
@@ -164,6 +166,7 @@ async fn run(
 ) -> Result<()> {
     let target = rcs_net::ToolTarget {
         relay: &target.relay,
+        relay_token: &target.relay_token,
         device: &target.device,
         address: &target.address,
         token: &target.token,

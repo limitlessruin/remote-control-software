@@ -68,7 +68,6 @@ struct ContentView: View {
             #else
             RcsWebUIView(client: client, store: store)
                 .ignoresSafeArea()
-                .preferredColorScheme(.light)
             #endif
         }
     }

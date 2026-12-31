@@ -181,6 +181,7 @@ final class RcsAppleCoreTests: XCTestCase {
             fps: 60,
             videoCodec: .h264AnnexB,
             relayAddr: nil,
+            relayToken: "",
             deviceId: "123-456-789",
             callback: NoopHostCallback()
         )

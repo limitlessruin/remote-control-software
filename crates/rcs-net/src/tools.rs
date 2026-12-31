@@ -4,6 +4,7 @@
 //! Every request gets its own bidirectional stream, so QUIC provides encryption, ordering,
 //! retransmission and flow control, and one transfer never blocks another.
 use crate::{
+    auth::Password,
     files::{self, Listing, PartialFile},
     session::{open_tool, read_message, write_message, ConnectionRoute, ToolTarget},
     terminal::Terminal,
@@ -29,8 +30,6 @@ use tokio::{
 };
 use tracing::info;
 
-/// Published in this repository, so it must never unlock anybody's computer.
-const DEFAULT_TOKEN: &str = "dev-secret";
 const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
 /// Each forwarded TCP connection takes one, and browsers open many.
 const MAX_REQUESTS: u32 = 256;
@@ -74,11 +73,11 @@ impl Drop for Counted {
 type Reply<T> = Result<T, String>;
 
 /// Why this host refuses its tools to clients that know its password.
-pub(crate) fn refusal(token: &str) -> Option<&'static str> {
+pub(crate) fn refusal(password: &Password) -> Option<&'static str> {
     if !*ACCESS.borrow() {
         return Some("远端已在 RCS 设置中关闭「允许远程工具」");
     }
-    (token == DEFAULT_TOKEN).then_some(
+    (!password.is_private()).then_some(
         "远端还在用公开的默认连接密码，已拒绝使用远程工具。请在两台设备的 RCS 设置中换成相同的新密码",
     )
 }
@@ -210,13 +209,14 @@ pub struct ToolClient(Connection);
 
 impl ToolClient {
     pub async fn connect(target: &ToolTarget<'_>) -> Result<(Self, ConnectionRoute)> {
-        let request = ControlMessage::OpenTools {
-            protocol_version: PROTOCOL_VERSION,
-            token: target.token.into(),
-        };
-        let (conn, route, answer) = open_tool(target, &request).await?;
+        let request = |token| ControlMessage::OpenTools { protocol_version: PROTOCOL_VERSION, token };
+        let (conn, route, answer, mut recv, password) = open_tool(target, request).await?;
         match answer {
-            ControlMessage::ToolsReady(Ok(())) => Ok((Self(conn), route)),
+            ControlMessage::ToolsReady(Ok(())) => {
+                let proof = read_message::<Option<String>>(&mut recv).await.unwrap_or_default();
+                password.check_host(&conn, proof.as_deref())?;
+                Ok((Self(conn), route))
+            }
             ControlMessage::ToolsReady(Err(reason)) => Err(anyhow!(reason)),
             _ => Err(anyhow!("远端不支持此功能")),
         }

@@ -15,6 +15,8 @@ import UIKit
 
 private struct BridgeStatePayload: Encodable {
     var recentKeys: [String] = []
+    let recentTimes: [String: Double]
+    let hasPeerList: Bool
     let platform: String
     let config: BridgeConfig
     let onlinePeers: [BridgePeer]
@@ -30,6 +32,7 @@ private struct BridgeStatePayload: Encodable {
 private struct BridgeConfig: Encodable {
     let allowTools: Bool
     let relayAddr: String
+    let relayToken: String
     let token: String
     let clientName: String
     let forceRelay: Bool
@@ -75,6 +78,8 @@ private struct BridgeHostStatus: Encodable {
 }
 
 private struct BridgeClientStatus: Encodable {
+    var attempt = 0
+    var stage: String?
     let connecting: Bool
     let connected: Bool
     let hostName: String
@@ -101,6 +106,7 @@ private struct IncomingPayload: Decodable {
     let deviceId: String?
     let directAddr: String?
     let token: String?
+    let relayToken: String?
     let profile: String?
     let forceRelay: Bool?
     let name: String?
@@ -197,6 +203,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         client.swapCommandAndControl = store.swapCmdCtrl
         client.setAudioMuted(!store.clientAudio)
         #if os(macOS)
+        tools.allowTools(enabled: store.allowTools)
         if !store.checkedAutoStart {
             store.checkedAutoStart = true
             if store.autoStartHost {
@@ -220,8 +227,9 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if case .disconnected = self.client.state {
-                    self.refreshPeers(silent: true)
+                switch self.client.state {
+                case .disconnected, .failed: self.refreshPeers(silent: true)
+                case .connecting, .connected: break
                 }
             }
         }
@@ -325,6 +333,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                     store.logInfo("发起公网连接: \(p?.name ?? devId) (\(devId)) [\(profile.zhLabel)]")
                     client.connectViaRelay(
                         relayAddr: relay,
+                        relayToken: store.relayToken,
                         deviceId: devId,
                         token: devToken,
                         clientName: store.resolvedClientName,
@@ -349,6 +358,9 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                 pushToast("请先在「设置」中填写公网服务器地址")
             }
 
+        case "cancelConnect":
+            client.disconnect()
+
         case "saveConfig":
             guard let p else { return }
             #if os(macOS)
@@ -359,6 +371,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             #endif
             if let v = p.relayAddr { store.relayAddr = v }
             if let v = p.token { store.token = v }
+            if let v = p.relayToken { store.relayToken = v }
             if let v = p.clientName { store.clientName = v }
             if let v = p.forceRelay { store.forceRelay = v }
             if let v = p.clientAudio {
@@ -375,6 +388,12 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             if let v = p.hostBitrateKbps { store.hostBitrateKbps = v }
             if let v = p.hostAudio { store.hostAudio = v }
             if let v = p.autoStartHost { store.autoStartHost = v }
+            #if os(iOS)
+            if p.relayAddr != nil || p.relayToken != nil {
+                client.forgetPeers()
+                refreshPeers(silent: true)
+            }
+            #endif
             pushStateToWeb()
 
         case "addSavedDevice":
@@ -389,6 +408,19 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             )
             pushToast("已添加设备: \(saved.name)")
             pushStateToWeb()
+
+        case "updateSavedDevice":
+            if let p, let id = p.id.flatMap(UUID.init(uuidString:)) {
+                store.updateSavedDevice(
+                    id: id,
+                    name: p.name ?? "",
+                    platform: p.platform ?? "windows",
+                    deviceId: p.deviceId ?? "",
+                    directAddr: p.address ?? "",
+                    token: p.token ?? ""
+                )
+                pushStateToWeb()
+            }
 
         case "removeSavedDevice":
             if let idStr = p?.id, let uuid = UUID(uuidString: idStr) {
@@ -446,7 +478,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private func refreshPeers(silent: Bool) {
         let relay = store.relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !relay.isEmpty else { return }
-        client.refreshOnlinePeers(relayAddr: relay, token: store.token)
+        client.refreshOnlinePeers(relayAddr: relay, token: store.relayToken)
         if !silent {
             store.logInfo("手动刷新公网在线设备: \(relay)")
         }
@@ -482,7 +514,8 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             fps: store.hostFps,
             bitrateKbps: store.hostBitrateKbps,
             captureAudio: store.hostAudio,
-            relayAddr: relay.isEmpty ? nil : relay
+            relayAddr: relay.isEmpty ? nil : relay,
+            relayToken: store.relayToken
         )
         pushToast("正在开启本机被控…")
         refreshAfterHostChange()
@@ -551,7 +584,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         )
         #endif
 
-        let clientStatus: BridgeClientStatus = {
+        var clientStatus: BridgeClientStatus = {
             switch client.state {
             case .disconnected:
                 return BridgeClientStatus(connecting: false, connected: false, hostName: "", routeLabel: "", lastError: nil)
@@ -569,13 +602,25 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                 return BridgeClientStatus(connecting: false, connected: false, hostName: "", routeLabel: "", lastError: msg)
             }
         }()
+        clientStatus.attempt = client.attempt
+        clientStatus.stage = client.connectStage.map {
+            switch $0 {
+            case .findingDevice: return "finding"
+            case .direct: return "direct"
+            case .relay: return "relay"
+            case .handshake: return "handshake"
+            }
+        }
 
         return BridgeStatePayload(
             recentKeys: recentKeys,
+            recentTimes: WallpaperCache.recentTimes,
+            hasPeerList: client.hasPeerList,
             platform: platformStr,
             config: BridgeConfig(
                 allowTools: store.allowTools,
                 relayAddr: store.relayAddr,
+                relayToken: store.relayToken,
                 token: store.token,
                 clientName: store.clientName,
                 forceRelay: store.forceRelay,
@@ -715,7 +760,9 @@ struct RcsWebUIView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = false
         webView.isOpaque = true
-        let shellColor = UIColor(red: 223 / 255, green: 229 / 255, blue: 245 / 255, alpha: 1)
+        // Same as --surface in mobile.css.
+        let shellColor = UIColor { $0.userInterfaceStyle == .dark
+            ? .black : UIColor(red: 242 / 255, green: 243 / 255, blue: 247 / 255, alpha: 1) }
         webView.backgroundColor = shellColor
         webView.scrollView.backgroundColor = shellColor
         webView.scrollView.isScrollEnabled = false

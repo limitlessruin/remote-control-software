@@ -22,6 +22,7 @@ pub struct HostStartParams {
     pub monitor: u32,
     pub audio_enabled: bool,
     pub relay_addr: Option<String>,
+    pub relay_token: String,
     pub device_id: String,
 }
 
@@ -173,6 +174,7 @@ async fn run_host_async(
     let mut server = HostServer::bind(HostServerConfig {
         bind_addr: params.bind_addr,
         token: params.token.clone(),
+        relay_token: params.relay_token.clone(),
         host_name,
         width,
         height,

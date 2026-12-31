@@ -1581,15 +1581,6 @@ p {
 .quality-heading { justify-content:space-between; font-weight:600; margin-bottom:9px; }
 .quality-heading span { font-size:12px; font-weight:400; color:var(--ink-3); }
 .mode-btn[aria-pressed=true] { background:#edf2ff; border-color:var(--blue); color:var(--blue-deep); }
-.phone .phone-search { background:white; margin-top:18px; height:42px; border:none; }
-.phone .quality-picker { margin-bottom:20px; }
-.phone .mode-grid { gap:6px; grid-template-columns:repeat(3,minmax(0,1fr)); }
-.phone .mode-btn { display:grid; justify-items:center; gap:4px; padding:10px 0; height:auto; font-size:13px; text-align:center; }
-.phone .mode-btn svg { display:block; }
-.phone .mode-hint { display:block; font-size:10px; }
-.phone .mode-label { justify-content:center; }
-.phone .quality-heading { font-size:14px; flex-wrap:wrap; }
-.phone .quality-heading span { font-size:11px; }
 @media(max-width:530px) {
   .device-grid:not(.rows) { grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }
   .device-card-connect { width:30px; height:31px; right:8px; }

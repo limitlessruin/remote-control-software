@@ -59,6 +59,7 @@ fn host() -> HostServer {
     HostServer::bind(HostServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         token: "t".into(),
+        relay_token: String::new(),
         host_name: "h".into(),
         width: 1920,
         height: 1080,

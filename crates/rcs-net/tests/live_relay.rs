@@ -11,7 +11,8 @@ async fn live_relay() -> anyhow::Result<()> {
     let token = std::env::var("RCS_TEST_TOKEN")?;
     let mut host = HostServer::bind(HostServerConfig {
         bind_addr: "0.0.0.0:0".parse()?,
-        token: token.clone(),
+        token: "live-test".into(),
+        relay_token: token.clone(),
         host_name: "RCS test".into(),
         width: 1280,
         height: 720,
@@ -40,8 +41,9 @@ async fn live_relay() -> anyhow::Result<()> {
     eprintln!("Registration and discovery OK");
     let mut client = ClientSession::connect_via_relay(
         &addr,
-        id,
         token,
+        id,
+        "live-test".into(),
         "test".into(),
         StreamProfile::Office,
         true,

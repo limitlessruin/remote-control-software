@@ -17,6 +17,7 @@ pub enum ClientTarget {
     Direct(String),
     RelayDevice {
         relay_addr: String,
+        relay_token: String,
         device_id: String,
         force_relay: bool,
     },
@@ -111,6 +112,7 @@ pub fn run_blocking_session(
         }
         ClientTarget::RelayDevice {
             relay_addr,
+            relay_token,
             device_id,
             force_relay,
         } => {
@@ -119,6 +121,7 @@ pub fn run_blocking_session(
             ));
             rt.block_on(ClientSession::connect_via_relay(
                 &relay_addr,
+                relay_token,
                 device_id,
                 params.token,
                 client_name,

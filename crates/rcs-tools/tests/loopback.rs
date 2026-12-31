@@ -26,6 +26,7 @@ fn host_with_token(token: &str) -> HostServer {
     HostServer::bind(HostServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         token: token.into(),
+        relay_token: String::new(),
         host_name: "fixture".into(),
         width: 1,
         height: 1,
@@ -40,7 +41,7 @@ fn host_with_token(token: &str) -> HostServer {
 }
 
 fn target<'a>(address: &'a str, token: &'a str) -> ToolTarget<'a> {
-    ToolTarget { relay: "", device: "", address, token, force_relay: false }
+    ToolTarget { relay: "", relay_token: "", device: "", address, token, force_relay: false }
 }
 
 fn wait(tools: &mut Tools, kind: &str, id: u32) -> Value {
@@ -108,7 +109,7 @@ fn files_without_a_login() {
     };
     send(
         &mut tools,
-        json!({"op":"open","target":{"address":address,"token":"test-only","relay":"","device":"","force":false}}),
+        json!({"op":"open","target":{"address":address,"token":"test-only","relayToken":"","relay":"","device":"","force":false}}),
     );
     wait(&mut tools, "ready", 0);
 
@@ -207,7 +208,7 @@ fn ports_without_a_login() {
     let send = |tools: &mut Tools, v: Value| assert_eq!(tools.dispatch(&v.to_string()), "");
     send(
         &mut tools,
-        json!({"op":"open","target":{"address":address,"token":"test-only","relay":"","device":"","force":false}}),
+        json!({"op":"open","target":{"address":address,"token":"test-only","relayToken":"","relay":"","device":"","force":false}}),
     );
     wait(&mut tools, "ready", 0);
     let local = free_port();
@@ -276,7 +277,7 @@ fn terminal_without_a_login() {
     let address = server.local_addr().unwrap().to_string();
     let mut tools = Tools::default();
     let send = |tools: &mut Tools, v: Value| assert_eq!(tools.dispatch(&v.to_string()), "");
-    let open = json!({"op":"open","target":{"address":address,"token":"test-only","relay":"","device":"","force":false}});
+    let open = json!({"op":"open","target":{"address":address,"token":"test-only","relayToken":"","relay":"","device":"","force":false}});
     send(&mut tools, open.clone());
     wait(&mut tools, "ready", 0);
     assert_eq!(server_connections(1), 1);

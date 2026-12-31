@@ -31,6 +31,7 @@ export const DEFAULT_STATE: RcsAppState = {
     allowTools: true,
     relayAddr: "1.13.141.84:29600",
     token: "dev-secret",
+    relayToken: "dev-secret",
     clientName: "RCS Client",
     forceRelay: false,
     clientAudio: true,

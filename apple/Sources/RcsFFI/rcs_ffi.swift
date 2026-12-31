@@ -594,6 +594,138 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
+/**
+ * Stops the connection attempt it was passed to. The attempt then fails with `Closed`.
+ */
+public protocol ConnectCancelProtocol : AnyObject {
+    
+    func cancel() 
+    
+}
+
+/**
+ * Stops the connection attempt it was passed to. The attempt then fails with `Closed`.
+ */
+open class ConnectCancel:
+    ConnectCancelProtocol {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_rcs_ffi_fn_clone_connectcancel(self.pointer, $0) }
+    }
+public convenience init() {
+    let pointer =
+        try! rustCall() {
+    uniffi_rcs_ffi_fn_constructor_connectcancel_new($0
+    )
+}
+    self.init(unsafeFromRawPointer: pointer)
+}
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_rcs_ffi_fn_free_connectcancel(pointer, $0) }
+    }
+
+    
+
+    
+open func cancel() {try! rustCall() {
+    uniffi_rcs_ffi_fn_method_connectcancel_cancel(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConnectCancel: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = ConnectCancel
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> ConnectCancel {
+        return ConnectCancel(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: ConnectCancel) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConnectCancel {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: ConnectCancel, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConnectCancel_lift(_ pointer: UnsafeMutableRawPointer) throws -> ConnectCancel {
+    return try FfiConverterTypeConnectCancel.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConnectCancel_lower(_ value: ConnectCancel) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeConnectCancel.lower(value)
+}
+
+
+
+
 public protocol DeviceToolsProtocol : AnyObject {
     
     func allowTools(enabled: Bool) 
@@ -806,27 +938,30 @@ open class RcsClient:
     }
 
     
-public static func connect(serverAddr: String, token: String, clientName: String, profile: FfiStreamProfile, callback: RcsClientCallback)throws  -> RcsClient {
+public static func connect(serverAddr: String, token: String, clientName: String, profile: FfiStreamProfile, cancel: ConnectCancel, callback: RcsClientCallback)throws  -> RcsClient {
     return try  FfiConverterTypeRcsClient.lift(try rustCallWithError(FfiConverterTypeRcsError.lift) {
     uniffi_rcs_ffi_fn_constructor_rcsclient_connect(
         FfiConverterString.lower(serverAddr),
         FfiConverterString.lower(token),
         FfiConverterString.lower(clientName),
         FfiConverterTypeFfiStreamProfile.lower(profile),
+        FfiConverterTypeConnectCancel.lower(cancel),
         FfiConverterCallbackInterfaceRcsClientCallback.lower(callback),$0
     )
 })
 }
     
-public static func connectViaRelay(relayAddr: String, targetDeviceId: String, token: String, clientName: String, profile: FfiStreamProfile, forceRelay: Bool, callback: RcsClientCallback)throws  -> RcsClient {
+public static func connectViaRelay(relayAddr: String, relayToken: String, targetDeviceId: String, token: String, clientName: String, profile: FfiStreamProfile, forceRelay: Bool, cancel: ConnectCancel, callback: RcsClientCallback)throws  -> RcsClient {
     return try  FfiConverterTypeRcsClient.lift(try rustCallWithError(FfiConverterTypeRcsError.lift) {
     uniffi_rcs_ffi_fn_constructor_rcsclient_connect_via_relay(
         FfiConverterString.lower(relayAddr),
+        FfiConverterString.lower(relayToken),
         FfiConverterString.lower(targetDeviceId),
         FfiConverterString.lower(token),
         FfiConverterString.lower(clientName),
         FfiConverterTypeFfiStreamProfile.lower(profile),
         FfiConverterBool.lower(forceRelay),
+        FfiConverterTypeConnectCancel.lower(cancel),
         FfiConverterCallbackInterfaceRcsClientCallback.lower(callback),$0
     )
 })
@@ -1032,7 +1167,7 @@ public static func start(bindAddr: String, token: String, hostName: String, widt
 })
 }
     
-public static func startWithRelay(bindAddr: String, token: String, hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, relayAddr: String?, deviceId: String?, callback: RcsHostCallback)throws  -> RcsHost {
+public static func startWithRelay(bindAddr: String, token: String, hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, relayAddr: String?, relayToken: String, deviceId: String?, callback: RcsHostCallback)throws  -> RcsHost {
     return try  FfiConverterTypeRcsHost.lift(try rustCallWithError(FfiConverterTypeRcsError.lift) {
     uniffi_rcs_ffi_fn_constructor_rcshost_start_with_relay(
         FfiConverterString.lower(bindAddr),
@@ -1043,6 +1178,7 @@ public static func startWithRelay(bindAddr: String, token: String, hostName: Str
         FfiConverterUInt32.lower(fps),
         FfiConverterTypeFfiMediaCodec.lower(videoCodec),
         FfiConverterOptionString.lower(relayAddr),
+        FfiConverterString.lower(relayToken),
         FfiConverterOptionString.lower(deviceId),
         FfiConverterCallbackInterfaceRcsHostCallback.lower(callback),$0
     )
@@ -1755,6 +1891,84 @@ public func FfiConverterTypeFfiVideoFrame_lower(_ value: FfiVideoFrame) -> RustB
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum FfiConnectStage {
+    
+    case findingDevice
+    case direct
+    case relay
+    case handshake
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiConnectStage: FfiConverterRustBuffer {
+    typealias SwiftType = FfiConnectStage
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiConnectStage {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .findingDevice
+        
+        case 2: return .direct
+        
+        case 3: return .relay
+        
+        case 4: return .handshake
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiConnectStage, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .findingDevice:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .direct:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .relay:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .handshake:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConnectStage_lift(_ buf: RustBuffer) throws -> FfiConnectStage {
+    return try FfiConverterTypeFfiConnectStage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConnectStage_lower(_ value: FfiConnectStage) -> RustBuffer {
+    return FfiConverterTypeFfiConnectStage.lower(value)
+}
+
+
+
+extension FfiConnectStage: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum FfiConnectionRoute {
     
     case direct
@@ -2255,6 +2469,8 @@ extension RcsError: Foundation.LocalizedError {
 
 public protocol RcsClientCallback : AnyObject {
     
+    func onConnectStage(stage: FfiConnectStage) 
+    
     func onWallpaper(jpeg: Data) 
     
     func onVideoFrame(frame: FfiVideoFrame) 
@@ -2281,6 +2497,30 @@ fileprivate struct UniffiCallbackInterfaceRcsClientCallback {
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
     static var vtable: UniffiVTableCallbackInterfaceRcsClientCallback = UniffiVTableCallbackInterfaceRcsClientCallback(
+        onConnectStage: { (
+            uniffiHandle: UInt64,
+            stage: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceRcsClientCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onConnectStage(
+                     stage: try FfiConverterTypeFfiConnectStage.lift(stage)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
         onWallpaper: { (
             uniffiHandle: UInt64,
             jpeg: RustBuffer,
@@ -2764,6 +3004,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_func_list_online_peers() != 38580) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_method_connectcancel_cancel() != 23940) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_method_devicetools_allow_tools() != 59361) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2821,34 +3064,40 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_method_rcshost_video_bitrate_kbps() != 39056) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_constructor_connectcancel_new() != 32655) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_constructor_devicetools_new() != 26777) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect() != 48810) {
+    if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect() != 43409) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect_via_relay() != 42664) {
+    if (uniffi_rcs_ffi_checksum_constructor_rcsclient_connect_via_relay() != 46720) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_constructor_rcshost_start() != 23746) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay() != 63216) {
+    if (uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay() != 11803) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_wallpaper() != 10068) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_connect_stage() != 39617) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_video_frame() != 63360) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_wallpaper() != 13307) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_audio_frame() != 54088) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_video_frame() != 46814) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_clipboard_text() != 38375) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_audio_frame() != 38125) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_disconnected() != 512) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_clipboard_text() != 5990) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_disconnected() != 5739) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcshostcallback_on_client_connected() != 29446) {

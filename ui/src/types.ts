@@ -52,6 +52,10 @@ export interface PermissionsStatus {
 }
 
 export interface ClientStatus {
+  /** 原生端的连接次数；Windows 端没有 */
+  attempt?: number;
+  /** 正在进行的真实连接阶段；只有 Apple 端会上报 */
+  stage?: "finding" | "direct" | "relay" | "handshake" | null;
   connecting: boolean;
   connected: boolean;
   hostName: string;
@@ -63,6 +67,7 @@ export interface RcsConfig {
   allowTools: boolean;
   relayAddr: string;
   token: string;
+  relayToken: string;
   clientName: string;
   forceRelay: boolean;
   clientAudio: boolean;
@@ -77,6 +82,10 @@ export interface RcsConfig {
 
 export interface RcsAppState {
   recentKeys?: string[];
+  /** 上次连接成功的时间（Unix 秒） */
+  recentTimes?: Record<string, number>;
+  /** 中继已经返回过在线列表 */
+  hasPeerList?: boolean;
   wallpaperRevision?: number;
   platform: PlatformKind;
   config: RcsConfig;
@@ -107,6 +116,18 @@ export type NativeAction =
         profile: StreamProfile;
         forceRelay: boolean;
         name?: string;
+      };
+    }
+  | { type: "cancelConnect" }
+  | {
+      type: "updateSavedDevice";
+      payload: {
+        id: string;
+        name: string;
+        platform: string;
+        deviceId?: string | null;
+        address: string;
+        token: string;
       };
     }
   | { type: "saveConfig"; payload: Partial<RcsConfig> }

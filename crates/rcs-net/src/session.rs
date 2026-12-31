@@ -1,3 +1,4 @@
+use crate::auth::Password;
 use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
 use crate::media_link::MediaLink;
@@ -6,7 +7,7 @@ use crate::relay_client::{
     detect_lan_addrs, read_relay_msg, resolve_socket_addr, spawn_host_relay_agent, write_relay_msg,
     HostRelayRegistration,
 };
-use crate::relay_socket::{make_client_socket, make_host_socket, RcsUdpSocket};
+use crate::relay_socket::{canonical, make_client_socket, make_host_socket, RcsUdpSocket};
 use crate::tools;
 use crate::tls::{make_client_config, make_server_config};
 use anyhow::{anyhow, Context, Result};
@@ -68,6 +69,7 @@ pub(crate) async fn read_message<T: serde::de::DeserializeOwned>(recv: &mut Recv
 /// Where the device tools connect to: by device ID through the relay, or else directly.
 pub struct ToolTarget<'a> {
     pub relay: &'a str,
+    pub relay_token: &'a str,
     pub device: &'a str,
     pub address: &'a str,
     pub token: &'a str,
@@ -78,28 +80,33 @@ pub struct ToolTarget<'a> {
 /// Returns the host's answer to `request`.
 pub(crate) async fn open_tool(
     target: &ToolTarget<'_>,
-    request: &ControlMessage,
-) -> Result<(Connection, ConnectionRoute, ControlMessage)> {
-    let (_endpoint, conn, route) = if !target.device.is_empty() && !target.relay.is_empty() {
-        ClientSession::relay_transport(
-            target.relay,
-            target.device.into(),
-            target.token.into(),
-            target.force_relay,
-        )
-        .await?
-    } else {
-        ClientSession::direct_transport(resolve_socket_addr(target.address).await?).await?
+    request: impl FnOnce(String) -> ControlMessage,
+) -> Result<(Connection, ConnectionRoute, ControlMessage, RecvStream, Password)> {
+    let connect = async {
+        if !target.device.is_empty() && !target.relay.is_empty() {
+            ClientSession::relay_transport(
+                target.relay,
+                target.device.into(),
+                target.relay_token.into(),
+                target.force_relay,
+                &|_| {},
+            )
+            .await
+        } else {
+            ClientSession::direct_transport(resolve_socket_addr(target.address).await?).await
+        }
     };
+    let (password, (_endpoint, conn, route)) = Password::new_during(target.token, connect).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    write_control(&mut send, request).await?;
+    let proof = password.client_proof(&conn)?;
+    write_control(&mut send, &request(proof)).await?;
     let answer = match read_control(&mut recv).await {
         Ok(answer) => answer,
         // Hosts close with 1 for a wrong password. Those that do not know the request drop the
         // connection, which closes it with 0.
         Err(err) => return Err(match conn.close_reason() {
             Some(ConnectionError::ApplicationClosed(close)) if close.error_code == 1u32.into() => {
-                anyhow!("连接密码不正确，请检查两台设备的 RCS 连接密码是否一致")
+                anyhow!("连接密码不正确，请确认两台设备的连接密码一致，并且 RCS 都已更新")
             }
             Some(ConnectionError::ApplicationClosed(close)) if close.reason.is_empty() => {
                 anyhow!("远端 RCS 版本过旧，不支持此功能，请先更新远端的 RCS")
@@ -107,7 +114,7 @@ pub(crate) async fn open_tool(
             _ => err.context("远端没有回应"),
         }),
     };
-    Ok((conn, route, answer))
+    Ok((conn, route, answer, recv, password))
 }
 
 async fn write_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
@@ -136,7 +143,10 @@ async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
 #[derive(Debug, Clone)]
 pub struct HostServerConfig {
     pub bind_addr: SocketAddr,
+    /// Protects this host. Never sent anywhere.
     pub token: String,
+    /// Lets this host register at the relay.
+    pub relay_token: String,
     pub host_name: String,
     pub width: u32,
     pub height: u32,
@@ -282,7 +292,7 @@ impl HostMediaSender {
             return Err(anyhow!("invalid wallpaper size"));
         }
         let conn = self.clients.read().await.iter()
-            .find(|client| client.conn.remote_address() == peer)
+            .find(|client| canonical(client.conn.remote_address()) == peer)
             .map(|client| client.conn.clone())
             .context("wallpaper recipient disconnected")?;
         let mut stream = conn.open_uni().await?;
@@ -342,6 +352,7 @@ impl HostMediaSender {
 
 pub struct HostServer {
     endpoint: Endpoint,
+    local_addr: SocketAddr,
     media_sender: HostMediaSender,
     events_rx: mpsc::Receiver<HostEvent>,
     relay_stop_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -350,13 +361,13 @@ pub struct HostServer {
 impl HostServer {
     pub fn bind(config: HostServerConfig) -> Result<Self> {
         let server_config = make_server_config()?;
-        let udp_sock: Arc<RcsUdpSocket> = make_host_socket(config.bind_addr)
+        let password = Password::new(&config.token);
+        // IPv6 may make the port reachable from the whole internet.
+        let relay = config.relay_addr.as_deref().unwrap_or_default();
+        let udp_sock: Arc<RcsUdpSocket> = make_host_socket(config.bind_addr, relay, password.is_private())
             .with_context(|| format!("bind UDP host socket on {}", config.bind_addr))?;
-        #[cfg(target_os = "macos")]
-        if let Some(relay) = &config.relay_addr {
-            udp_sock.bind_interface(relay)?;
-        }
-        let actual_port = udp_sock.local_addr_direct()?.port();
+        let udp_local = udp_sock.local_addr_direct()?;
+        let actual_port = udp_local.port();
 
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -382,15 +393,13 @@ impl HostServer {
                 .platform
                 .clone()
                 .unwrap_or_else(|| std::env::consts::OS.to_string());
-            let lan_addrs = detect_lan_addrs(actual_port);
             spawn_host_relay_agent(
                 HostRelayRegistration {
                     relay_addr: relay_addr.to_string(),
-                    token: config.token.clone(),
+                    token: config.relay_token.clone(),
                     device_id,
                     host_name: config.host_name.clone(),
                     platform,
-                    lan_addrs,
                     quic_port: actual_port,
                 },
                 udp_sock,
@@ -415,16 +424,18 @@ impl HostServer {
         let max_video_kbps = media_sender.max_video_kbps.clone();
 
         let accept_endpoint = endpoint.clone();
+        let local_addr = udp_local;
         tokio::spawn(async move {
             info!("QUIC host listening on {}", config.bind_addr);
             while let Some(incoming) = accept_endpoint.accept().await {
                 let cfg = config.clone();
+                let password = password.clone();
                 let clients_ref = clients.clone();
                 let ev_tx = events_tx.clone();
                 let max_kbps = max_video_kbps.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        handle_incoming(incoming, cfg, clients_ref, ev_tx, max_kbps).await
+                        handle_incoming(incoming, cfg, password, clients_ref, ev_tx, max_kbps).await
                     {
                         warn!("client session ended with error: {err:#}");
                     }
@@ -434,6 +445,7 @@ impl HostServer {
 
         Ok(Self {
             endpoint,
+            local_addr,
             media_sender,
             events_rx,
             relay_stop_tx: std::sync::Mutex::new(relay_stop_tx),
@@ -441,7 +453,7 @@ impl HostServer {
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.endpoint.local_addr()?)
+        Ok(self.local_addr)
     }
 
     pub fn media_sender(&self) -> HostMediaSender {
@@ -465,12 +477,13 @@ impl HostServer {
 async fn handle_incoming(
     incoming: quinn::Incoming,
     config: HostServerConfig,
+    password: Password,
     clients: Arc<RwLock<Vec<ActiveClient>>>,
     events_tx: mpsc::Sender<HostEvent>,
     max_video_kbps: Arc<AtomicU32>,
 ) -> Result<()> {
     let conn = incoming.await.context("accept QUIC connection")?;
-    let peer_addr = conn.remote_address();
+    let peer_addr = canonical(conn.remote_address());
     let (mut send, mut recv) = conn.accept_bi().await.context("accept control stream")?;
 
     let first = read_frame(&mut recv).await.context("read Hello")?;
@@ -485,13 +498,14 @@ async fn handle_incoming(
             return Ok(());
         }
         ControlMessage::OpenTools { protocol_version, token } => {
-            if protocol_version != PROTOCOL_VERSION || token.is_empty() || token != config.token {
+            if protocol_version != PROTOCOL_VERSION || !password.accepts_client(&conn, &token) {
                 conn.close(1u32.into(), b"unauthorized");
                 return Err(anyhow!("rejected tool connection from {peer_addr}"));
             }
-            let refusal = tools::refusal(&token);
+            let refusal = tools::refusal(&password);
             let answer = refusal.map_or(Ok(()), |reason| Err(reason.into()));
             write_control(&mut send, &ControlMessage::ToolsReady(answer)).await?;
+            write_message(&mut send, &password.host_proof(&conn)?).await?;
             send.finish()?;
             if refusal.is_some() {
                 let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
@@ -507,7 +521,7 @@ async fn handle_incoming(
         }
     };
 
-    if hello.protocol_version != PROTOCOL_VERSION || hello.token != config.token {
+    if hello.protocol_version != PROTOCOL_VERSION || !password.accepts_client(&conn, &hello.token) {
         let ack = HelloAck {
             accepted: false,
             reason: Some("invalid protocol version or token".into()),
@@ -526,7 +540,8 @@ async fn handle_incoming(
     let opus = features & FEATURE_OPUS_AUDIO != 0;
     let ack = HelloAck {
         accepted: true,
-        reason: None,
+        // Older clients only read this when they were rejected.
+        reason: password.host_proof(&conn)?,
         host_name: config.host_name.clone(),
         width: config.width,
         height: config.height,
@@ -642,6 +657,21 @@ pub enum ClientEvent {
     Disconnected(String),
 }
 
+/// What a connection attempt is doing, reported as it happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// Asking the relay server for the device.
+    FindingDevice,
+    /// Trying the device's own addresses.
+    Direct,
+    /// Going through the public relay.
+    Relay,
+    /// The transport is up; waiting for the host to accept.
+    Handshake,
+}
+
+type OnStage<'a> = &'a (dyn Fn(ConnectStage) + Send + Sync);
+
 pub struct ClientSession {
     endpoint: Endpoint,
     conn: Connection,
@@ -677,14 +707,28 @@ impl ClientSession {
         client_name: String,
         profile: StreamProfile,
     ) -> Result<Self> {
-        let (endpoint, conn, route) = Self::direct_transport(server_addr).await?;
-        Self::finish_handshake(endpoint, conn, route, token, client_name, profile).await
+        Self::connect_observed(server_addr, token, client_name, profile, &|_| {}).await
+    }
+
+    /// Like [`Self::connect`]. Dropping the future abandons the attempt.
+    pub async fn connect_observed(
+        server_addr: SocketAddr,
+        token: String,
+        client_name: String,
+        profile: StreamProfile,
+        on_stage: OnStage<'_>,
+    ) -> Result<Self> {
+        on_stage(ConnectStage::Direct);
+        let (password, (endpoint, conn, route)) =
+            Password::new_during(&token, Self::direct_transport(server_addr)).await?;
+        on_stage(ConnectStage::Handshake);
+        Self::finish_handshake(endpoint, conn, route, password, client_name, profile).await
     }
 
     async fn direct_transport(
         server_addr: SocketAddr,
     ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
-        let udp_sock = make_client_socket()?;
+        let udp_sock = make_client_socket("")?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             None,
@@ -708,29 +752,48 @@ impl ClientSession {
     /// 3. Automatically falls back to encrypted QUIC-over-UDP relay forwarding if P2P cannot penetrate NAT
     pub async fn connect_via_relay(
         relay_addr: &str,
+        relay_token: String,
         target_device_id: String,
         token: String,
         client_name: String,
         profile: StreamProfile,
         force_relay: bool,
     ) -> Result<Self> {
-        let (endpoint, conn, route) =
-            Self::relay_transport(relay_addr, target_device_id, token.clone(), force_relay).await?;
-        Self::finish_handshake(endpoint, conn, route, token, client_name, profile).await
+        Self::connect_via_relay_observed(
+            relay_addr, relay_token, target_device_id, token, client_name, profile, force_relay, &|_| {},
+        )
+        .await
+    }
+
+    /// Like [`Self::connect_via_relay`]. Dropping the future abandons the attempt.
+    pub async fn connect_via_relay_observed(
+        relay_addr: &str,
+        relay_token: String,
+        target_device_id: String,
+        token: String,
+        client_name: String,
+        profile: StreamProfile,
+        force_relay: bool,
+        on_stage: OnStage<'_>,
+    ) -> Result<Self> {
+        let connect = Self::relay_transport(relay_addr, target_device_id, relay_token, force_relay, on_stage);
+        let (password, (endpoint, conn, route)) = Password::new_during(&token, connect).await?;
+        on_stage(ConnectStage::Handshake);
+        Self::finish_handshake(endpoint, conn, route, password, client_name, profile).await
     }
 
     async fn relay_transport(
         relay_addr: &str,
         target_device_id: String,
-        token: String,
+        relay_token: String,
         force_relay: bool,
+        on_stage: OnStage<'_>,
     ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
+        on_stage(ConnectStage::FindingDevice);
         let tcp_addr = resolve_socket_addr(relay_addr).await?;
-        let udp_sock = make_client_socket()?;
-        #[cfg(target_os = "macos")]
-        udp_sock.bind_interface(relay_addr)?;
+        let udp_sock = make_client_socket(relay_addr)?;
         let local_port = udp_sock.local_addr_direct()?.port();
-        let client_lan_addrs = if force_relay { Vec::new() } else { detect_lan_addrs(local_port) };
+        let client_lan_addrs = if force_relay { Vec::new() } else { detect_lan_addrs(local_port, relay_addr, udp_sock.has_v6()) };
 
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -762,7 +825,7 @@ impl ClientSession {
         write_relay_msg(
             &mut stream,
             &RelayMessage::RequestConnect {
-                token: token.clone(),
+                token: relay_token,
                 target_device_id: target_device_id.clone(),
                 client_public_addr,
                 client_lan_addrs,
@@ -804,7 +867,11 @@ impl ClientSession {
             let mut candidates: Vec<(SocketAddr, ConnectionRoute)> = Vec::new();
             for s in &host_lan_addrs {
                 if let Ok(sa) = s.parse::<SocketAddr>() {
-                    candidates.push((sa, ConnectionRoute::Direct));
+                    if sa.is_ipv4() {
+                        candidates.push((sa, ConnectionRoute::Direct));
+                    } else if udp_sock.has_v6() {
+                        candidates.push((sa, ConnectionRoute::P2pHolePunched));
+                    }
                 }
             }
             if let Some(pub_s) = &host_public_addr {
@@ -827,6 +894,7 @@ impl ClientSession {
                     punch_sock.send_punch_burst(&punch_targets, session_id).await;
                 });
 
+                on_stage(ConnectStage::Direct);
                 // QUIC Initial packets also open NAT mappings. Let retries overlap the burst.
                 if let Some((conn, route)) = race_direct_connect(&endpoint, &candidates).await {
                     info!("Session {session_id}: connected directly via {}", route.label());
@@ -839,6 +907,7 @@ impl ClientSession {
         }
 
         // Step 3: Encrypted QUIC-over-UDP relay fallback (100% NAT-proof)
+        on_stage(ConnectStage::Relay);
         let vaddr = udp_sock.register_relay_route(session_id, relay_udp_addr);
         udp_sock.send_relay_reg(session_id, relay_udp_addr).await;
 
@@ -860,7 +929,7 @@ impl ClientSession {
         endpoint: Endpoint,
         conn: Connection,
         route: ConnectionRoute,
-        token: String,
+        password: Password,
         client_name: String,
         profile: StreamProfile,
     ) -> Result<Self> {
@@ -868,7 +937,7 @@ impl ClientSession {
 
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
-            token,
+            token: password.client_proof(&conn)?,
             client_name,
             preferred_fps: match profile {
                 StreamProfile::Gaming => 120,
@@ -899,6 +968,7 @@ impl ClientSession {
                 ack.reason.unwrap_or_else(|| "unknown".into())
             ));
         }
+        password.check_host(&conn, ack.reason.as_deref())?;
 
         let control_tx = Arc::new(Mutex::new(send));
         let (events_tx, events_rx) = mpsc::channel(256);
@@ -1161,7 +1231,7 @@ mod tests {
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let hello = ControlMessage::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
-            token: "t".into(),
+            token: Password::new_during("t", async { Ok(()) }).await.unwrap().0.client_proof(&conn).unwrap(),
             client_name: "c".into(),
             profile: StreamProfile::Balanced,
             want_audio: true,
@@ -1191,6 +1261,7 @@ mod tests {
         let server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "t".into(),
+            relay_token: String::new(),
             host_name: "h".into(),
             width: 1280,
             height: 720,
@@ -1250,6 +1321,7 @@ mod tests {
         let mut server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "secret".into(),
+            relay_token: String::new(),
             host_name: "test-host".into(),
             width: 1920,
             height: 1080,
@@ -1310,7 +1382,7 @@ mod tests {
             assert_eq!(media_tx.video_bitrate_kbps().await, Some(expected));
         }
 
-        let peer = media_tx.clients.read().await[0].conn.remote_address();
+        let peer = canonical(media_tx.clients.read().await[0].conn.remote_address());
         media_tx.send_wallpaper(peer, b"preview").await.unwrap();
         let preview = tokio::time::timeout(Duration::from_secs(2), client.receive_wallpaper())
             .await.unwrap().unwrap();
@@ -1400,7 +1472,8 @@ mod tests {
                     });
                     while let Ok(msg) = read_relay_msg(&mut r).await {
                         match msg {
-                            RelayMessage::RegisterHost { peer, .. } => {
+                            RelayMessage::RegisterHost { token, peer } => {
+                                assert_eq!(token, "relay-secret");
                                 peers_ref
                                     .write()
                                     .await
@@ -1421,8 +1494,9 @@ mod tests {
                                 let _ = tx.send(RelayMessage::PeerList { peers: list });
                             }
                             RelayMessage::RequestConnect {
-                                target_device_id, ..
+                                token, target_device_id, ..
                             } => {
+                                assert_eq!(token, "relay-secret");
                                 if let Some((info, host_tx)) =
                                     peers_ref.read().await.get(&target_device_id).cloned()
                                 {
@@ -1451,7 +1525,8 @@ mod tests {
 
         let host = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
-            token: "relay-secret".into(),
+            token: "device-secret".into(),
+            relay_token: "relay-secret".into(),
             host_name: "relayed-host".into(),
             width: 1280,
             height: 720,
@@ -1480,16 +1555,23 @@ mod tests {
         assert!(found, "host should appear in public relay peer list");
 
         // Force full encrypted QUIC-over-UDP relay path!
-        let mut client = ClientSession::connect_via_relay(
+        let stages = std::sync::Mutex::new(Vec::new());
+        let mut client = ClientSession::connect_via_relay_observed(
             &relay_tcp_addr.to_string(),
-            "WIN-999001".into(),
             "relay-secret".into(),
+            "WIN-999001".into(),
+            "device-secret".into(),
             "ios-ipad".into(),
             StreamProfile::Office,
             true,
+            &|stage| stages.lock().unwrap().push(stage),
         )
         .await
         .unwrap();
+        assert_eq!(
+            stages.into_inner().unwrap(),
+            [ConnectStage::FindingDevice, ConnectStage::Relay, ConnectStage::Handshake]
+        );
 
         assert_eq!(client.route, ConnectionRoute::PublicRelay);
         assert_eq!(client.ack.host_name, "relayed-host");
@@ -1512,11 +1594,119 @@ mod tests {
         host.close();
     }
 
+    fn test_host(bind: &str, password: &str) -> HostServer {
+        HostServer::bind(HostServerConfig {
+            bind_addr: bind.parse().unwrap(),
+            token: password.into(),
+            relay_token: String::new(),
+            host_name: "h".into(),
+            width: 1,
+            height: 1,
+            fps: 1,
+            video_codec: MediaCodec::H264AnnexB,
+            audio_codec: None,
+            relay_addr: None,
+            device_id: None,
+            platform: None,
+        })
+        .unwrap()
+    }
+
+    async fn connect(addr: SocketAddr, password: &str) -> Result<ClientSession> {
+        let connect = ClientSession::connect(addr, password.into(), "c".into(), StreamProfile::Office);
+        tokio::time::timeout(Duration::from_secs(5), connect).await.expect("no answer")
+    }
+
+    #[tokio::test]
+    async fn sessions_and_media_work_over_ipv6() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        for addr in [v6, v4] {
+            let mut client = connect(addr, "private").await.unwrap();
+            loop {
+                if let Some(HostEvent::ClientConnected { peer_addr, .. }) = host.next_event().await {
+                    assert_eq!(peer_addr.is_ipv4(), addr.is_ipv4(), "{peer_addr}");
+                    break;
+                }
+            }
+            host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9000]).await;
+            let event = tokio::time::timeout(Duration::from_secs(3), client.next_event()).await.unwrap();
+            assert!(matches!(event, Some(ClientEvent::VideoFrame(f)) if f.data[..] == [7; 9000]));
+            client.close();
+        }
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn the_public_password_does_not_open_ipv6() {
+        let host = test_host("127.0.0.1:0", "dev-secret");
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        // Free, because the host did not open it.
+        let taken = std::net::UdpSocket::bind(v6);
+        assert!(taken.is_ok(), "{taken:?}");
+        connect(v4, "dev-secret").await.unwrap().close();
+        host.close();
+    }
+
+    #[test]
+    fn deriving_the_key_is_quick_enough() {
+        let start = Instant::now();
+        Password::new("private");
+        println!("key derived in {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_are_refused() {
+        for (host, client) in [("private", "other"), ("private", "dev-secret"), ("dev-secret", "private"), ("", "")] {
+            let server = test_host("127.0.0.1:0", host);
+            let result = connect(server.local_addr().unwrap(), client).await;
+            assert!(result.is_err(), "{host:?} accepted {client:?}");
+            server.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_impostor_learns_no_password_and_is_noticed() {
+        let endpoint = Endpoint::server(make_server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        // Accepts everybody, and sends the client's own proof back.
+        let impostor = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let ControlMessage::Hello(hello) = read_control(&mut recv).await.unwrap() else { panic!() };
+            let ack = HelloAck {
+                accepted: true,
+                reason: Some(hello.token.clone()),
+                host_name: "h".into(),
+                width: 1,
+                height: 1,
+                fps: 1,
+                video_codec: MediaCodec::H264AnnexB,
+                audio_codec: None,
+            };
+            write_control(&mut send, &ControlMessage::HelloAck(ack)).await.unwrap();
+            conn.closed().await;
+            hello.token
+        });
+        let err = connect(addr, "private").await.err().unwrap();
+        assert!(err.to_string().contains("host identity not verified"), "{err:#}");
+        let seen = impostor.await.unwrap();
+        assert!(!seen.contains("private"));
+        // What it saw does not open the real host either.
+        let host = test_host("127.0.0.1:0", "private");
+        assert!(connect(host.local_addr().unwrap(), &seen).await.is_err());
+        host.close();
+    }
+
     #[tokio::test]
     async fn tools_say_when_the_host_is_too_old() {
         let server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "secret".into(),
+            relay_token: String::new(),
             host_name: "old".into(),
             width: 1,
             height: 1,
@@ -1531,13 +1721,14 @@ mod tests {
         let address = server.local_addr().unwrap().to_string();
         let target = ToolTarget {
             relay: "",
+            relay_token: "",
             device: "",
             address: &address,
             token: "secret",
             force_relay: false,
         };
         // No host accepts this as a first message, just as an old one does not know the tools.
-        let err = open_tool(&target, &ControlMessage::RequestKeyFrame).await.err().unwrap();
+        let err = open_tool(&target, |_| ControlMessage::RequestKeyFrame).await.err().unwrap();
         assert!(err.to_string().contains("版本过旧"), "{err:#}");
         server.close();
     }
@@ -1547,6 +1738,7 @@ mod tests {
         let mut server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "clip-secret".into(),
+            relay_token: String::new(),
             host_name: "clip-host".into(),
             width: 1280,
             height: 720,

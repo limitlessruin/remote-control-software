@@ -55,6 +55,9 @@ fn main() -> anyhow::Result<()> {
         bind: SocketAddr,
         #[arg(long, default_value = "dev-secret")]
         token: String,
+        /// Password of the relay server. Defaults to the one in the settings
+        #[arg(long)]
+        relay_token: Option<String>,
         #[arg(long, default_value_t = 60)]
         fps: u32,
         #[arg(long, default_value_t = 12000)]
@@ -76,6 +79,7 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let logs = log_store::LogStore::new();
     let saved = config::AppConfig::load();
+    let relay_token = args.relay_token.unwrap_or_else(|| saved.relay_token());
 
     if args.headless_host {
         let controller = host::HostController::new();
@@ -95,6 +99,7 @@ fn main() -> anyhow::Result<()> {
                         Some(s.to_string())
                     }
                 }),
+                relay_token,
                 device_id: saved.device_id,
             },
             logs,
@@ -124,6 +129,7 @@ fn main() -> anyhow::Result<()> {
                 wallpaper_key: None,
                 target: client::ClientTarget::RelayDevice {
                     relay_addr,
+                    relay_token,
                     device_id,
                     force_relay: args.force_relay,
                 },

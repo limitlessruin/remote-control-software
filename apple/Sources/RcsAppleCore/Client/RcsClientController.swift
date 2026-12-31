@@ -16,6 +16,11 @@ public enum WallpaperCache {
         UserDefaults.standard.stringArray(forKey: "rcs.recentKeys") ?? []
     }
 
+    /// Seconds since 1970 of the last successful connection per key.
+    public static var recentTimes: [String: Double] {
+        UserDefaults.standard.dictionary(forKey: "rcs.recentTimes") as? [String: Double] ?? [:]
+    }
+
     public static func url(for key: String) -> URL? {
         guard !key.isEmpty, key.utf8.count <= 96 else { return nil }
         let directory = URL.applicationSupportDirectory.appending(path: "Wallpapers")
@@ -96,10 +101,15 @@ private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable
               CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else { return }
         try? jpeg.write(to: url, options: .atomic)
     }
+    var onStage: ((FfiConnectStage) -> Void)?
     var onVideo: ((FfiVideoFrame) -> Void)?
     var onAudio: ((FfiAudioFrame) -> Void)?
     var onClipboard: ((String) -> Void)?
     var onDisconnect: ((String) -> Void)?
+
+    func onConnectStage(stage: FfiConnectStage) {
+        onStage?(stage)
+    }
 
     func onVideoFrame(frame: FfiVideoFrame) {
         onVideo?(frame)
@@ -121,6 +131,13 @@ private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable
 @MainActor
 public final class RcsClientController: ObservableObject {
     @Published public private(set) var state: ClientConnectionState = .disconnected
+    /// Counts connection attempts, so that a late result of an old one can be told apart.
+    @Published public private(set) var attempt = 0
+    @Published public private(set) var connectStage: FfiConnectStage?
+    /// The relay has answered at least once, so a device missing from `onlinePeers` is not registered.
+    @Published public private(set) var hasPeerList = false
+    private var pendingConnect: ConnectCancel?
+    private var peerQuery = 0
     @Published public private(set) var metrics = ClientHudMetrics()
     @Published public private(set) var onlinePeers: [FfiPeerInfo] = []
     @Published public private(set) var isRefreshingPeers: Bool = false
@@ -214,6 +231,15 @@ public final class RcsClientController: ObservableObject {
         }.value
     }
 
+    /// Call when the relay or password changes; answers to earlier queries are then ignored.
+    public func forgetPeers() {
+        peerQuery += 1
+        onlinePeers = []
+        hasPeerList = false
+        isRefreshingPeers = false
+        peerDiscoveryError = nil
+    }
+
     public func refreshOnlinePeers(relayAddr: String, token: String) {
         let trimmedRelay = relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRelay.isEmpty else {
@@ -223,16 +249,20 @@ public final class RcsClientController: ObservableObject {
         }
 
         isRefreshingPeers = true
-        peerDiscoveryError = nil
+        peerQuery += 1
+        let query = peerQuery
 
         Task { [weak self] in
             guard let self else { return }
             do {
                 let peers = try await self.listOnlinePeers(relayAddr: trimmedRelay, token: token)
+                guard query == self.peerQuery else { return }
                 self.onlinePeers = peers
+                self.hasPeerList = true
                 self.peerDiscoveryError = nil
                 self.isRefreshingPeers = false
             } catch {
+                guard query == self.peerQuery else { return }
                 self.peerDiscoveryError = error.localizedDescription
                 self.isRefreshingPeers = false
             }
@@ -253,12 +283,13 @@ public final class RcsClientController: ObservableObject {
             return
         }
 
-        startConnection(profile: profile, key: wallpaperKey ?? "addr:" + trimmedAddr) { bridge in
+        startConnection(profile: profile, key: wallpaperKey ?? "addr:" + trimmedAddr) { cancel, bridge in
             try RcsClient.connect(
                 serverAddr: trimmedAddr,
                 token: token,
                 clientName: clientName,
                 profile: profile.ffiProfile,
+                cancel: cancel,
                 callback: bridge
             )
         }
@@ -266,6 +297,7 @@ public final class RcsClientController: ObservableObject {
 
     public func connectViaRelay(
         relayAddr: String,
+        relayToken: String,
         deviceId: String,
         token: String,
         clientName: String? = nil,
@@ -288,14 +320,16 @@ public final class RcsClientController: ObservableObject {
         let trimmedName = clientName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedName = trimmedName.isEmpty ? Self.defaultClientName() : trimmedName
 
-        startConnection(profile: profile, key: wallpaperKey ?? "id:" + trimmedDeviceId) { bridge in
+        startConnection(profile: profile, key: wallpaperKey ?? "id:" + trimmedDeviceId) { cancel, bridge in
             try RcsClient.connectViaRelay(
                 relayAddr: trimmedRelay,
+                relayToken: relayToken,
                 targetDeviceId: trimmedDeviceId,
                 token: token,
                 clientName: resolvedName,
                 profile: profile.ffiProfile,
                 forceRelay: forceRelay,
+                cancel: cancel,
                 callback: bridge
             )
         }
@@ -304,8 +338,13 @@ public final class RcsClientController: ObservableObject {
     private func startConnection(
         profile: RcsProfileChoice,
         key: String,
-        connector: @escaping @Sendable (RcsClientCallback) throws -> RcsClient
+        connector: @escaping @Sendable (ConnectCancel, RcsClientCallback) throws -> RcsClient
     ) {
+        attempt += 1
+        let current = attempt
+        let cancel = ConnectCancel()
+        pendingConnect = cancel
+        connectStage = nil
         state = .connecting
         sessionProfile = profile
         bitrateLimit = profile.defaultBitrateKbps
@@ -323,6 +362,13 @@ public final class RcsClientController: ObservableObject {
         bridge.wallpaperKey = key
         let decoderRef = decoder
         let audioRef = audioPlayer
+
+        bridge.onStage = { [weak self] stage in
+            Task { @MainActor [weak self] in
+                guard let self, self.attempt == current, self.state == .connecting else { return }
+                self.connectStage = stage
+            }
+        }
 
         bridge.onVideo = { [weak self] frame in
             guard let self else { return }
@@ -352,7 +398,7 @@ public final class RcsClientController: ObservableObject {
 
         bridge.onDisconnect = { [weak self] reason in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.attempt == current else { return }
                 if case .connected = self.state {
                     self.teardownSession()
                     self.state = .failed("Disconnected: \(reason)")
@@ -364,16 +410,21 @@ public final class RcsClientController: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             do {
-                let connectedClient = try connector(bridge)
+                let connectedClient = try connector(cancel, bridge)
                 let info = connectedClient.sessionInfo()
                 await MainActor.run { [weak self] in
-                    guard let self else {
+                    guard let self, self.attempt == current, self.state == .connecting else {
                         connectedClient.disconnect()
                         return
                     }
+                    self.pendingConnect = nil
                     self.client = connectedClient
                     let recent = WallpaperCache.recentKeys.filter { $0 != key }
-                    UserDefaults.standard.set(Array(([key] + recent).prefix(20)), forKey: "rcs.recentKeys")
+                    let keys = Array(([key] + recent).prefix(20))
+                    UserDefaults.standard.set(keys, forKey: "rcs.recentKeys")
+                    var times = WallpaperCache.recentTimes.filter { keys.contains($0.key) }
+                    times[key] = Date().timeIntervalSince1970
+                    UserDefaults.standard.set(times, forKey: "rcs.recentTimes")
                     self.state = .connected(info)
                     self.captureClipboardBaseline()
                     self.audioPlayer.start()
@@ -383,7 +434,7 @@ public final class RcsClientController: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.attempt == current, self.state == .connecting else { return }
                     self.teardownSession()
                     self.state = .failed(error.localizedDescription)
                 }
@@ -424,6 +475,9 @@ public final class RcsClientController: ObservableObject {
     }
 
     private func teardownSession() {
+        pendingConnect?.cancel()
+        pendingConnect = nil
+        connectStage = nil
         statsTimer?.invalidate()
         statsTimer = nil
         gamepadMonitor.stop()

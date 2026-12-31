@@ -62,6 +62,8 @@ fn default_device_id() -> String {
 pub struct AppConfig {
     pub device_id: String,
     pub relay_addr: String,
+    /// `None` in files from versions that used `host_token` for the relay too.
+    pub relay_token: Option<String>,
     pub host_port: u16,
     pub host_token: String,
     pub host_fps: u32,
@@ -80,6 +82,7 @@ impl Default for AppConfig {
         Self {
             device_id: default_device_id(),
             relay_addr: "1.13.141.84:29600".into(),
+            relay_token: None,
             host_port: 29500,
             host_token: "dev-secret".into(),
             host_fps: 60,
@@ -114,6 +117,15 @@ impl AppConfig {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
                 let mut dirty = false;
+                if cfg.relay_token.is_none() {
+                    cfg.relay_token = Some(cfg.host_token.clone());
+                    // Devices saved with the shared password follow it when it changes.
+                    let shared = cfg.host_token.clone();
+                    for device in cfg.devices.iter_mut().filter(|d| d.token == shared) {
+                        device.token.clear();
+                    }
+                    dirty = true;
+                }
                 if cfg.device_id.trim().is_empty() {
                     cfg.device_id = default_device_id();
                     dirty = true;
@@ -138,9 +150,14 @@ impl AppConfig {
                 return cfg;
             }
         }
-        let cfg = Self::default();
+        let mut cfg = Self::default();
+        cfg.relay_token = Some(cfg.host_token.clone());
         cfg.save();
         cfg
+    }
+
+    pub fn relay_token(&self) -> String {
+        self.relay_token.clone().unwrap_or_else(|| self.host_token.clone())
     }
 
     pub fn save(&self) {

@@ -384,6 +384,10 @@ export function App() {
       return;
     }
     const relay = state.config.relayAddr.trim();
+    if (!relay && !payload.directAddr) {
+      showToast("请先在「设置」中填写中继服务器地址");
+      return;
+    }
     setAttempt({
       payload,
       title: payload.name || payload.deviceId || payload.directAddr || "远程设备",
@@ -391,6 +395,7 @@ export function App() {
         ? "局域网 / IP 直连"
         : payload.forceRelay ? "公网中继" : "优先 P2P，失败走中继",
       staleError: state.client.lastError,
+      staleAttempt: state.client.attempt,
       started: false,
     });
     sendNativeAction({ type: "connect", payload });
@@ -399,13 +404,20 @@ export function App() {
   useEffect(() => {
     if (!attempt) return;
     const { connecting, connected, lastError } = state.client;
-    const responded = connecting || (!!lastError && lastError !== attempt.staleError);
+    const responded = connecting || state.client.attempt !== attempt.staleAttempt ||
+      (!!lastError && lastError !== attempt.staleError);
     if (!attempt.started && responded) {
       setAttempt({ ...attempt, started: true });
     } else if (attempt.started && !connecting && (connected || !lastError)) {
       setAttempt(null);
     }
   }, [state.client, attempt]);
+
+  // Also clears the last error, so it cannot show up on another page.
+  const cancelConnect = () => {
+    setAttempt(null);
+    sendNativeAction({ type: "cancelConnect" });
+  };
 
   const connectUnified = (
     dev: UnifiedDevice,
@@ -1040,12 +1052,26 @@ export function App() {
             )}
           </div>
           <div className="form-row">
-            <span className="form-label">共享连接密码 (Token)</span>
+            <span className="form-label">中继密码</span>
+            <input
+              className="text-input"
+              value={state.config.relayToken}
+              disabled={state.host.running}
+              onChange={(e) => updateConfig({ relayToken: e.target.value })}
+            />
+          </div>
+          <div className="form-row">
+            <span className="form-label">连接密码（所有设备填同一个，不会发给中继）</span>
             <input
               className="text-input"
               value={state.config.token}
+              disabled={state.host.running}
               onChange={(e) => updateConfig({ token: e.target.value })}
             />
+            {(state.host.running || state.config.token === "dev-secret") && <small>
+              {state.config.token === "dev-secret" && "默认密码是公开的，请换掉它。"}
+              {state.host.running && "修改密码前请先停止被控。"}
+            </small>}
           </div>
           <div className="form-row">
             <span className="form-label">本机客户端名称</span>
@@ -1350,13 +1376,14 @@ export function App() {
           state={state}
           devices={devices}
           cacheKey={wallpaperKeyFor}
+          attempt={attempt}
           connect={connectUnified}
+          startConnect={startConnect}
+          cancelConnect={cancelConnect}
           chooseProfile={chooseProfile}
-          addDevice={openAddModal}
-          settings={renderSettings}
-          favorites={renderFavorites}
+          updateConfig={updateConfig}
+          copy={copyWithToast}
           logs={renderLogs}
-          advanced={renderAssist}
         />
       ) : <>
       {windows ? <WindowTitleBar /> : (

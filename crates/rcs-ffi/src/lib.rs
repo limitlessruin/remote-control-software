@@ -1,5 +1,5 @@
 use rcs_net::{
-    list_online_peers as net_list_online_peers, ClientEvent, ClientSession, ConnectionRoute,
+    list_online_peers as net_list_online_peers, ClientEvent, ClientSession, ConnectStage, ConnectionRoute,
     HostEvent, HostMediaSender, HostServer, HostServerConfig,
 };
 use rcs_protocol::{GamepadState, InputEvent, MediaCodec, MouseButton, PeerInfo, StreamProfile};
@@ -313,8 +313,66 @@ pub fn list_online_peers(relay_addr: String, token: String) -> Result<Vec<FfiPee
     Ok(peers.into_iter().map(Into::into).collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiConnectStage {
+    FindingDevice,
+    Direct,
+    Relay,
+    Handshake,
+}
+
+impl From<ConnectStage> for FfiConnectStage {
+    fn from(stage: ConnectStage) -> Self {
+        match stage {
+            ConnectStage::FindingDevice => Self::FindingDevice,
+            ConnectStage::Direct => Self::Direct,
+            ConnectStage::Relay => Self::Relay,
+            ConnectStage::Handshake => Self::Handshake,
+        }
+    }
+}
+
+/// Stops the connection attempt it was passed to. The attempt then fails with `Closed`.
+#[derive(Default, uniffi::Object)]
+pub struct ConnectCancel(tokio::sync::Notify);
+
+#[uniffi::export]
+impl ConnectCancel {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.notify_one();
+    }
+}
+
+fn run_attempt(
+    rt: &Runtime,
+    cancel: &ConnectCancel,
+    attempt: impl std::future::Future<Output = anyhow::Result<ClientSession>>,
+) -> Result<ClientSession, RcsError> {
+    rt.block_on(async {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.0.notified() => None,
+            result = attempt => Some(result),
+        };
+        match result {
+            Some(result) => result.map_err(|e| RcsError::Network { msg: format!("{e:#}") }),
+            None => {
+                // Let QUIC tell the host that the connection is gone.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Err(RcsError::Closed)
+            }
+        }
+    })
+}
+
 #[uniffi::export(callback_interface)]
 pub trait RcsClientCallback: Send + Sync {
+    fn on_connect_stage(&self, stage: FfiConnectStage);
     fn on_wallpaper(&self, jpeg: Vec<u8>);
     fn on_video_frame(&self, frame: FfiVideoFrame);
     fn on_audio_frame(&self, frame: FfiAudioFrame);
@@ -359,6 +417,7 @@ impl RcsClient {
         token: String,
         client_name: String,
         profile: FfiStreamProfile,
+        cancel: Arc<ConnectCancel>,
         callback: Box<dyn RcsClientCallback>,
     ) -> Result<Arc<Self>, RcsError> {
         let addr: SocketAddr = server_addr
@@ -372,11 +431,12 @@ impl RcsClient {
             .build()
             .map_err(|e| RcsError::Network { msg: e.to_string() })?;
 
-        let session = rt
-            .block_on(ClientSession::connect(addr, token, client_name, profile.into()))
-            .map_err(|e| RcsError::Network {
-                msg: format!("{e:#}"),
-            })?;
+        let on_stage = |stage: ConnectStage| callback.on_connect_stage(stage.into());
+        let session = run_attempt(
+            &rt,
+            &cancel,
+            ClientSession::connect_observed(addr, token, client_name, profile.into(), &on_stage),
+        )?;
 
         Ok(Self::from_session(rt, session, callback))
     }
@@ -384,11 +444,13 @@ impl RcsClient {
     #[uniffi::constructor]
     pub fn connect_via_relay(
         relay_addr: String,
+        relay_token: String,
         target_device_id: String,
         token: String,
         client_name: String,
         profile: FfiStreamProfile,
         force_relay: bool,
+        cancel: Arc<ConnectCancel>,
         callback: Box<dyn RcsClientCallback>,
     ) -> Result<Arc<Self>, RcsError> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -397,18 +459,21 @@ impl RcsClient {
             .build()
             .map_err(|e| RcsError::Network { msg: e.to_string() })?;
 
-        let session = rt
-            .block_on(ClientSession::connect_via_relay(
+        let on_stage = |stage: ConnectStage| callback.on_connect_stage(stage.into());
+        let session = run_attempt(
+            &rt,
+            &cancel,
+            ClientSession::connect_via_relay_observed(
                 &relay_addr,
+                relay_token,
                 target_device_id,
                 token,
                 client_name,
                 profile.into(),
                 force_relay,
-            ))
-            .map_err(|e| RcsError::Network {
-                msg: format!("{e:#}"),
-            })?;
+                &on_stage,
+            ),
+        )?;
 
         Ok(Self::from_session(rt, session, callback))
     }
@@ -579,9 +644,28 @@ impl RcsClient {
     }
 }
 
+/// A runtime that may also be dropped on one of its own threads, where tokio
+/// panics instead of waiting. The app's callbacks can hold the last reference to a host.
+struct HostRuntime(Option<Runtime>);
+
+impl std::ops::Deref for HostRuntime {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().expect("only taken on drop")
+    }
+}
+
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        if let (Some(rt), Ok(_)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            rt.shutdown_background();
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct RcsHost {
-    rt: Runtime,
+    rt: HostRuntime,
     media_tx: HostMediaSender,
     local_port: u16,
     stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -609,6 +693,7 @@ impl RcsHost {
             fps,
             video_codec,
             None,
+            String::new(),
             None,
             callback,
         )
@@ -625,6 +710,7 @@ impl RcsHost {
         fps: u32,
         video_codec: FfiMediaCodec,
         relay_addr: Option<String>,
+        relay_token: String,
         device_id: Option<String>,
         callback: Box<dyn RcsHostCallback>,
     ) -> Result<Arc<Self>, RcsError> {
@@ -644,6 +730,7 @@ impl RcsHost {
                 HostServer::bind(HostServerConfig {
                     bind_addr: addr,
                     token,
+                    relay_token,
                     host_name,
                     width,
                     height,
@@ -699,7 +786,7 @@ impl RcsHost {
         });
 
         Ok(Arc::new(Self {
-            rt,
+            rt: HostRuntime(Some(rt)),
             media_tx,
             local_port,
             stop_tx: Mutex::new(Some(stop_tx)),
@@ -767,5 +854,77 @@ impl RcsHost {
                 let _ = tx.send(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct Stages(std::sync::mpsc::Sender<FfiConnectStage>);
+    impl RcsClientCallback for Stages {
+        fn on_connect_stage(&self, stage: FfiConnectStage) {
+            self.0.send(stage).unwrap();
+        }
+        fn on_wallpaper(&self, _: Vec<u8>) {}
+        fn on_video_frame(&self, _: FfiVideoFrame) {}
+        fn on_audio_frame(&self, _: FfiAudioFrame) {}
+        fn on_clipboard_text(&self, _: String) {}
+        fn on_disconnected(&self, _: String) {}
+    }
+
+    #[test]
+    fn an_attempt_can_be_cancelled() {
+        // Receives the packets and never answers.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap().to_string();
+        let cancel = ConnectCancel::new();
+        let (tx, stages) = std::sync::mpsc::channel();
+        let attempt = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                RcsClient::connect(addr, "t".into(), "c".into(), FfiStreamProfile::Office, cancel, Box::new(Stages(tx)))
+            }
+        });
+        assert_eq!(stages.recv_timeout(Duration::from_secs(5)).unwrap(), FfiConnectStage::Direct);
+        let asked = Instant::now();
+        cancel.cancel();
+        assert!(matches!(attempt.join().unwrap(), Err(RcsError::Closed)));
+        assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    }
+
+    struct HoldsHost(Mutex<Option<Arc<RcsHost>>>, std::sync::mpsc::Sender<bool>);
+    impl RcsHostCallback for Arc<HoldsHost> {
+        fn on_client_connected(&self, _: String, _: String, _: FfiStreamProfile) {}
+        fn on_client_disconnected(&self, _: String) {}
+        fn on_input(&self, _: FfiInputEvent) {}
+        fn on_request_keyframe(&self) {}
+        fn on_clipboard_text(&self, _: String) {}
+    }
+    impl Drop for HoldsHost {
+        fn drop(&mut self) {
+            let host = self.0.lock().unwrap().take();
+            let freed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(host)));
+            let _ = self.1.send(freed.is_ok());
+        }
+    }
+
+    /// The app's callback keeps the host alive, so stopping frees it on its own worker thread.
+    #[test]
+    fn a_host_can_be_freed_by_its_callback() {
+        let (tx, freed) = std::sync::mpsc::channel();
+        let holder = Arc::new(HoldsHost(Mutex::new(None), tx));
+        let host = RcsHost::start(
+            "127.0.0.1:0".into(), "t".into(), "h".into(), 640, 480, 30,
+            FfiMediaCodec::H264AnnexB, Box::new(holder.clone()),
+        )
+        .unwrap();
+        *holder.0.lock().unwrap() = Some(host.clone());
+        drop(holder);
+        let stop = host.stop_tx.lock().unwrap().take().unwrap();
+        drop(host);
+        stop.send(()).unwrap();
+        assert!(freed.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 }

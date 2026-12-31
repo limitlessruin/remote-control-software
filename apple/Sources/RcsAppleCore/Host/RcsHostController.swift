@@ -164,7 +164,8 @@ public final class RcsHostController: ObservableObject {
         fps: Int,
         bitrateKbps: Int,
         captureAudio: Bool,
-        relayAddr: String? = nil
+        relayAddr: String? = nil,
+        relayToken: String = ""
     ) {
         guard !isRunning else { return }
         errorMessage = nil
@@ -253,6 +254,7 @@ public final class RcsHostController: ObservableObject {
                     fps: UInt32(fps),
                     videoCodec: .h264AnnexB,
                     relayAddr: effectiveRelay,
+                    relayToken: relayToken,
                     deviceId: currentDeviceId,
                     callback: bridge
                 )

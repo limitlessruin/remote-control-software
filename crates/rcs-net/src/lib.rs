@@ -1,3 +1,4 @@
+mod auth;
 pub mod bandwidth;
 pub mod feedback;
 pub mod files;
@@ -20,6 +21,6 @@ pub use fragment::{
 };
 pub use relay_client::{detect_lan_addrs, list_online_peers, HostRelayRegistration};
 pub use session::{
-    now_micros, ClientEvent, ClientSession, ClientStats, ConnectionRoute, HostEvent,
+    now_micros, ClientEvent, ClientSession, ClientStats, ConnectStage, ConnectionRoute, HostEvent,
     HostMediaSender, HostServer, HostServerConfig, ToolTarget,
 };
