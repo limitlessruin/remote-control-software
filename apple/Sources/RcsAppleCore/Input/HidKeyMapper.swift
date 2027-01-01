@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import RcsFFI
 
@@ -13,6 +14,17 @@ public enum HidKeyMapper {
     public static let hidRightShift: UInt16 = 0xE5
     public static let hidRightAlt: UInt16 = 0xE6
     public static let hidRightGUI: UInt16 = 0xE7
+
+    #if os(macOS)
+    /// What a Mac keyboard adds to the event of a function or arrow key.
+    public static func functionFlags(hid: UInt16) -> CGEventFlags {
+        switch hid {
+        case 0x3A...0x45: .maskSecondaryFn
+        case 0x4F...0x52: [.maskSecondaryFn, .maskNumericPad]
+        default: []
+        }
+    }
+    #endif
 
     /// macOS virtual keycode (Carbon kVK_*) -> USB HID Usage Page 0x07.
     private static let macToHidTable: [UInt16: UInt16] = [

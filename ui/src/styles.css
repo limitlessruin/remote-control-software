@@ -1592,6 +1592,8 @@ p {
 .rows .device-card-name { margin:0; }
 .rows .device-card-connect { top:50%; transform:translateY(-50%); }
 .quality-heading { justify-content:space-between; font-weight:600; margin-bottom:9px; }
+.quality-picker .heights { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.heights .mode-btn { height:42px; justify-content:center; }
 .quality-heading span { font-size:12px; font-weight:400; color:var(--ink-3); }
 .mode-btn[aria-pressed=true] { background:#edf2ff; border-color:var(--blue); color:var(--blue-deep); }
 @media(max-width:530px) {

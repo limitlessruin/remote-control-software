@@ -1,4 +1,5 @@
 mod auth;
+mod direct_path;
 mod failure;
 mod reconnect;
 pub mod bandwidth;

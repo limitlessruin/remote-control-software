@@ -46,6 +46,7 @@ final class ReconnectTests: XCTestCase {
     // MARK: - The controller, with a real host on 127.0.0.1
 
     private final class HostEvents: RcsHostCallback {
+        func onPower(action: FfiPowerAction) {}
         func onClientConnected(peerAddr: String, clientName: String, profile: FfiStreamProfile) {}
         func onClientDisconnected(peerAddr: String) {}
         func onInput(event: FfiInputEvent) {}

@@ -4,6 +4,9 @@ import RcsAppleCore
 import RcsFFI
 import SwiftUI
 import WebKit
+#if os(macOS)
+import ServiceManagement
+#endif
 
 #if os(macOS)
 import AppKit
@@ -43,7 +46,7 @@ private struct BridgeConfig: Encodable {
     let hostFps: Int
     let hostBitrateKbps: Int
     let hostAudio: Bool
-    let autoStartHost: Bool
+    let launchAtLogin: Bool?
 }
 
 private struct BridgePeer: Encodable {
@@ -109,6 +112,7 @@ private struct IncomingPayload: Decodable {
     let token: String?
     let relayToken: String?
     let profile: String?
+    let maxHeight: UInt32?
     let forceRelay: Bool?
     let name: String?
 
@@ -122,16 +126,17 @@ private struct IncomingPayload: Decodable {
     let hostFps: Int?
     let hostBitrateKbps: Int?
     let hostAudio: Bool?
-    let autoStartHost: Bool?
+    let launchAtLogin: Bool?
 
     // addSavedDevice / removeSavedDevice
     let id: String?
     let platform: String?
     let address: String?
 
-    // copyText
+    // copyText / pickUpload
     let text: String?
     let notice: String?
+    let kind: String?
 }
 
 // MARK: - Weak Script Message Proxy (prevents WKUserContentController retain cycle)
@@ -162,6 +167,19 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private var refreshTimer: Timer?
     private let encoder = JSONEncoder()
     private let tools = DeviceTools()
+    #if os(iOS)
+    private let fileStaging = UploadStagingStore()
+    private lazy var iosFiles = IOSFileTransferBridge(staging: fileStaging)
+    private var isToolSessionOpen = false
+    private var toolSessionGeneration = 0
+    private var pendingBackgroundInterrupt = false
+    #endif
+    #if os(macOS)
+    // Asking the system each time the state is sent would be slow.
+    private var launchAtLogin: Bool? = SMAppService.mainApp.status == .enabled
+    #else
+    private let launchAtLogin: Bool? = nil
+    #endif
 
     #if os(macOS)
     init(client: RcsClientController, store: RcsAppStore, host: RcsHostController) {
@@ -182,6 +200,9 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
 
     deinit {
         refreshTimer?.invalidate()
+        #if os(iOS)
+        fileStaging.cleanupAllActive()
+        #endif
     }
 
     private func setupObservers() {
@@ -218,7 +239,20 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 self?.host.refreshPermissions()
+                self?.launchAtLogin = SMAppService.mainApp.status == .enabled
                 self?.pushStateToWeb()
+            }
+            .store(in: &cancellables)
+        #elseif os(iOS)
+        fileStaging.cleanupStaleFiles()
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                self?.handleEnterBackground()
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.handleBecomeActive()
             }
             .store(in: &cancellables)
         #endif
@@ -286,10 +320,76 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
 
         case "tools":
             guard let raw = p?.text else { return }
+            #if os(iOS)
+            let rewritten = fileStaging.rewriteOutgoingCommand(raw)
+            if rewritten.op == "open" {
+                isToolSessionOpen = true
+                toolSessionGeneration &+= 1
+                pendingBackgroundInterrupt = false
+            } else if rewritten.op == "close" {
+                isToolSessionOpen = false
+                toolSessionGeneration &+= 1
+                pendingBackgroundInterrupt = false
+            }
+            if let failedId = rewritten.failedTransferId, let failedError = rewritten.failedError {
+                let synthetic: [[String: Any]] = [
+                    ["type": "end", "id": failedId, "data": NSNull(), "error": failedError]
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: synthetic),
+                   let json = String(data: data, encoding: .utf8)
+                {
+                    webView?.evaluateJavaScript("window.__rcsTools?.(\(json))")
+                }
+                return
+            }
+            let reply = tools.dispatch(raw: rewritten.rewritten)
+            if !reply.isEmpty {
+                fileStaging.observeToolEvents(reply)
+                webView?.evaluateJavaScript("window.__rcsTools?.(\(reply))")
+            }
+            #else
             let reply = tools.dispatch(raw: raw)
             if !reply.isEmpty {
                 webView?.evaluateJavaScript("window.__rcsTools?.(\(reply))")
             }
+            #endif
+
+        case "pickUpload":
+            #if os(iOS)
+            let kind = p?.kind ?? "files"
+            let gen = toolSessionGeneration
+            let completion: ([StagedUpload], [String]) -> Void = { [weak self] items, errors in
+                guard let self else { return }
+                if !self.isToolSessionOpen || gen != self.toolSessionGeneration {
+                    self.fileStaging.discardStaged(items.map(\.stagingId))
+                    return
+                }
+                self.pushMobileFilesEvent(MobileFilesPickedEvent(items: items, errors: errors))
+            }
+            if kind == "photos" {
+                iosFiles.pickPhotos(from: webView, completion: completion)
+            } else {
+                iosFiles.pickFiles(from: webView, completion: completion)
+            }
+            #endif
+
+        case "shareDownloadedFile":
+            #if os(iOS)
+            guard let name = p?.name, let url = fileStaging.downloadedFileURL(name: name) else {
+                pushToast("找不到已下载的文件")
+                return
+            }
+            if !iosFiles.shareFile(url: url, from: webView) {
+                pushToast("文件已保存到「文件」App 的 RCS 文件夹")
+            }
+            #endif
+
+        case "discardUpload":
+            #if os(iOS)
+            if let id = p?.id {
+                fileStaging.discardStaged([id])
+            }
+            #endif
 
         case "getState":
             pushStateToWeb()
@@ -326,6 +426,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                 (!target.isEmpty && $0.deviceId == target) || (!address.isEmpty && $0.address == address)
             }?.platform
             client.swapCommandAndControl = store.swapCmdCtrl && platform?.lowercased() != "macos"
+            client.hostIsMac = platform?.lowercased() == "macos"
             client.setAudioMuted(!store.clientAudio)
 
             if let devId = trimmedDevId, !devId.isEmpty {
@@ -339,6 +440,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                         token: devToken,
                         clientName: store.resolvedClientName,
                         profile: profile,
+                        maxHeight: p?.maxHeight ?? 0,
                         forceRelay: useForceRelay,
                         wallpaperKey: p?.wallpaperKey
                     )
@@ -352,6 +454,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                     token: devToken,
                     clientName: store.resolvedClientName,
                     profile: profile,
+                    maxHeight: p?.maxHeight ?? 0,
                     wallpaperKey: p?.wallpaperKey
                 )
             } else {
@@ -388,7 +491,9 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
             if let v = p.hostFps { store.hostFps = v }
             if let v = p.hostBitrateKbps { store.hostBitrateKbps = v }
             if let v = p.hostAudio { store.hostAudio = v }
-            if let v = p.autoStartHost { store.autoStartHost = v }
+            #if os(macOS)
+            if let v = p.launchAtLogin { setLaunchAtLogin(v) }
+            #endif
             #if os(iOS)
             if p.relayAddr != nil || p.relayToken != nil {
                 client.forgetPeers()
@@ -486,10 +591,27 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     }
 
     #if os(macOS)
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled { try service.register() } else { try service.unregister() }
+        } catch {
+            store.logInfo("修改登录启动失败: \(error.localizedDescription)")
+        }
+        launchAtLogin = service.status == .enabled
+        if enabled, service.status == .requiresApproval {
+            pushToast("请到系统设置 → 通用 → 登录项，允许 RCS")
+        } else if launchAtLogin != enabled {
+            pushToast("没能修改开机启动")
+        }
+    }
+
     private func prepareHost() {
         guard !host.isRunning else { return }
         host.refreshPermissions()
         guard host.hasScreenRecordingPermission && host.hasAccessibilityPermission else {
+            // After a start at login the window is hidden, and the guide with it.
+            MainWindow.show()
             store.permissionGuide = HostPermissionRequest(start: { [weak self] in
                 self?.startHost()
             })
@@ -508,6 +630,8 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         let relay = store.relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         let bind = "0.0.0.0:\(store.hostPort)"
         store.logInfo("开启本机被控: \(bind) | 设备号: \(host.deviceId)")
+        // The switch comes back the way it was left.
+        store.autoStartHost = true
         host.startHost(
             bindAddr: bind,
             token: store.token,
@@ -525,6 +649,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
     private func toggleHost() {
         if host.isRunning {
             host.stopHost()
+            store.autoStartHost = false
             store.logInfo("已停止本机被控")
             pushToast("已停止本机被控")
             refreshAfterHostChange()
@@ -596,7 +721,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                     connecting: false,
                     connected: true,
                     hostName: info.hostName,
-                    routeLabel: info.route.displayName,
+                    routeLabel: (client.activeRoute ?? info.route).displayName,
                     lastError: nil
                 )
             case let .failed(failure):
@@ -635,7 +760,7 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
                 hostFps: store.hostFps,
                 hostBitrateKbps: store.hostBitrateKbps,
                 hostAudio: store.hostAudio,
-                autoStartHost: store.autoStartHost
+                launchAtLogin: launchAtLogin
             ),
             onlinePeers: client.onlinePeers.map {
                 BridgePeer(deviceId: $0.deviceId, name: $0.name, platform: $0.platform, lanAddrs: $0.lanAddrs)
@@ -676,6 +801,47 @@ final class RcsWebUICoordinator: NSObject, WKScriptMessageHandler, WKNavigationD
         else { return }
         webView.evaluateJavaScript("window.__rcsOnToast && window.__rcsOnToast(\(quoted));")
     }
+
+    #if os(iOS)
+    private struct MobileFilesPickedEvent: Encodable {
+        let type = "picked"
+        let items: [StagedUpload]
+        let errors: [String]
+    }
+
+    private struct MobileFilesInterruptedEvent: Encodable {
+        let type = "interrupted"
+        let reason: String
+    }
+
+    private func pushMobileFilesEvent<T: Encodable>(_ event: T) {
+        guard isPageLoaded, let webView,
+              let data = try? encoder.encode(event),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        webView.evaluateJavaScript("window.__rcsMobileFiles?.(\(json))")
+    }
+
+    private func handleEnterBackground() {
+        guard isToolSessionOpen else { return }
+        let interrupted = fileStaging.interruptActiveTransfers()
+        if !interrupted.isEmpty {
+            // Closing the workspace aborts QUIC streams and cleans up partial files on both ends.
+            _ = tools.dispatch(raw: #"{"op":"close"}"#)
+            isToolSessionOpen = false
+            toolSessionGeneration &+= 1
+            pendingBackgroundInterrupt = true
+            pushMobileFilesEvent(MobileFilesInterruptedEvent(reason: "离开应用后传输已中断，请重新连接后再传"))
+        }
+    }
+
+    private func handleBecomeActive() {
+        if pendingBackgroundInterrupt {
+            pendingBackgroundInterrupt = false
+            pushMobileFilesEvent(MobileFilesInterruptedEvent(reason: "离开应用后传输已中断，请重新连接后再传"))
+        }
+    }
+    #endif
 
     #if os(macOS)
     private func isSelfTarget(deviceId: String?, directAddr: String?) -> Bool {

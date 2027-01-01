@@ -1,3 +1,8 @@
+use crate::direct_path::{
+    decode_direct_ack, decode_direct_data, decode_direct_probe, encode_direct_data,
+    encode_direct_data_into, DirectPath, ProbeReply, TokenBucket,
+};
+use crate::session::ConnectionRoute;
 use anyhow::{anyhow, Result};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -13,7 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{ready, Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -27,7 +32,7 @@ pub fn virtual_addr_for_session(session_id: u64) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 255, b2, b3)), port)
 }
 
-fn is_virtual_relay_addr(addr: SocketAddr) -> bool {
+pub(crate) fn is_virtual_relay_addr(addr: SocketAddr) -> bool {
     match addr.ip() {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
@@ -37,13 +42,14 @@ fn is_virtual_relay_addr(addr: SocketAddr) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 struct RelayRoute {
     session_id: u64,
     local_role: u8,
     relay_udp_addr: SocketAddr,
     /// Where the relay says the client is. Only from the connection to the configured relay.
     client_ip: Option<IpAddr>,
+    direct: Option<Arc<DirectPath>>,
 }
 
 /// More than a host has sessions. The relay can announce new ones without end.
@@ -65,7 +71,14 @@ struct Routes {
 
 impl Routes {
     fn get(&self, vaddr: &SocketAddr) -> Option<RelayRoute> {
-        self.registered.get(vaddr).or_else(|| self.discovered.get(vaddr)).map(|(route, _)| *route)
+        self.registered
+            .get(vaddr)
+            .or_else(|| self.discovered.get(vaddr))
+            .map(|(route, _)| route.clone())
+    }
+
+    fn get_registered(&self, vaddr: &SocketAddr) -> Option<RelayRoute> {
+        self.registered.get(vaddr).map(|(route, _)| route.clone())
     }
 
     fn register(&mut self, vaddr: SocketAddr, route: RelayRoute) {
@@ -121,6 +134,7 @@ pub struct RcsUdpSocket {
     routes: RwLock<Routes>,
     probe_waiters: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
     next_nonce: AtomicU64,
+    answer_limiter: Mutex<TokenBucket>,
 }
 
 impl fmt::Debug for RcsUdpSocket {
@@ -157,7 +171,19 @@ impl RcsUdpSocket {
             routes: RwLock::default(),
             probe_waiters: Mutex::new(HashMap::new()),
             next_nonce: AtomicU64::new(1),
+            answer_limiter: Mutex::new(TokenBucket::new(32.0, 64.0, Instant::now())),
         }))
+    }
+
+    fn send_raw_try(&self, dst: SocketAddr, pkt: &[u8]) -> io::Result<()> {
+        self.socket_for(dst)?.try_send_to(pkt, dst)?;
+        Ok(())
+    }
+
+    fn allow_global_answer(&self) -> bool {
+        self.answer_limiter
+            .lock()
+            .is_ok_and(|mut lim| lim.allow(Instant::now()))
     }
 
     pub fn has_v6(&self) -> bool {
@@ -199,22 +225,50 @@ impl RcsUdpSocket {
         session_id: u64,
         relay_udp_addr: SocketAddr,
     ) -> SocketAddr {
-        self.register_client_route(session_id, relay_udp_addr, None)
+        self.register_client_route_with_candidates(session_id, relay_udp_addr, None, &[])
+    }
+
+    /// Registers a relayed session along with direct candidates for background probing.
+    pub(crate) fn register_relay_route_with_candidates(
+        &self,
+        session_id: u64,
+        relay_udp_addr: SocketAddr,
+        candidates: &[(SocketAddr, ConnectionRoute)],
+    ) -> SocketAddr {
+        self.register_client_route_with_candidates(session_id, relay_udp_addr, None, candidates)
     }
 
     /// For a host that the relay told about a client.
+    #[cfg(test)]
     pub(crate) fn register_client_route(
         &self,
         session_id: u64,
         relay_udp_addr: SocketAddr,
         client_ip: Option<IpAddr>,
     ) -> SocketAddr {
+        self.register_client_route_with_candidates(session_id, relay_udp_addr, client_ip, &[])
+    }
+
+    pub(crate) fn register_client_route_with_candidates(
+        &self,
+        session_id: u64,
+        relay_udp_addr: SocketAddr,
+        client_ip: Option<IpAddr>,
+        candidates: &[(SocketAddr, ConnectionRoute)],
+    ) -> SocketAddr {
         let vaddr = virtual_addr_for_session(session_id);
+        let direct = Arc::new(DirectPath::new(
+            session_id,
+            self.local_role,
+            self.has_v6(),
+            candidates,
+        ));
         let route = RelayRoute {
             session_id,
             local_role: self.local_role,
             relay_udp_addr,
             client_ip,
+            direct: Some(direct),
         };
         if let Ok(mut map) = self.routes.write() {
             map.register(vaddr, route);
@@ -222,6 +276,60 @@ impl RcsUdpSocket {
         let reg = encode_relay_reg(session_id, self.local_role);
         let _ = self.inner.try_send_to(&reg, relay_udp_addr);
         vaddr
+    }
+
+    /// Starts background direct-path probing and failover for an established relayed connection.
+    /// Does nothing for direct (non-virtual) connections or unregistered sessions.
+    pub(crate) fn start_direct_upgrade(
+        self: &Arc<Self>,
+        peer_addr: SocketAddr,
+        conn: quinn::Connection,
+    ) {
+        let vaddr = canonical(peer_addr);
+        if !is_virtual_relay_addr(vaddr) {
+            return;
+        }
+        let Some(route) = self.routes.read().ok().and_then(|m| m.get_registered(&vaddr)) else {
+            return;
+        };
+        let Some(direct) = route.direct else {
+            return;
+        };
+        direct.enable();
+        let sock = self.clone();
+        let relay_udp_addr = route.relay_udp_addr;
+        tokio::spawn(async move {
+            let closed = conn.closed();
+            tokio::pin!(closed);
+            loop {
+                let actions = direct.tick();
+                for (dst, pkt) in actions.probes {
+                    let _ = sock.send_raw_try(dst, &pkt);
+                }
+                if actions.send_relay_reg {
+                    let reg = encode_relay_reg(direct.session_id(), sock.local_role);
+                    let _ = sock.inner.try_send_to(&reg, relay_udp_addr);
+                }
+                tokio::select! {
+                    _ = &mut closed => break,
+                    _ = direct.wake.notified() => {}
+                    _ = tokio::time::sleep_until(actions.next_wake.into()) => {}
+                }
+            }
+            direct.disable();
+        });
+    }
+
+    /// Live transport route currently used for a registered virtual address.
+    pub(crate) fn active_route(&self, vaddr: SocketAddr) -> Option<ConnectionRoute> {
+        let vaddr = canonical(vaddr);
+        let direct = self
+            .routes
+            .read()
+            .ok()
+            .and_then(|m| m.get_registered(&vaddr))
+            .and_then(|r| r.direct)?;
+        Some(direct.active_route())
     }
 
     /// Sends UDP NAT hole-punching packets from the exact QUIC socket toward candidate peer addresses.
@@ -314,6 +422,27 @@ impl AsyncUdpSocket for RcsUdpSocket {
                 .ok()
                 .and_then(|m| m.get(&dst));
             if let Some(r) = route {
+                if let Some((direct_addr, _)) = r.direct.as_ref().and_then(|d| d.tx_target()) {
+                    let mut stack = [0u8; 2048];
+                    let res = if let Some(pkt) = encode_direct_data_into(
+                        r.session_id,
+                        r.local_role,
+                        transmit.contents,
+                        &mut stack,
+                    ) {
+                        self.send_raw_try(direct_addr, pkt)
+                    } else {
+                        let pkt = encode_direct_data(r.session_id, r.local_role, transmit.contents);
+                        self.send_raw_try(direct_addr, &pkt)
+                    };
+                    match res {
+                        Ok(()) => return Ok(()),
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Err(err),
+                        Err(_) => {
+                            // Direct path interface failed (e.g. ENETUNREACH); fall back to relay.
+                        }
+                    }
+                }
                 let wrapped = encode_relay_data(r.session_id, r.local_role, transmit.contents);
                 self.inner.try_send_to(&wrapped, r.relay_udp_addr)?;
                 return Ok(());
@@ -365,6 +494,67 @@ impl AsyncUdpSocket for RcsUdpSocket {
                             }
                             continue;
                         }
+                        if let Some((session_id, sender_role, payload)) = decode_direct_data(pkt) {
+                            let vaddr = virtual_addr_for_session(session_id);
+                            let direct = self
+                                .routes
+                                .read()
+                                .ok()
+                                .and_then(|routes| routes.get_registered(&vaddr))
+                                .and_then(|route| route.direct);
+                            if direct.is_some_and(|d| d.accept_direct_data(canonical(src), sender_role)) {
+                                let copy_len = payload.len().min(bufs[0].len());
+                                bufs[0][..copy_len].copy_from_slice(&payload[..copy_len]);
+                                meta[0] = RecvMeta {
+                                    addr: self.for_quinn(vaddr),
+                                    len: copy_len,
+                                    stride: copy_len,
+                                    ecn: None,
+                                    dst_ip: None,
+                                };
+                                return Poll::Ready(Ok(1));
+                            }
+                            continue;
+                        }
+                        if let Some((session_id, sender_role, flags, nonce)) = decode_direct_probe(pkt) {
+                            let vaddr = virtual_addr_for_session(session_id);
+                            let direct = self
+                                .routes
+                                .read()
+                                .ok()
+                                .and_then(|routes| routes.get_registered(&vaddr))
+                                .and_then(|route| route.direct);
+                            if let Some(direct) = direct {
+                                let src = canonical(src);
+                                if let ProbeReply::Respond { ack, reverse_probe, wake } =
+                                    direct.handle_probe(src, sender_role, flags, nonce, || {
+                                        self.allow_global_answer()
+                                    })
+                                {
+                                    let _ = self.send_raw_try(src, &ack);
+                                    if let Some(rev) = reverse_probe {
+                                        let _ = self.send_raw_try(src, &rev);
+                                    }
+                                    if wake {
+                                        direct.wake.notify_one();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some((session_id, sender_role, flags, nonce)) = decode_direct_ack(pkt) {
+                            let vaddr = virtual_addr_for_session(session_id);
+                            let direct = self
+                                .routes
+                                .read()
+                                .ok()
+                                .and_then(|routes| routes.get_registered(&vaddr))
+                                .and_then(|route| route.direct);
+                            if let Some(direct) = direct {
+                                direct.handle_ack(canonical(src), sender_role, flags, nonce);
+                            }
+                            continue;
+                        }
                         if let Some((session_id, _sender_role, payload)) = decode_relay_data(pkt) {
                             let vaddr = virtual_addr_for_session(session_id);
                             let route = RelayRoute {
@@ -372,6 +562,7 @@ impl AsyncUdpSocket for RcsUdpSocket {
                                 local_role: self.local_role,
                                 relay_udp_addr: src,
                                 client_ip: None,
+                                direct: None,
                             };
                             if !self.routes.write().is_ok_and(|mut routes| routes.receive(vaddr, route)) {
                                 continue;
@@ -456,7 +647,7 @@ mod tests {
 
     fn route(session_id: u64, from: &str) -> (SocketAddr, RelayRoute) {
         let relay_udp_addr = from.parse().unwrap();
-        (virtual_addr_for_session(session_id), RelayRoute { session_id, local_role: RELAY_ROLE_HOST, relay_udp_addr, client_ip: None })
+        (virtual_addr_for_session(session_id), RelayRoute { session_id, local_role: RELAY_ROLE_HOST, relay_udp_addr, client_ip: None, direct: None })
     }
 
     #[test]
@@ -472,7 +663,7 @@ mod tests {
             let (vaddr, forged) = route(id, "6.6.6.6:6");
             routes.receive(vaddr, forged);
             if id % 100 == 0 {
-                routes.receive(active, relay);
+                routes.receive(active, relay.clone());
             }
             assert!(routes.discovered.len() <= MAX_DISCOVERED_ROUTES);
         }
@@ -481,7 +672,7 @@ mod tests {
         // A forged packet for a registered session does not redirect it.
         let (vaddr, forged) = route(2_000, "6.6.6.6:6");
         assert!(!routes.receive(vaddr, forged));
-        assert!(routes.receive(vaddr, relay));
+        assert!(routes.receive(vaddr, relay.clone()));
         assert_eq!(routes.get(&vaddr).unwrap().relay_udp_addr, "10.0.0.1:29601".parse().unwrap());
     }
 
@@ -490,15 +681,19 @@ mod tests {
         let mut routes = Routes::default();
         let (active, relay) = route(2_000, "10.0.0.1:29601");
         routes.receive(active, route(2_000, "6.6.6.6:6").1);
-        routes.register(active, relay);
+        routes.register(active, relay.clone());
         assert!(routes.discovered.is_empty());
         for id in 100_000..120_000 {
             let (vaddr, relay) = route(id, "10.0.0.1:29601");
             routes.register(vaddr, relay);
-            routes.receive(active, relay);
+            routes.receive(active, relay_clone(&routes, active));
         }
         assert_eq!(routes.registered.len(), MAX_REGISTERED_ROUTES);
         assert_eq!(routes.get(&active).unwrap().relay_udp_addr, relay.relay_udp_addr);
+    }
+
+    fn relay_clone(routes: &Routes, vaddr: SocketAddr) -> RelayRoute {
+        routes.get(&vaddr).unwrap()
     }
 
     #[tokio::test]
@@ -512,8 +707,9 @@ mod tests {
         assert_eq!(socket.source_ip(old_relay), relay.ip());
         // Somebody who imitates the relay counts as himself.
         let (vaddr, forged) = route(4_000, "6.6.6.6:6");
+        let forged_ip = forged.relay_udp_addr.ip();
         socket.routes.write().unwrap().receive(vaddr, forged);
-        assert_eq!(socket.source_ip(vaddr), forged.relay_udp_addr.ip());
+        assert_eq!(socket.source_ip(vaddr), forged_ip);
     }
 
     #[tokio::test]

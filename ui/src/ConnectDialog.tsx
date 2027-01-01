@@ -81,7 +81,7 @@ export function ConnectDialog({
           <dt>线路</dt>
           <dd>{attempt.route}</dd>
           <dt>画质</dt>
-          <dd>{PROFILE_NAMES[attempt.payload.profile]}</dd>
+          <dd>{PROFILE_NAMES[attempt.payload.profile]}{attempt.payload.maxHeight ? ` · 最高 ${attempt.payload.maxHeight}p` : ""}</dd>
           {!error && (
             <>
               <dt>已等待</dt>

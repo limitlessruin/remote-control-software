@@ -11,13 +11,16 @@ import {
   X,
 } from "lucide-react";
 import { nextId, send, useToolEvents, type Listing } from "./toolBridge";
+import {
+  canCancel,
+  childPath,
+  formatSize,
+  isFinished as finished,
+  isRunning as running,
+  type TransferTask as Task,
+} from "./fileTransferLogic";
 
-function formatSize(bytes: number) {
-  const i = Math.min(4, Math.floor(Math.log2(Math.max(bytes, 1)) / 10));
-  return (bytes / 1024 ** i).toFixed(i ? 1 : 0) + " " + ["B", "KB", "MB", "GB", "TB"][i];
-}
-
-function usePane(remote: boolean) {
+export function usePane(remote: boolean, enabled = true) {
   const [list, setList] = useState<Listing>({ path: "", entries: [] });
   const [draft, setDraft] = useState("");
   const [selected, select] = useState<string[]>([]);
@@ -33,9 +36,10 @@ function usePane(remote: boolean) {
     send("list", { id: request.current.id, remote, path, mkdir });
   };
   useEffect(() => {
-    const timer = setTimeout(() => load(), 0);
+    if (!enabled) return;
+    const timer = setTimeout(() => load(list.path), 0);
     return () => clearTimeout(timer);
-  }, []);
+  }, [enabled]);
   useEffect(() => {
     if (!busy && refreshAfterLoad.current) {
       refreshAfterLoad.current = false;
@@ -73,10 +77,7 @@ function Pane({ pane }: { pane: ReturnType<typeof usePane> }) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const files = list.entries.filter((item) => !item.dir);
-  const separator = list.path.includes("\\") ? "\\" : "/";
-  // Above the drives of a Windows machine, the entries are full paths themselves.
-  const child = (name: string) =>
-    /^[A-Z]:\\$/.test(name) ? name : list.path.replace(/[\\/]$/, "") + separator + name;
+  const child = (name: string) => childPath(list.path, name);
   return (
     <section className="tool-panel file-pane">
       <form
@@ -222,21 +223,6 @@ function Pane({ pane }: { pane: ReturnType<typeof usePane> }) {
   );
 }
 
-interface Task {
-  id: number;
-  name: string;
-  size: number;
-  local: string;
-  remote: string;
-  upload: boolean;
-  state: "等待中" | "传输中" | "已暂停" | "取消中" | "已取消" | "已完成" | "失败";
-  bytes: number;
-  error?: string;
-}
-
-const finished = (t: Task) => ["已完成", "已取消", "失败"].includes(t.state);
-const running = (t: Task) => !finished(t) && t.state !== "取消中" && t.state !== "已暂停";
-
 export function FileTransfer({
   hidden,
   localName,
@@ -294,7 +280,6 @@ export function FileTransfer({
     send(action === "cancel" ? "stop" : "pause", { id: t.id, paused });
   }
   const ready = local.list.path && remote.list.path && !local.busy && !remote.busy;
-  const canCancel = (t: Task) => !finished(t) && t.state !== "取消中";
   const paused = (t: Task) => t.state === "已暂停";
   return (
     <section className="tool-page transfer-page" hidden={hidden}>

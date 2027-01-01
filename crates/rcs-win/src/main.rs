@@ -16,6 +16,8 @@ mod host;
 mod log_store;
 #[cfg(any(windows, test))]
 mod resample;
+#[cfg(any(windows, test))]
+mod screen_shape;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
@@ -70,6 +72,9 @@ fn main() -> anyhow::Result<()> {
         profile: String,
         #[arg(long)]
         no_audio: bool,
+        /// Start with only the tray icon, without opening the main window
+        #[arg(long)]
+        background: bool,
     }
 
     tracing_subscriber::fmt()
@@ -128,6 +133,7 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| saved.relay_addr.clone());
         return client::run_blocking_session(
             client::ClientConnectParams {
+                max_height: 0,
                 wallpaper_key: None,
                 target: client::ClientTarget::RelayDevice {
                     relay_addr,
@@ -147,6 +153,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(target) = args.connect {
         return client::run_blocking_session(
             client::ClientConnectParams {
+                max_height: 0,
                 wallpaper_key: None,
                 target: client::ClientTarget::Direct(target),
                 token: args.token,
@@ -158,5 +165,9 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    ui::RcsApp::run(logs)
+    // A hidden window is easy to forget; starting RCS again shows it instead of a second copy.
+    if ui::already_running(!args.background) {
+        return Ok(());
+    }
+    ui::RcsApp::run(logs, args.background)
 }

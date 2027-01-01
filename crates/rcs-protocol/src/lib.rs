@@ -23,6 +23,13 @@ pub const FEATURE_MEDIA_FEEDBACK: u32 = 1;
 /// The client can decode Opus. Other clients get PCM.
 pub const FEATURE_OPUS_AUDIO: u32 = 2;
 pub const FEATURE_DISPLAY_SWITCH: u32 = 4;
+/// The host understands [`ControlMessage::SetMaxHeight`].
+pub const FEATURE_SCALING: u32 = 8;
+/// The client understands [`ControlMessage::Display`]. A host that sends it accepts
+/// [`ControlMessage::SetResolution`].
+pub const FEATURE_RESOLUTION: u32 = 16;
+/// The host understands [`ControlMessage::Power`].
+pub const FEATURE_POWER: u32 = 32;
 const FEATURE_MAGIC: [u8; 4] = *b"RCSF";
 
 /// First byte 0x01 guarantees zero collision with QUIC v1/v2 packets (whose first byte has bit 6 or bit 7 set).
@@ -330,6 +337,33 @@ pub enum InputEvent {
     NextDisplay,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerAction {
+    Sleep,
+    Restart,
+}
+
+/// What size the host's desktop should have while the client is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    Original,
+    /// The shape of the client's screen, given by its width and height.
+    Shape(u32, u32),
+    /// One of [`DisplayInfo::sizes`].
+    Listed(u32, u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub current: (u32, u32),
+    /// The size the desktop goes back to.
+    pub original: (u32, u32),
+    /// The sizes the monitor offers, largest first.
+    pub sizes: Vec<(u32, u32)>,
+    /// Why the last request was not met, or not exactly.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello(Hello),
@@ -357,6 +391,24 @@ pub enum ControlMessage {
     /// Turns the connection into a tool channel. Each further stream carries one request.
     OpenTools { protocol_version: u32, token: String },
     ToolsReady(Result<(), String>),
+    /// The host shrinks the picture to this height before encoding it. 0 keeps the original size.
+    /// Only for hosts with [`FEATURE_SCALING`]; others end the connection.
+    SetMaxHeight(u32),
+    /// Only for hosts that have sent `Display`.
+    SetResolution(Resolution),
+    /// Only for clients with [`FEATURE_RESOLUTION`]. Sent at the start and after every change.
+    Display(DisplayInfo),
+    /// Only for hosts with [`FEATURE_POWER`].
+    Power(PowerAction),
+}
+
+/// The size of the encoded picture: no higher than `max_height`, in the same shape, and even.
+pub fn scaled_size(width: u32, height: u32, max_height: u32) -> (u32, u32) {
+    if max_height == 0 || max_height >= height {
+        return (width & !1, height & !1);
+    }
+    let scaled = (u64::from(width) * u64::from(max_height) + u64::from(height) / 2) / u64::from(height);
+    (((scaled as u32 + 1) & !1).max(2), (max_height & !1).max(2))
 }
 
 impl ControlMessage {
@@ -621,6 +673,15 @@ pub fn hid_to_win_vk(hid: u16) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaling_keeps_the_shape_and_never_enlarges() {
+        assert_eq!(scaled_size(2560, 1440, 0), (2560, 1440));
+        assert_eq!(scaled_size(2560, 1440, 1080), (1920, 1080));
+        assert_eq!(scaled_size(2560, 1440, 720), (1280, 720));
+        assert_eq!(scaled_size(1920, 1080, 1440), (1920, 1080));
+        assert_eq!(scaled_size(1710, 1107, 720), (1112, 720));
+    }
 
     #[test]
     fn roundtrip_media_header() {

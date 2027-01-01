@@ -41,7 +41,6 @@ export const DEFAULT_STATE: RcsAppState = {
     hostFps: 60,
     hostBitrateKbps: 12000,
     hostAudio: true,
-    autoStartHost: false,
   },
   onlinePeers: [],
   savedDevices: [],

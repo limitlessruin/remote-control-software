@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode, type TouchEvent } from "react";
 import {
-  ChevronLeft, ChevronRight, Copy, Laptop, Link2, Monitor, MonitorSmartphone, Pencil, Plus,
+  ChevronLeft, ChevronRight, Copy, FolderSync, Laptop, Link2, Monitor, MonitorSmartphone, Pencil, Plus,
   RefreshCw, Search, Settings, Star, Trash2, X,
 } from "lucide-react";
 import { sendNativeAction } from "./bridge";
 import type { RcsAppState, RcsConfig, StreamProfile, UnifiedDevice } from "./types";
 import type { Attempt, ConnectPayload } from "./ConnectDialog";
-import { matchesDevice, ProfilePicker } from "./DeviceOptions";
+import { matchesDevice, ProfilePicker, ResolutionPicker } from "./DeviceOptions";
 import { explain } from "./explain";
 import { ConnectSheet } from "./MobileConnect";
 import { DeviceForm, type FormStart } from "./MobileDeviceForm";
+import { MobileFileTransfer } from "./MobileFileTransfer";
 import { MobileSettings } from "./MobileSettings";
 import "./mobile.css";
 
@@ -22,6 +23,7 @@ interface Props {
   startConnect: (payload: ConnectPayload) => void;
   cancelConnect: () => void;
   chooseProfile: (device: UnifiedDevice, profile: StreamProfile) => void;
+  chooseHeight: (device: UnifiedDevice, height: number) => void;
   updateConfig: (patch: Partial<RcsConfig>) => void;
   copy: (text: string) => void;
   logs: () => ReactNode;
@@ -86,6 +88,7 @@ export function MobileHome(props: Props) {
   const [filter, setFilter] = useState<"all" | "online" | "saved">("all");
   const [form, setForm] = useState<FormStart | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [fileDevice, setFileDevice] = useState<UnifiedDevice | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
 
   const recent = state.recentKeys ?? [];
@@ -231,6 +234,7 @@ export function MobileHome(props: Props) {
         <div><h1>{dev.name}</h1>{badge(dev)}</div>
       </div>
       <button className="m-primary" onClick={() => props.connect(dev)}>开始远控</button>
+      <button className="m-secondary" onClick={() => setFileDevice(dev)}><FolderSync />传文件</button>
       {status !== "online" && <p className="m-note">
         {status === "offline" ? "这台设备没有连上中继，可能关机或没有开启被控。仍可尝试连接。"
           : status === "checking" ? "正在向中继查询这台设备。"
@@ -239,6 +243,7 @@ export function MobileHome(props: Props) {
       {dev.deviceId && dev.directAddr && <button className="m-secondary"
         onClick={() => props.connect({ ...dev, deviceId: null })}><Link2 />改用 IP 直连</button>}
       <div className="m-quality"><ProfilePicker device={dev} select={props.chooseProfile} busy={false} /></div>
+      <div className="m-quality"><ResolutionPicker device={dev} select={props.chooseHeight} busy={false} /></div>
       <h3>设备信息</h3>
       <dl className="m-list m-facts">
         {systemName(dev) && fact("系统", systemName(dev))}
@@ -264,9 +269,16 @@ export function MobileHome(props: Props) {
     </main>;
   }
 
-  const sub = logs || (tab === "devices" && !wide && !!current);
+  const sub = !!fileDevice || logs || (tab === "devices" && !wide && !!current);
   let body: ReactNode;
-  if (logs) body = <main className="m-page">
+  if (fileDevice) body = <MobileFileTransfer
+    device={fileDevice}
+    config={state.config}
+    wide={wide}
+    onClose={() => setFileDevice(null)}
+    onOpenSettings={() => { setFileDevice(null); setTab("settings"); }}
+  />;
+  else if (logs) body = <main className="m-page">
     <button className="m-back" onClick={() => setLogs(false)}><ChevronLeft />设置</button>{props.logs()}
   </main>;
   else if (tab === "settings") body = <main className="m-page">

@@ -2,7 +2,7 @@ use rcs_net::{
     list_online_peers as net_list_online_peers, ClientEvent, ClientSession, ConnectFailure, FailureKind, ConnectStage, ConnectionRoute,
     HostEvent, HostMediaSender, HostServer, HostServerConfig,
 };
-use rcs_protocol::{GamepadState, InputEvent, MediaCodec, MouseButton, PeerInfo, StreamProfile};
+use rcs_protocol::{GamepadState, InputEvent, MediaCodec, MouseButton, PeerInfo, PowerAction, Resolution, StreamProfile};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -284,6 +284,10 @@ pub struct FfiAudioFrame {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSessionInfo {
     pub can_switch_display: bool,
+    /// Whether `set_max_height` has an effect.
+    pub can_scale: bool,
+    /// Whether `power` may be used.
+    pub can_power: bool,
     pub host_name: String,
     pub width: u32,
     pub height: u32,
@@ -292,12 +296,50 @@ pub struct FfiSessionInfo {
     pub route: FfiConnectionRoute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl From<(u32, u32)> for FfiSize {
+    fn from((width, height): (u32, u32)) -> Self {
+        Self { width, height }
+    }
+}
+
+/// The host's desktop, whose size the client may choose.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDisplayInfo {
+    pub current: FfiSize,
+    pub original: FfiSize,
+    pub sizes: Vec<FfiSize>,
+    /// Why the last request was not met, or not exactly.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPowerAction {
+    Sleep,
+    Restart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiResolution {
+    Original,
+    /// The shape of this device's screen.
+    Shape { size: FfiSize },
+    Listed { size: FfiSize },
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiClientStats {
     pub rtt_us: u64,
     pub video_frames_received: u64,
     pub video_frames_dropped: u64,
     pub audio_frames_received: u64,
+    /// The way the session takes now. It can change while connected.
+    pub route: FfiConnectionRoute,
 }
 
 #[uniffi::export]
@@ -380,6 +422,8 @@ pub trait RcsClientCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
     fn on_audio_frame(&self, frame: FfiAudioFrame);
     fn on_clipboard_text(&self, text: String);
+    /// `set_resolution` may be used from now on. Comes again after every change.
+    fn on_display(&self, info: FfiDisplayInfo);
     fn on_disconnected(&self, reason: String);
 }
 
@@ -389,6 +433,7 @@ pub trait RcsHostCallback: Send + Sync {
     fn on_client_disconnected(&self, peer_addr: String);
     fn on_input(&self, event: FfiInputEvent);
     fn on_request_keyframe(&self);
+    fn on_power(&self, action: FfiPowerAction);
     fn on_clipboard_text(&self, text: String);
 }
 
@@ -420,6 +465,9 @@ enum ClientCmd {
     Input(InputEvent),
     RequestKeyFrame,
     Clipboard(String),
+    MaxHeight(u32),
+    Resolution(Resolution),
+    Power(PowerAction),
     UpdateConfig {
         fps: u32,
         bitrate_kbps: u32,
@@ -513,6 +561,31 @@ impl RcsClient {
             .map_err(|_| RcsError::Closed)
     }
 
+    /// Asks the host for a smaller picture. 0 is the original size.
+    pub fn set_max_height(&self, height: u32) -> Result<(), RcsError> {
+        self.cmd_tx
+            .send(ClientCmd::MaxHeight(height))
+            .map_err(|_| RcsError::Closed)
+    }
+
+    pub fn power(&self, action: FfiPowerAction) -> Result<(), RcsError> {
+        let action = match action {
+            FfiPowerAction::Sleep => PowerAction::Sleep,
+            FfiPowerAction::Restart => PowerAction::Restart,
+        };
+        self.cmd_tx.send(ClientCmd::Power(action)).map_err(|_| RcsError::Closed)
+    }
+
+    /// Changes the host's desktop until this client leaves. Only after `on_display`.
+    pub fn set_resolution(&self, wanted: FfiResolution) -> Result<(), RcsError> {
+        let wanted = match wanted {
+            FfiResolution::Original => Resolution::Original,
+            FfiResolution::Shape { size } => Resolution::Shape(size.width, size.height),
+            FfiResolution::Listed { size } => Resolution::Listed(size.width, size.height),
+        };
+        self.cmd_tx.send(ClientCmd::Resolution(wanted)).map_err(|_| RcsError::Closed)
+    }
+
     pub fn send_clipboard(&self, text: String) -> Result<(), RcsError> {
         self.cmd_tx
             .send(ClientCmd::Clipboard(text))
@@ -543,6 +616,7 @@ impl RcsClient {
                 video_frames_received: 0,
                 video_frames_dropped: 0,
                 audio_frames_received: 0,
+                route: FfiConnectionRoute::PublicRelay,
             })
     }
 
@@ -560,6 +634,8 @@ impl RcsClient {
     ) -> Arc<Self> {
         let info = FfiSessionInfo {
             can_switch_display: session.can_switch_display,
+            can_scale: session.can_scale,
+            can_power: session.can_power,
             host_name: session.ack.host_name.clone(),
             width: session.ack.width,
             height: session.ack.height,
@@ -573,6 +649,7 @@ impl RcsClient {
             video_frames_received: 0,
             video_frames_dropped: 0,
             audio_frames_received: 0,
+            route: session.route.into(),
         }));
         let stats_clone = stats.clone();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -611,6 +688,14 @@ impl RcsClient {
                             Some(ClientEvent::ClipboardText(text)) => {
                                 callback.on_clipboard_text(text);
                             }
+                            Some(ClientEvent::Display(info)) => {
+                                callback.on_display(FfiDisplayInfo {
+                                    current: info.current.into(),
+                                    original: info.original.into(),
+                                    sizes: info.sizes.into_iter().map(Into::into).collect(),
+                                    error: info.error,
+                                });
+                            }
                             Some(ClientEvent::Disconnected(reason)) => {
                                 callback.on_disconnected(reason.coded());
                                 break;
@@ -632,6 +717,15 @@ impl RcsClient {
                             Some(ClientCmd::Clipboard(text)) => {
                                 let _ = session.send_clipboard(text).await;
                             }
+                            Some(ClientCmd::MaxHeight(height)) => {
+                                let _ = session.set_max_height(height).await;
+                            }
+                            Some(ClientCmd::Power(action)) => {
+                                let _ = session.power(action).await;
+                            }
+                            Some(ClientCmd::Resolution(wanted)) => {
+                                let _ = session.set_resolution(wanted).await;
+                            }
                             Some(ClientCmd::UpdateConfig { fps, bitrate_kbps, profile }) => {
                                 let _ = session.update_config(fps, bitrate_kbps, profile).await;
                             }
@@ -648,6 +742,7 @@ impl RcsClient {
                             guard.video_frames_received = s.video_frames_received;
                             guard.video_frames_dropped = s.video_frames_dropped;
                             guard.audio_frames_received = s.audio_frames_received;
+                            guard.route = s.route.into();
                         }
                     }
                 }
@@ -812,6 +907,12 @@ impl RcsHost {
                             Some(HostEvent::ClipboardText(text)) => {
                                 callback.on_clipboard_text(text);
                             }
+                            Some(HostEvent::Power(action)) => {
+                                callback.on_power(match action {
+                                    PowerAction::Sleep => FfiPowerAction::Sleep,
+                                    PowerAction::Restart => FfiPowerAction::Restart,
+                                });
+                            }
                             Some(HostEvent::UpdateConfig { .. }) => {}
                             None => break,
                         }
@@ -859,6 +960,11 @@ impl RcsHost {
         self.rt
             .block_on(self.media_tx.video_bitrate_kbps())
             .unwrap_or(0)
+    }
+
+    /// The height to shrink the picture to now, or 0 for the original size.
+    pub fn video_max_height(&self) -> u32 {
+        self.rt.block_on(self.media_tx.video_max_height())
     }
 
     pub fn send_wallpaper(&self, peer_addr: String, jpeg: Vec<u8>) {
@@ -914,6 +1020,7 @@ mod tests {
         fn on_wallpaper(&self, _: Vec<u8>) {}
         fn on_video_frame(&self, _: FfiVideoFrame) {}
         fn on_audio_frame(&self, _: FfiAudioFrame) {}
+        fn on_display(&self, _: FfiDisplayInfo) {}
         fn on_clipboard_text(&self, _: String) {}
         fn on_disconnected(&self, _: String) {}
     }
@@ -940,6 +1047,7 @@ mod tests {
 
     struct Seen(std::sync::mpsc::Sender<String>);
     impl RcsHostCallback for Seen {
+        fn on_power(&self, _: FfiPowerAction) {}
         fn on_client_connected(&self, _: String, _: String, _: FfiStreamProfile) {
             self.0.send("connected".into()).unwrap();
         }
@@ -955,6 +1063,7 @@ mod tests {
         fn on_wallpaper(&self, _: Vec<u8>) {}
         fn on_video_frame(&self, _: FfiVideoFrame) {}
         fn on_audio_frame(&self, _: FfiAudioFrame) {}
+        fn on_display(&self, _: FfiDisplayInfo) {}
         fn on_clipboard_text(&self, _: String) {}
         fn on_disconnected(&self, reason: String) {
             self.0.send(reason).unwrap();
@@ -998,6 +1107,7 @@ mod tests {
 
     struct HoldsHost(Mutex<Option<Arc<RcsHost>>>, std::sync::mpsc::Sender<bool>);
     impl RcsHostCallback for Arc<HoldsHost> {
+        fn on_power(&self, _: FfiPowerAction) {}
         fn on_client_connected(&self, _: String, _: String, _: FfiStreamProfile) {}
         fn on_client_disconnected(&self, _: String) {}
         fn on_input(&self, _: FfiInputEvent) {}

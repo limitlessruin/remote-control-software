@@ -29,6 +29,8 @@ pub struct ClientConnectParams {
     pub target: ClientTarget,
     pub token: String,
     pub profile: StreamProfile,
+    /// The picture height asked for, or 0 for the original size.
+    pub max_height: u32,
     pub audio_enabled: bool,
 }
 
@@ -138,6 +140,10 @@ pub fn run_blocking_session(
     }
     let mut session = rt.block_on(open_session(&params, &client_name))?;
 
+    if params.max_height != 0 && session.can_scale {
+        let _ = rt.block_on(session.set_max_height(params.max_height));
+    }
+
     let preview = session.receive_wallpaper();
     let preview_status = status.clone();
     rt.spawn(async move {
@@ -184,7 +190,7 @@ pub fn run_blocking_session(
     let host_name_worker = host_name.clone();
     let mut route_worker = route_label.clone();
     let status_worker = status.clone();
-    let window_res = window::run_window_loop(&init_title, width, height, input_tx, session.can_switch_display, quick_tx, move |win_handle| {
+    let window_res = window::run_window_loop(&init_title, width, height, input_tx, session.can_switch_display, session.can_scale, session.can_power, quick_tx, move |win_handle| {
         std::thread::spawn(move || {
             let host_name = host_name_worker;
             let mut decoder = match decoder::MfH264Decoder::new(width, height) {
@@ -204,6 +210,7 @@ pub fn run_blocking_session(
             rt.block_on(async move {
                 let mut frames_in_sec = 0u32;
                 let mut limit = None;
+                let mut max_height = params.max_height;
                 let mut link = LinkMonitor::default();
                 let mut silent = false;
                 let mut last_hud = Instant::now();
@@ -230,6 +237,22 @@ pub fn run_blocking_session(
                                     limit = Some(kbps);
                                     if let Err(err) = session.update_config(session.ack.fps, kbps, profile).await {
                                         logs_worker.warn(format!("调整码率失败: {err}"));
+                                    }
+                                }
+                                window::QuickAction::MaxHeight(height) => {
+                                    max_height = height;
+                                    if let Err(err) = session.set_max_height(height).await {
+                                        logs_worker.warn(format!("调整分辨率失败: {err}"));
+                                    }
+                                }
+                                window::QuickAction::Power(action) => {
+                                    match session.power(action).await {
+                                        // Ends the session here, or it would try to reconnect.
+                                        Ok(()) => {
+                                            tokio::time::sleep(Duration::from_millis(300)).await;
+                                            win_handle.request_close();
+                                        }
+                                        Err(err) => logs_worker.warn(format!("电源操作失败: {err}")),
                                     }
                                 }
                                 window::QuickAction::Refresh => { let _ = session.request_keyframe().await; }
@@ -322,6 +345,9 @@ pub fn run_blocking_session(
                                     if let Some(kbps) = limit {
                                         let _ = session.update_config(session.ack.fps, kbps, profile).await;
                                     }
+                                    if max_height != 0 && session.can_scale {
+                                        let _ = session.set_max_height(max_height).await;
+                                    }
                                     let _ = session.request_keyframe().await;
                                     route_worker = session.route.label().to_string();
                                     if let Ok(mut st) = status_worker.lock() {
@@ -338,6 +364,14 @@ pub fn run_blocking_session(
                     if last_hud.elapsed() >= Duration::from_secs(1) {
                         let s = session.stats();
                         let rtt_ms = s.rtt_us as f64 / 1000.0;
+                        // A session that started through the relay can find a direct path later.
+                        if s.route.label() != route_worker {
+                            route_worker = s.route.label().to_string();
+                            logs_worker.info(format!("连接方式已切换为 [{route_worker}]"));
+                            if let Ok(mut st) = status_worker.lock() {
+                                st.route_label = route_worker.clone();
+                            }
+                        }
                         let title = format!(
                             "RCS - {host_name} [{route_worker}] | {frames_in_sec} FPS | RTT {rtt_ms:.1} ms | 丢帧 {} | [F8: 快捷菜单 · F9: 指针锁定]",
                             s.video_frames_dropped

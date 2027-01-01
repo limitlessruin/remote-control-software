@@ -1,4 +1,5 @@
 use crate::relay_socket::RcsUdpSocket;
+use crate::session::ConnectionRoute;
 use anyhow::{anyhow, Context, Result};
 use rcs_protocol::{PeerInfo, RelayMessage};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -106,10 +107,22 @@ pub fn spawn_host_relay_agent(
     });
 }
 
+/// How often the host re-probes its external NAT UDP address and keeps its mapping alive.
+const PUBLIC_ADDR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
+
 async fn run_host_relay_once(
     reg: &HostRelayRegistration,
     udp_sock: &Arc<RcsUdpSocket>,
     stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    run_host_relay_once_with(reg, udp_sock, stop_rx, PUBLIC_ADDR_REFRESH_INTERVAL).await
+}
+
+async fn run_host_relay_once_with(
+    reg: &HostRelayRegistration,
+    udp_sock: &Arc<RcsUdpSocket>,
+    stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
+    refresh_interval: Duration,
 ) -> Result<()> {
     let tcp_addr = resolve_socket_addr(&reg.relay_addr).await?;
     let mut stream = tokio::time::timeout(Duration::from_secs(6), connect_tcp(tcp_addr, &reg.relay_addr))
@@ -163,14 +176,17 @@ async fn run_host_relay_once(
     );
 
     // Probe our true external NAT-mapped UDP address through the live QUIC socket
+    let mut last_public_addr: Option<SocketAddr> = None;
+    let mut last_lan_addrs = detect_lan_addrs(reg.quic_port, &reg.relay_addr, udp_sock.has_v6());
     if let Ok(pub_addr) = udp_sock.probe_public_addr(relay_udp_addr).await {
         info!("Observed public QUIC UDP address via STUN: {pub_addr}");
+        last_public_addr = Some(pub_addr);
         let _ = write_relay_msg(
             &mut stream,
             &RelayMessage::UpdatePeerAddr {
                 device_id: reg.device_id.clone(),
                 public_addr: Some(pub_addr.to_string()),
-                lan_addrs: detect_lan_addrs(reg.quic_port, &reg.relay_addr, udp_sock.has_v6()),
+                lan_addrs: last_lan_addrs.clone(),
             },
         )
         .await;
@@ -178,6 +194,13 @@ async fn run_host_relay_once(
 
     let (mut reader, mut writer) = stream.into_split();
     let mut hb = tokio::time::interval(Duration::from_secs(20));
+    let mut refresh = tokio::time::interval_at(
+        tokio::time::Instant::now() + refresh_interval,
+        refresh_interval,
+    );
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (probe_tx, mut probe_rx) = tokio::sync::mpsc::channel::<Option<SocketAddr>>(1);
+    let mut probe_in_flight = false;
 
     loop {
         // Keep partially received frames alive when a heartbeat wins the select.
@@ -195,6 +218,37 @@ async fn run_host_relay_once(
                     )
                     .await?;
                 }
+                _ = refresh.tick() => {
+                    if !probe_in_flight {
+                        probe_in_flight = true;
+                        let sock = udp_sock.clone();
+                        let tx = probe_tx.clone();
+                        tokio::spawn(async move {
+                            let res = sock.probe_public_addr(relay_udp_addr).await.ok();
+                            let _ = tx.send(res).await;
+                        });
+                    }
+                }
+                Some(probed) = probe_rx.recv() => {
+                    probe_in_flight = false;
+                    if let Some(pub_addr) = probed {
+                        let lan_addrs = detect_lan_addrs(reg.quic_port, &reg.relay_addr, udp_sock.has_v6());
+                        if Some(pub_addr) != last_public_addr || lan_addrs != last_lan_addrs {
+                            info!("Updated public QUIC UDP address via STUN: {pub_addr}");
+                            last_public_addr = Some(pub_addr);
+                            last_lan_addrs = lan_addrs.clone();
+                            write_relay_msg(
+                                &mut writer,
+                                &RelayMessage::UpdatePeerAddr {
+                                    device_id: reg.device_id.clone(),
+                                    public_addr: Some(pub_addr.to_string()),
+                                    lan_addrs,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                }
                 msg = &mut message => {
                     let (msg, client_ip) = msg?;
                     match msg {
@@ -205,27 +259,40 @@ async fn run_host_relay_once(
                             relay_udp_port,
                         } => {
                             let r_udp = SocketAddr::new(tcp_addr.ip(), relay_udp_port);
-                            let mut targets: Vec<SocketAddr> = Vec::new();
+                            let mut candidates: Vec<(SocketAddr, ConnectionRoute)> = Vec::new();
                             for s in client_lan_addrs {
                                 if let Ok(sa) = s.parse::<SocketAddr>() {
-                                    targets.push(sa);
+                                    if sa.is_ipv4() {
+                                        candidates.push((sa, ConnectionRoute::Direct));
+                                    } else if udp_sock.has_v6() {
+                                        candidates.push((sa, ConnectionRoute::P2pHolePunched));
+                                    }
                                 }
                             }
                             if let Some(ps) = client_public_addr {
                                 if let Ok(sa) = ps.parse::<SocketAddr>() {
-                                    if !targets.contains(&sa) {
-                                        targets.push(sa);
+                                    if (sa.is_ipv4() || udp_sock.has_v6())
+                                        && !candidates.iter().any(|(a, _)| *a == sa)
+                                    {
+                                        candidates.push((sa, ConnectionRoute::P2pHolePunched));
                                     }
                                 }
                             }
+                            let targets: Vec<SocketAddr> =
+                                candidates.iter().map(|(a, _)| *a).collect();
                             debug!(
                                 "Incoming session {session_id}: punching {:?} + arming relay {r_udp}",
                                 targets
                             );
+                            // Register immediately so the route and direct candidates are ready before QUIC arrives.
+                            udp_sock.register_client_route_with_candidates(
+                                session_id,
+                                r_udp,
+                                client_ip,
+                                &candidates,
+                            );
                             let sock_punch = udp_sock.clone();
                             tokio::spawn(async move {
-                                // Register relay endpoint immediately so fallback is instant if P2P fails
-                                sock_punch.register_client_route(session_id, r_udp, client_ip);
                                 tokio::join!(
                                     sock_punch.send_relay_reg(session_id, r_udp),
                                     sock_punch.send_punch_burst(&targets, session_id)
@@ -351,5 +418,86 @@ mod tests {
         for ip in ["::1", "fe80::1", "fd7a:115c::1", "fdfe:dcba:9876::1", "2001:db8::1", "2001::1", "2002::1"] {
             assert!(!public(ip), "{ip}");
         }
+    }
+
+    #[tokio::test]
+    async fn host_refreshes_public_udp_addr_when_nat_mapping_changes() {
+        use rcs_protocol::{decode_probe, encode_probe_ack};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+
+        let first: SocketAddr = "203.0.113.10:40001".parse().unwrap();
+        let second: SocketAddr = "203.0.113.10:40002".parse().unwrap();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_udp = probes.clone();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, src)) = udp.recv_from(&mut buf).await {
+                if let Some(nonce) = decode_probe(&buf[..n]) {
+                    let observed = if probes_udp.fetch_add(1, Ordering::Relaxed) == 0 {
+                        first
+                    } else {
+                        second
+                    };
+                    let _ = udp.send_to(&encode_probe_ack(nonce, observed), src).await;
+                }
+            }
+        });
+
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+        let tcp_task = tokio::spawn(async move {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let msg = read_relay_msg(&mut stream).await.unwrap();
+            assert!(matches!(msg, RelayMessage::RegisterHost { .. }));
+            write_relay_msg(
+                &mut stream,
+                &RelayMessage::Registered { accepted: true, reason: None, relay_udp_port: udp_port },
+            )
+            .await
+            .unwrap();
+            while let Ok(msg) = read_relay_msg(&mut stream).await {
+                if let RelayMessage::UpdatePeerAddr { public_addr, .. } = msg {
+                    let _ = updates_tx.send(public_addr);
+                }
+            }
+        });
+
+        let sock = crate::relay_socket::make_host_socket("127.0.0.1:0".parse().unwrap(), "", false).unwrap();
+        let quic_port = sock.local_addr_direct().unwrap().port();
+        // Quinn endpoint polls `poll_recv` so `probe_public_addr` receives STUN replies.
+        let _ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(crate::tls::make_server_config().unwrap()),
+            sock.clone(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let reg = HostRelayRegistration {
+            relay_addr: tcp_addr.to_string(),
+            token: "t".into(),
+            device_id: "h1".into(),
+            host_name: "h".into(),
+            platform: "test".into(),
+            quic_port,
+        };
+        let agent = tokio::spawn(async move {
+            let _ = run_host_relay_once_with(&reg, &sock, &mut stop_rx, Duration::from_millis(120)).await;
+        });
+
+        let u1 = tokio::time::timeout(Duration::from_secs(3), updates_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(u1.as_deref(), Some("203.0.113.10:40001"));
+        let u2 = tokio::time::timeout(Duration::from_secs(3), updates_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(u2.as_deref(), Some("203.0.113.10:40002"));
+
+        let _ = stop_tx.send(());
+        let _ = agent.await;
+        tcp_task.abort();
+        udp_task.abort();
     }
 }

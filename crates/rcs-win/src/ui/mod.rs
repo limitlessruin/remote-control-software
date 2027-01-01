@@ -1,3 +1,8 @@
+mod autostart;
+mod tray;
+
+pub use tray::already_running;
+
 use crate::client::{ClientConnectParams, ClientLauncher, ClientTarget};
 use crate::config::{detect_local_ips, AppConfig, SavedDevice, SavedProfile};
 use crate::host::{HostController, HostStartParams};
@@ -28,6 +33,8 @@ const UI_HTML: &str = include_str!("../../../../ui/dist/index.html");
 enum UserEvent {
     IpcMessage(String),
     CloseRequested,
+    ShowWindow,
+    Quit,
     PushState,
     Toast(String),
     AutoRefreshPeers,
@@ -74,7 +81,7 @@ struct BridgeConfig {
     host_fps: u32,
     host_bitrate_kbps: u32,
     host_audio: bool,
-    auto_start_host: bool,
+    launch_at_login: bool,
 }
 
 #[derive(Serialize)]
@@ -154,6 +161,7 @@ struct IncomingPayload {
     direct_addr: Option<String>,
     token: Option<String>,
     profile: Option<String>,
+    max_height: Option<u32>,
     force_relay: Option<bool>,
     name: Option<String>,
 
@@ -165,7 +173,7 @@ struct IncomingPayload {
     host_fps: Option<u32>,
     host_bitrate_kbps: Option<u32>,
     host_audio: Option<bool>,
-    auto_start_host: Option<bool>,
+    launch_at_login: Option<bool>,
 
     // addSavedDevice / removeSavedDevice
     id: Option<String>,
@@ -186,6 +194,7 @@ pub struct RcsApp {
     tools: rcs_tools::Tools,
     config: AppConfig,
     force_relay: bool,
+    launch_at_login: bool,
     local_ips: Vec<(String, String)>,
     host: Arc<HostController>,
     client: Arc<ClientLauncher>,
@@ -196,7 +205,7 @@ pub struct RcsApp {
 }
 
 impl RcsApp {
-    pub fn run(logs: LogStore) -> anyhow::Result<()> {
+    pub fn run(logs: LogStore, background: bool) -> anyhow::Result<()> {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
 
@@ -214,7 +223,8 @@ impl RcsApp {
             .with_undecorated_shadow(true)
             .with_inner_size(LogicalSize::new(HOME_WIDTH * scale, HOME_HEIGHT * scale))
             .with_resizable(false)
-            .with_maximizable(false);
+            .with_maximizable(false)
+            .with_visible(!background);
         if let Some(icon) = load_app_icon() {
             builder = builder.with_window_icon(Some(icon));
         }
@@ -244,6 +254,9 @@ impl RcsApp {
         }
 
         let mut app = Self::new(logs, proxy.clone());
+        let tray = tray::Tray::new(proxy.clone())
+            .inspect_err(|e| tracing::warn!("no tray icon: {e}"))
+            .ok();
 
         // Background ticker: keeps live host/client/log state synced every 500ms and refreshes peers every 15s
         let tick_proxy = proxy.clone();
@@ -272,7 +285,29 @@ impl RcsApp {
                     ..
                 }
                 | Event::UserEvent(UserEvent::CloseRequested) => {
+                    match tray.as_ref().filter(|t| t.is_shown()) {
+                        Some(tray) => {
+                            app.config.save();
+                            window.set_visible(false);
+                            tray.explain_hidden();
+                        }
+                        // Nothing could bring the window back.
+                        None => {
+                            let _ = app.proxy.send_event(UserEvent::Quit);
+                        }
+                    }
+                }
+                Event::UserEvent(UserEvent::ShowWindow) => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                }
+                Event::UserEvent(UserEvent::Quit) => {
+                    if let Some(tray) = &tray {
+                        tray.remove();
+                    }
                     app.host.stop(false);
+                    app.host.wait_stopped(Duration::from_secs(4));
                     app.config.save();
                     *control_flow = ControlFlow::Exit;
                 }
@@ -317,6 +352,7 @@ impl RcsApp {
             tools: Default::default(),
             config,
             force_relay: false,
+            launch_at_login: autostart::is_enabled(),
             local_ips,
             host,
             client,
@@ -375,7 +411,11 @@ impl RcsApp {
                 self.push_state_if_changed(webview, true);
             }
             "toggleHost" => {
-                if self.host.is_running() {
+                let running = self.host.is_running();
+                // The switch comes back the way it was left.
+                self.config.auto_start_host = !running;
+                self.config.save();
+                if running {
                     self.host.stop(true);
                     self.logs.info("已停止本机被控");
                     push_toast(webview, "已停止本机被控");
@@ -446,6 +486,7 @@ impl RcsApp {
                         target,
                         token,
                         profile: profile.into(),
+                        max_height: p.max_height.unwrap_or(0),
                         audio_enabled: self.config.client_audio,
                     },
                     self.logs.clone(),
@@ -494,9 +535,11 @@ impl RcsApp {
                     self.config.host_audio = v;
                     dirty = true;
                 }
-                if let Some(v) = p.auto_start_host {
-                    self.config.auto_start_host = v;
-                    dirty = true;
+                if let Some(v) = p.launch_at_login {
+                    if let Err(message) = autostart::set(v) {
+                        let _ = self.proxy.send_event(UserEvent::Toast(message.into()));
+                    }
+                    self.launch_at_login = autostart::is_enabled();
                 }
                 if dirty {
                     self.config.save();
@@ -666,7 +709,7 @@ impl RcsApp {
                 host_fps: self.config.host_fps,
                 host_bitrate_kbps: self.config.host_bitrate_kbps,
                 host_audio: self.config.host_audio,
-                auto_start_host: self.config.auto_start_host,
+                launch_at_login: self.launch_at_login,
             },
             online_peers: peers
                 .into_iter()

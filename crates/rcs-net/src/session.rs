@@ -20,8 +20,8 @@ use bytes::Bytes;
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
 use rcs_guard::{wait_text, Entry, Limiter, Place, Refusal, WaitingRoom};
 use rcs_protocol::{
-    ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage, RelayRefusal,
-    StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
+    ControlMessage, DisplayInfo, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage, RelayRefusal,
+    PowerAction, Resolution, StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_POWER, FEATURE_RESOLUTION, FEATURE_SCALING, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
 };
 use std::future::IntoFuture;
 use std::net::SocketAddr;
@@ -40,6 +40,13 @@ const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
 /// The longest time to spend on telling the other side that a connection ends.
 const GOODBYE: Duration = Duration::from_millis(300);
+
+/// Head start for direct/LAN candidates before starting the relay attempt in parallel.
+const DIRECT_HEAD_START: Duration = Duration::from_millis(300);
+/// If relay wins while direct is almost ready, let direct take over.
+const DIRECT_TIE_BREAK: Duration = Duration::from_millis(80);
+/// Fallback wait for in-flight direct candidates if the relay handshake itself fails.
+const DIRECT_FALLBACK_WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -107,7 +114,8 @@ pub(crate) async fn open_tool(
             ClientSession::direct_transport(resolve_socket_addr(target.address).await?).await
         }
     };
-    let (password, (_endpoint, conn, route)) = Password::new_during(target.token, connect).await?;
+    let (password, (_endpoint, _route_source, conn, route)) =
+        Password::new_during(target.token, connect).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     let proof = password.client_proof(&conn)?;
     write_control(&mut send, &request(proof)).await?;
@@ -188,6 +196,7 @@ pub enum HostEvent {
     Input(InputEvent),
     ClipboardText(String),
     RequestKeyFrame,
+    Power(PowerAction),
     UpdateConfig {
         fps: u32,
         bitrate_kbps: u32,
@@ -202,6 +211,11 @@ fn requested_limit(kbps: u32) -> u32 {
 
 struct ActiveClient {
     requested_kbps: u32,
+    /// The picture height it chose, and when.
+    max_height: Option<(Instant, u32)>,
+    /// The desktop size it chose, and when.
+    resolution: Option<(Instant, Resolution)>,
+    wants_display: bool,
     conn: Connection,
     control: Arc<ControlStream>,
     /// Set if the client reports arrivals. Other clients get media at a fixed bitrate.
@@ -330,6 +344,7 @@ pub struct HostMediaSender {
     video_frame_id: Arc<AtomicU32>,
     audio_tx: mpsc::Sender<AudioInput>,
     max_video_kbps: Arc<AtomicU32>,
+    display: Arc<std::sync::Mutex<Option<DisplayInfo>>>,
 }
 
 impl HostMediaSender {
@@ -353,6 +368,28 @@ impl HostMediaSender {
             .min()
             .unwrap_or(max);
         (max > 0).then(|| slowest.unwrap_or(max).min(max).min(requested))
+    }
+
+    /// The height to shrink the picture to, or 0 for the original size. All clients share one
+    /// encoder, so the latest choice of those still connected counts.
+    pub async fn video_max_height(&self) -> u32 {
+        let clients = self.clients.read().await;
+        clients.iter().filter_map(|c| c.max_height).max_by_key(|(at, _)| *at).map_or(0, |(_, height)| height)
+    }
+
+    /// The desktop size the latest choice of those still connected asks for. None if nobody chose.
+    pub async fn resolution(&self) -> Option<Resolution> {
+        let clients = self.clients.read().await;
+        clients.iter().filter_map(|c| c.resolution).max_by_key(|(at, _)| *at).map(|(_, r)| r)
+    }
+
+    /// Tells the clients about the desktop size, now and when they connect. Lets them change it.
+    pub async fn set_display(&self, info: DisplayInfo) {
+        *self.display.lock().unwrap() = Some(info.clone());
+        for client in self.clients.read().await.iter().filter(|c| c.wants_display) {
+            let (control, info) = (client.control.clone(), info.clone());
+            tokio::spawn(async move { control.send(&ControlMessage::Display(info)).await });
+        }
     }
 
     // A separate stream keeps optional previews out of the control protocol.
@@ -498,11 +535,12 @@ impl HostServer {
             video_frame_id: Arc::new(AtomicU32::new(0)),
             audio_tx,
             max_video_kbps: Arc::new(AtomicU32::new(0)),
+            display: Arc::default(),
         };
         let max_video_kbps = media_sender.max_video_kbps.clone();
 
         let held = Held::default();
-        let gate = Arc::new(Gate { password, limits, socket: udp_sock, held: held.clone() });
+        let gate = Arc::new(Gate { password, limits, socket: udp_sock, held: held.clone(), display: media_sender.display.clone() });
         let accept_endpoint = endpoint.clone();
         let local_addr = udp_local;
         tokio::spawn(async move {
@@ -603,6 +641,8 @@ struct Gate {
     limits: Limits,
     socket: Arc<RcsUdpSocket>,
     held: Held,
+    /// What `HostMediaSender::set_display` was last given.
+    display: Arc<std::sync::Mutex<Option<DisplayInfo>>>,
 }
 
 struct Limits {
@@ -744,7 +784,7 @@ async fn login(conn: &Connection, config: &HostServerConfig, gate: &Gate) -> Res
         audio_codec: config.audio_codec.map(|c| if opus { MediaCodec::Opus48kStereo } else { c }),
     };
     let reply = ControlMessage::HelloAck(ack)
-        .to_bytes_with_features(features & FEATURE_DISPLAY_SWITCH)?;
+        .to_bytes_with_features(features & (FEATURE_DISPLAY_SWITCH | FEATURE_SCALING | FEATURE_POWER))?;
     write_frame(&mut send, &reply)
         .await
         .context("send HelloAck")?;
@@ -773,6 +813,7 @@ async fn handle_incoming(
     let Some(login) = login? else { return Ok(()) };
     drop(place);
     trust(&conn);
+    gate.socket.start_direct_upgrade(peer_addr, conn.clone());
     let (hello, features, send, mut recv) = match login {
         Login::Tools => {
             info!("Device tools opened by {peer_addr}");
@@ -811,11 +852,19 @@ async fn handle_incoming(
     });
     clients.write().await.push(ActiveClient {
         requested_kbps: requested_limit(hello.preferred_bitrate_kbps),
+        max_height: None,
+        resolution: None,
+        wants_display: features & FEATURE_RESOLUTION != 0,
         conn: conn.clone(),
         control: control.clone(),
         link,
         opus,
     });
+
+    let display = gate.display.lock().unwrap().clone();
+    if let Some(display) = display.filter(|_| features & FEATURE_RESOLUTION != 0) {
+        control.send(&ControlMessage::Display(display)).await?;
+    }
 
     info!("Client {} ({}) connected", hello.client_name, peer_addr);
     let _ = events_tx
@@ -857,6 +906,24 @@ async fn handle_incoming(
                     break;
                 }
             }
+            Ok(ControlMessage::SetMaxHeight(height)) => {
+                let height = if height == 0 { 0 } else { height.clamp(360, 4320) };
+                if let Some(active) = clients.write().await.iter_mut()
+                    .find(|c| c.conn.stable_id() == conn_id)
+                {
+                    active.max_height = Some((Instant::now(), height));
+                }
+            }
+            Ok(ControlMessage::Power(action)) => {
+                let _ = events_tx.send(HostEvent::Power(action)).await;
+            }
+            Ok(ControlMessage::SetResolution(wanted)) => {
+                if let Some(active) = clients.write().await.iter_mut()
+                    .find(|c| c.conn.stable_id() == conn_id)
+                {
+                    active.resolution = Some((Instant::now(), wanted));
+                }
+            }
             Ok(ControlMessage::UpdateConfig {
                 fps,
                 bitrate_kbps,
@@ -892,12 +959,25 @@ async fn handle_incoming(
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ClientStats {
     pub rtt_us: u64,
     pub video_frames_received: u64,
     pub video_frames_dropped: u64,
     pub audio_frames_received: u64,
+    pub route: ConnectionRoute,
+}
+
+impl Default for ClientStats {
+    fn default() -> Self {
+        Self {
+            rtt_us: 0,
+            video_frames_received: 0,
+            video_frames_dropped: 0,
+            audio_frames_received: 0,
+            route: ConnectionRoute::Direct,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -905,6 +985,8 @@ pub enum ClientEvent {
     VideoFrame(ReassembledFrame),
     AudioFrame(ReassembledFrame),
     ClipboardText(String),
+    /// The host lets this client choose the desktop size. Comes again after every change.
+    Display(DisplayInfo),
     Disconnected(ConnectFailure),
 }
 
@@ -929,7 +1011,12 @@ pub struct ClientSession {
     control_tx: Arc<Mutex<SendStream>>,
     pub ack: HelloAck,
     pub can_switch_display: bool,
+    /// Whether [`Self::set_max_height`] has an effect.
+    pub can_scale: bool,
+    /// Whether [`Self::power`] may be used.
+    pub can_power: bool,
     pub route: ConnectionRoute,
+    route_source: Option<(Arc<RcsUdpSocket>, SocketAddr)>,
     rtt_us: Arc<AtomicU64>,
     video_rx_count: Arc<AtomicU64>,
     video_drop_count: Arc<AtomicU64>,
@@ -970,15 +1057,15 @@ impl ClientSession {
         on_stage: OnStage<'_>,
     ) -> Result<Self> {
         on_stage(ConnectStage::Direct);
-        let (password, (endpoint, conn, route)) =
+        let (password, (endpoint, route_source, conn, route)) =
             Password::new_during(&token, Self::direct_transport(server_addr)).await?;
         on_stage(ConnectStage::Handshake);
-        Self::finish_handshake(endpoint, conn, route, password, client_name, profile).await
+        Self::finish_handshake(endpoint, route_source, conn, route, password, client_name, profile).await
     }
 
     async fn direct_transport(
         server_addr: SocketAddr,
-    ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
+    ) -> Result<(Endpoint, Option<(Arc<RcsUdpSocket>, SocketAddr)>, Connection, ConnectionRoute)> {
         let udp_sock = make_client_socket("")?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -994,7 +1081,7 @@ impl ClientSession {
             .await
             .with_context(|| format!("connect to host {server_addr}"))?;
 
-        Ok((endpoint, conn, ConnectionRoute::Direct))
+        Ok((endpoint, None, conn, ConnectionRoute::Direct))
     }
 
     /// Connects to a remote host by `target_device_id` via a public `rcs-relay` server:
@@ -1028,9 +1115,9 @@ impl ClientSession {
         on_stage: OnStage<'_>,
     ) -> Result<Self> {
         let connect = Self::relay_transport(relay_addr, target_device_id, relay_token, force_relay, on_stage);
-        let (password, (endpoint, conn, route)) = Password::new_during(&token, connect).await?;
+        let (password, (endpoint, route_source, conn, route)) = Password::new_during(&token, connect).await?;
         on_stage(ConnectStage::Handshake);
-        Self::finish_handshake(endpoint, conn, route, password, client_name, profile).await
+        Self::finish_handshake(endpoint, route_source, conn, route, password, client_name, profile).await
     }
 
     async fn relay_transport(
@@ -1039,7 +1126,7 @@ impl ClientSession {
         relay_token: String,
         force_relay: bool,
         on_stage: OnStage<'_>,
-    ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
+    ) -> Result<(Endpoint, Option<(Arc<RcsUdpSocket>, SocketAddr)>, Connection, ConnectionRoute)> {
         on_stage(ConnectStage::FindingDevice);
         let tcp_addr = resolve_socket_addr(relay_addr).await?;
         let udp_sock = make_client_socket(relay_addr)?;
@@ -1067,7 +1154,14 @@ impl ClientSession {
                 if force_relay {
                     return Ok(None);
                 }
-                let addr = udp_sock.probe_public_addr(guessed_udp).await.ok();
+                // Cap guessed-port STUN so a non-standard relay UDP port cannot stall fast connect.
+                let addr = tokio::time::timeout(
+                    Duration::from_millis(750),
+                    udp_sock.probe_public_addr(guessed_udp),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
                 Ok(addr.map(|a| a.to_string()))
             }
         )?;
@@ -1119,9 +1213,8 @@ impl ClientSession {
 
         let relay_udp_addr = SocketAddr::new(tcp_addr.ip(), relay_udp_port);
 
-        // Step 2: Try direct LAN + P2P hole-punching first (unless force_relay is set)
+        let mut candidates: Vec<(SocketAddr, ConnectionRoute)> = Vec::new();
         if !force_relay {
-            let mut candidates: Vec<(SocketAddr, ConnectionRoute)> = Vec::new();
             for s in &host_lan_addrs {
                 if let Ok(sa) = s.parse::<SocketAddr>() {
                     if sa.is_ipv4() {
@@ -1133,37 +1226,136 @@ impl ClientSession {
             }
             if let Some(pub_s) = &host_public_addr {
                 if let Ok(sa) = pub_s.parse::<SocketAddr>() {
-                    if !candidates.iter().any(|(a, _)| *a == sa) {
+                    if (sa.is_ipv4() || udp_sock.has_v6())
+                        && !candidates.iter().any(|(a, _)| *a == sa)
+                    {
                         candidates.push((sa, ConnectionRoute::P2pHolePunched));
                     }
                 }
             }
+        }
 
-            if !candidates.is_empty() {
-                let raw_addrs: Vec<SocketAddr> = candidates.iter().map(|(a, _)| *a).collect();
-                info!(
-                    "Session {session_id}: attempting P2P/LAN hole punch to {:?}",
-                    raw_addrs
-                );
-                let punch_sock = udp_sock.clone();
-                let punch_targets = raw_addrs.clone();
-                tokio::spawn(async move {
-                    punch_sock.send_punch_burst(&punch_targets, session_id).await;
-                });
+        // Step 2: Give direct/LAN candidates a short head start, then race relay in parallel.
+        if !force_relay && !candidates.is_empty() {
+            let raw_addrs: Vec<SocketAddr> = candidates.iter().map(|(a, _)| *a).collect();
+            info!(
+                "Session {session_id}: attempting P2P/LAN hole punch to {:?}",
+                raw_addrs
+            );
+            let punch_sock = udp_sock.clone();
+            let punch_targets = raw_addrs.clone();
+            let punch_handle = tokio::spawn(async move {
+                punch_sock.send_punch_burst(&punch_targets, session_id).await;
+            });
 
-                on_stage(ConnectStage::Direct);
-                // QUIC Initial packets also open NAT mappings. Let retries overlap the burst.
-                if let Some((conn, route)) = race_direct_connect(&endpoint, &candidates).await {
+            on_stage(ConnectStage::Direct);
+            let (mut direct_rx, direct_handles) = start_direct_race(&endpoint, &candidates);
+            let mut direct_done = false;
+
+            match tokio::time::timeout(DIRECT_HEAD_START, direct_rx.recv()).await {
+                Ok(Some((conn, route))) => {
+                    punch_handle.abort();
+                    cleanup_direct_race(direct_handles, direct_rx);
                     info!("Session {session_id}: connected directly via {}", route.label());
-                    return Ok((endpoint, conn, route));
+                    return Ok((endpoint, None, conn, route));
                 }
-                warn!(
-                    "Session {session_id}: direct/P2P timed out, falling back to public UDP relay {relay_udp_addr}"
-                );
+                Ok(None) => direct_done = true,
+                Err(_) => {}
+            }
+
+            // Head start elapsed without a direct winner: start relay while direct continues.
+            on_stage(ConnectStage::Relay);
+            let vaddr = udp_sock.register_relay_route_with_candidates(
+                session_id,
+                relay_udp_addr,
+                &candidates,
+            );
+            let reg_sock = udp_sock.clone();
+            tokio::spawn(async move {
+                reg_sock.send_relay_reg(session_id, relay_udp_addr).await;
+            });
+            let relay_connect = endpoint
+                .connect(vaddr, "rcs.local")
+                .context("start relayed QUIC connect")?;
+            let relay_fut = tokio::time::timeout(Duration::from_secs(8), relay_connect);
+            tokio::pin!(relay_fut);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    direct = direct_rx.recv(), if !direct_done => match direct {
+                        Some((conn, route)) => {
+                            punch_handle.abort();
+                            cleanup_direct_race(direct_handles, direct_rx);
+                            info!("Session {session_id}: connected directly via {}", route.label());
+                            return Ok((endpoint, None, conn, route));
+                        }
+                        None => direct_done = true,
+                    },
+                    relay_res = &mut relay_fut => {
+                        match relay_res {
+                            Ok(Ok(relay_conn)) => {
+                                // Direct wins if it is ready at about the same time as relay.
+                                if !direct_done {
+                                    if let Ok(Some((direct_conn, direct_route))) =
+                                        tokio::time::timeout(DIRECT_TIE_BREAK, direct_rx.recv()).await
+                                    {
+                                        relay_conn.close(0u32.into(), b"prefer direct");
+                                        punch_handle.abort();
+                                        cleanup_direct_race(direct_handles, direct_rx);
+                                        info!(
+                                            "Session {session_id}: direct won tie-break via {}",
+                                            direct_route.label()
+                                        );
+                                        return Ok((endpoint, None, direct_conn, direct_route));
+                                    }
+                                }
+                                punch_handle.abort();
+                                cleanup_direct_race(direct_handles, direct_rx);
+                                udp_sock.start_direct_upgrade(vaddr, relay_conn.clone());
+                                info!(
+                                    "Session {session_id}: connected via public UDP relay ({relay_udp_addr})"
+                                );
+                                return Ok((
+                                    endpoint,
+                                    Some((udp_sock, vaddr)),
+                                    relay_conn,
+                                    ConnectionRoute::PublicRelay,
+                                ));
+                            }
+                            relay_err => {
+                                // Relay failed; let still-running direct candidates finish briefly.
+                                if !direct_done {
+                                    if let Ok(Some((direct_conn, direct_route))) =
+                                        tokio::time::timeout(DIRECT_FALLBACK_WAIT, direct_rx.recv()).await
+                                    {
+                                        punch_handle.abort();
+                                        cleanup_direct_race(direct_handles, direct_rx);
+                                        info!(
+                                            "Session {session_id}: connected directly via {} after relay error",
+                                            direct_route.label()
+                                        );
+                                        return Ok((endpoint, None, direct_conn, direct_route));
+                                    }
+                                }
+                                punch_handle.abort();
+                                cleanup_direct_race(direct_handles, direct_rx);
+                                relay_err
+                                    .with_context(|| {
+                                        format!(
+                                            "中继握手超时，信令已连通，请检查双方到 {relay_udp_addr} 的 UDP 路由"
+                                        )
+                                    })?
+                                    .context("relayed QUIC handshake failed")?;
+                                unreachable!()
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Step 3: Encrypted QUIC-over-UDP relay fallback (100% NAT-proof)
+        // Step 3: Encrypted QUIC-over-UDP relay only (force_relay or no direct candidates)
         on_stage(ConnectStage::Relay);
         let vaddr = udp_sock.register_relay_route(session_id, relay_udp_addr);
         udp_sock.send_relay_reg(session_id, relay_udp_addr).await;
@@ -1176,14 +1368,23 @@ impl ClientSession {
         .with_context(|| format!("中继握手超时，信令已连通，请检查双方到 {relay_udp_addr} 的 UDP 路由"))?
         .context("relayed QUIC handshake failed")?;
 
+        if !force_relay {
+            udp_sock.start_direct_upgrade(vaddr, conn.clone());
+        }
         info!(
             "Session {session_id}: connected via public UDP relay ({relay_udp_addr})"
         );
-        Ok((endpoint, conn, ConnectionRoute::PublicRelay))
+        Ok((
+            endpoint,
+            Some((udp_sock, vaddr)),
+            conn,
+            ConnectionRoute::PublicRelay,
+        ))
     }
 
     async fn finish_handshake(
         endpoint: Endpoint,
+        route_source: Option<(Arc<RcsUdpSocket>, SocketAddr)>,
         conn: Connection,
         route: ConnectionRoute,
         password: Password,
@@ -1213,7 +1414,7 @@ impl ClientSession {
             want_audio: true,
         };
         let hello = ControlMessage::Hello(hello)
-            .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO | FEATURE_DISPLAY_SWITCH)?;
+            .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO | FEATURE_DISPLAY_SWITCH | FEATURE_SCALING | FEATURE_RESOLUTION | FEATURE_POWER)?;
         write_frame(&mut send, &hello).await.map_err(failed)?;
 
         let reply = read_frame(&mut recv).await.map_err(failed)?;
@@ -1253,6 +1454,9 @@ impl ClientSession {
                     }
                     Ok(ControlMessage::ClipboardText(text)) => {
                         let _ = ctrl_events.send(ClientEvent::ClipboardText(text)).await;
+                    }
+                    Ok(ControlMessage::Display(info)) => {
+                        let _ = ctrl_events.send(ClientEvent::Display(info)).await;
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -1381,7 +1585,10 @@ impl ClientSession {
             control_tx,
             ack,
             can_switch_display: features & FEATURE_DISPLAY_SWITCH != 0,
+            can_scale: features & FEATURE_SCALING != 0,
+            can_power: features & FEATURE_POWER != 0,
             route,
+            route_source,
             rtt_us,
             video_rx_count,
             video_drop_count,
@@ -1401,6 +1608,32 @@ impl ClientSession {
     pub async fn request_keyframe(&self) -> Result<()> {
         let mut tx = self.control_tx.lock().await;
         write_control(&mut tx, &ControlMessage::RequestKeyFrame).await
+    }
+
+    /// Asks the host for a smaller picture. 0 is the original size.
+    pub async fn set_max_height(&self, height: u32) -> Result<()> {
+        if !self.can_scale {
+            return Err(anyhow!("host does not support changing the resolution"));
+        }
+        let mut tx = self.control_tx.lock().await;
+        write_control(&mut tx, &ControlMessage::SetMaxHeight(height)).await?;
+        // A host encodes nothing while its screen is still, and this shows the change at once.
+        write_control(&mut tx, &ControlMessage::RequestKeyFrame).await
+    }
+
+    /// Puts the host's computer to sleep or restarts it.
+    pub async fn power(&self, action: PowerAction) -> Result<()> {
+        if !self.can_power {
+            return Err(anyhow!("host does not support sleep and restart"));
+        }
+        let mut tx = self.control_tx.lock().await;
+        write_control(&mut tx, &ControlMessage::Power(action)).await
+    }
+
+    /// Only after a [`ClientEvent::Display`], because other hosts end the connection.
+    pub async fn set_resolution(&self, wanted: Resolution) -> Result<()> {
+        let mut tx = self.control_tx.lock().await;
+        write_control(&mut tx, &ControlMessage::SetResolution(wanted)).await
     }
 
     pub async fn send_clipboard(&self, text: String) -> Result<()> {
@@ -1436,11 +1669,17 @@ impl ClientSession {
     }
 
     pub fn stats(&self) -> ClientStats {
+        let route = self
+            .route_source
+            .as_ref()
+            .and_then(|(sock, vaddr)| sock.active_route(*vaddr))
+            .unwrap_or(self.route);
         ClientStats {
             rtt_us: self.rtt_us.load(Ordering::Relaxed),
             video_frames_received: self.video_rx_count.load(Ordering::Relaxed),
             video_frames_dropped: self.video_drop_count.load(Ordering::Relaxed),
             audio_frames_received: self.audio_rx_count.load(Ordering::Relaxed),
+            route,
         }
     }
 
@@ -1461,12 +1700,15 @@ fn closed_by(conn: &Connection, err: anyhow::Error) -> anyhow::Error {
     conn.close_reason().map_or(err, anyhow::Error::from)
 }
 
-async fn race_direct_connect(
+fn start_direct_race(
     endpoint: &Endpoint,
     candidates: &[(SocketAddr, ConnectionRoute)],
-) -> Option<(Connection, ConnectionRoute)> {
-    let (tx, mut rx) = mpsc::channel(candidates.len().max(1));
-    let mut handles = Vec::new();
+) -> (
+    mpsc::Receiver<(Connection, ConnectionRoute)>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let (tx, rx) = mpsc::channel(candidates.len().max(1));
+    let mut handles = Vec::with_capacity(candidates.len());
 
     for &(addr, route) in candidates {
         let ep = endpoint.clone();
@@ -1474,22 +1716,28 @@ async fn race_direct_connect(
         handles.push(tokio::spawn(async move {
             if let Ok(connecting) = ep.connect(addr, "rcs.local") {
                 if let Ok(conn) = connecting.await {
-                    let _ = tx_c.send((conn, route)).await;
+                    if let Err(err) = tx_c.send((conn, route)).await {
+                        err.0 .0.close(0u32.into(), b"lost race");
+                    }
                 }
             }
         }));
     }
     drop(tx);
+    (rx, handles)
+}
 
-    let winner = tokio::time::timeout(Duration::from_millis(1800), rx.recv())
-        .await
-        .ok()
-        .flatten();
-
+fn cleanup_direct_race(
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    mut rx: mpsc::Receiver<(Connection, ConnectionRoute)>,
+) {
     for h in handles {
         h.abort();
     }
-    winner
+    rx.close();
+    while let Ok((conn, _)) = rx.try_recv() {
+        conn.close(0u32.into(), b"lost race");
+    }
 }
 
 #[cfg(test)]
@@ -1536,6 +1784,65 @@ mod tests {
         }
         codecs.dedup();
         (ack.audio_codec, codecs, bytes)
+    }
+
+    #[tokio::test]
+    async fn the_latest_choice_of_a_connected_client_sets_the_height() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let media = host.media_sender();
+        let (a, b) = (connect(addr, "private").await.unwrap(), connect(addr, "private").await.unwrap());
+        let becomes = |wanted: u32| {
+            let media = media.clone();
+            async move {
+                let reached = async {
+                    while media.video_max_height().await != wanted {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), reached).await.expect("wrong height");
+            }
+        };
+        assert!(a.can_scale);
+        assert_eq!(media.video_max_height().await, 0);
+        a.set_max_height(1080).await.unwrap();
+        becomes(1080).await;
+        b.set_max_height(1).await.unwrap();
+        becomes(360).await;
+        b.close();
+        becomes(1080).await;
+        a.set_max_height(0).await.unwrap();
+        becomes(0).await;
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn clients_choose_the_desktop_size_until_they_leave() {
+        let host = test_host("127.0.0.1:0", "private");
+        let media = host.media_sender();
+        let info = DisplayInfo { current: (2560, 1440), original: (2560, 1440), sizes: vec![(2560, 1440)], error: None };
+        media.set_display(info.clone()).await;
+        let mut a = connect(host.local_addr().unwrap(), "private").await.unwrap();
+        let next = async |a: &mut ClientSession| loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), a.next_event()).await.expect("no display");
+            if let ClientEvent::Display(info) = event.unwrap() { return info }
+        };
+        assert_eq!(next(&mut a).await, info);
+        let becomes = async |wanted| {
+            let reached = async {
+                while media.resolution().await != wanted { tokio::time::sleep(Duration::from_millis(5)).await }
+            };
+            tokio::time::timeout(Duration::from_secs(5), reached).await.expect("wrong size");
+        };
+        assert_eq!(media.resolution().await, None);
+        a.set_resolution(Resolution::Shape(2360, 1640)).await.unwrap();
+        becomes(Some(Resolution::Shape(2360, 1640))).await;
+        let changed = DisplayInfo { current: (2072, 1440), ..info };
+        media.set_display(changed.clone()).await;
+        assert_eq!(next(&mut a).await, changed);
+        a.close();
+        becomes(None).await;
+        host.close();
     }
 
     #[tokio::test]
@@ -1650,6 +1957,12 @@ mod tests {
         }
         assert!(got_input);
         assert!(client.can_switch_display);
+        assert!(client.can_power);
+        client.power(PowerAction::Sleep).await.unwrap();
+        let slept = async {
+            while !matches!(server.next_event().await, Some(HostEvent::Power(PowerAction::Sleep))) {}
+        };
+        tokio::time::timeout(Duration::from_secs(5), slept).await.expect("no power event");
         client.send_input(InputEvent::NextDisplay).await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(2), server.next_event()).await.unwrap();
         assert!(matches!(event, Some(HostEvent::Input(InputEvent::NextDisplay))));
@@ -1972,7 +2285,7 @@ mod tests {
             let virtual_addr = socket.register_relay_route(session, addr);
             let conn = endpoint.connect(virtual_addr, "rcs.local").unwrap().await.unwrap();
             let (password, route) = (Password::new(password), ConnectionRoute::PublicRelay);
-            ClientSession::finish_handshake(endpoint, conn, route, password, "c".into(), StreamProfile::Office).await
+            ClientSession::finish_handshake(endpoint, Some((socket, virtual_addr)), conn, route, password, "c".into(), StreamProfile::Office).await
         };
         relayed(70_001, "private").await.unwrap().close();
         for session in 70_002..70_007 {

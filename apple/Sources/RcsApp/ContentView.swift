@@ -31,7 +31,8 @@ struct ContentView: View {
         if let info = client.state.session {
             StreamSessionView(client: client, sessionInfo: info)
                 #if os(iOS)
-                .ignoresSafeArea()
+                // Not the keyboard, or it covers the button that closes it.
+                .ignoresSafeArea(.container)
                 .statusBarHidden(true)
                 #endif
         } else {

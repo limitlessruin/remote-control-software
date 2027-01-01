@@ -65,6 +65,7 @@ public enum ClientConnectionState: Equatable {
 /// All it takes to connect, and to connect again.
 struct ConnectionRequest {
     let profile: RcsProfileChoice
+    var maxHeight: UInt32 = 0
     let key: String
     let connector: @Sendable (ConnectCancel, RcsClientCallback) throws -> RcsClient
 }
@@ -75,6 +76,7 @@ public struct ClientHudMetrics: Equatable {
     public var videoFramesReceived: UInt64 = 0
     public var videoFramesDropped: UInt64 = 0
     public var audioFramesReceived: UInt64 = 0
+    public var route: FfiConnectionRoute?
 
     public init() {}
 }
@@ -127,6 +129,7 @@ private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable
     var onVideo: ((FfiVideoFrame) -> Void)?
     var onAudio: ((FfiAudioFrame) -> Void)?
     var onClipboard: ((String) -> Void)?
+    var onDisplayInfo: ((FfiDisplayInfo) -> Void)?
     var onDisconnect: ((String) -> Void)?
 
     func onConnectStage(stage: FfiConnectStage) {
@@ -143,6 +146,10 @@ private final class ClientCallbackBridge: RcsClientCallback, @unchecked Sendable
 
     func onClipboardText(text: String) {
         onClipboard?(text)
+    }
+
+    func onDisplay(info: FfiDisplayInfo) {
+        onDisplayInfo?(info)
     }
 
     func onDisconnected(reason: String) {
@@ -180,12 +187,86 @@ public final class RcsClientController: ObservableObject {
     @Published public private(set) var bitrateLimit: UInt32 = 0
     @Published public private(set) var qualityError: String?
     private var sessionProfile = RcsProfileChoice.balanced
+    /// The picture height asked for, or 0 for the original size.
+    @Published public private(set) var maxHeight: UInt32 = 0
+
+    public func setMaxHeight(_ height: UInt32) {
+        guard let client, case .connected(let info) = state, info.canScale else { return }
+        do {
+            try client.setMaxHeight(height: height)
+            maxHeight = height
+            remember { $0.maxHeight = .init(value: height, insteadOf: request?.maxHeight ?? 0) }
+            qualityError = nil
+        } catch {
+            qualityError = "发送分辨率请求失败，请重试"
+        }
+    }
+
+    /// The host's desktop. Nil if the host does not let clients change its size.
+    @Published public private(set) var display: FfiDisplayInfo?
+    /// The desktop size asked for in this session.
+    @Published public private(set) var resolution = FfiResolution.original
+    /// The host has not answered the last request yet.
+    @Published public private(set) var isChangingResolution = false
+
+    public func setResolution(_ wanted: FfiResolution) {
+        guard let client, display != nil, case .connected = state else { return }
+        do {
+            try client.setResolution(wanted: wanted)
+            resolution = wanted
+            remember { $0.ffiResolution = wanted }
+            isChangingResolution = true
+            qualityError = nil
+        } catch {
+            qualityError = "发送分辨率请求失败，请重试"
+        }
+    }
+
+    /// Which computer this is, for settings that are kept for each.
+    public var deviceKey: String { request?.key ?? "" }
+
+    private func remember(_ change: (inout SessionChoices) -> Void) {
+        guard let key = request?.key else { return }
+        var choices = SessionChoices.load(key)
+        change(&choices)
+        choices.save(key)
+    }
+
+    /// Ends the session, because the computer is gone after this.
+    public func power(_ action: FfiPowerAction) {
+        guard let client, case .connected(let info) = state, info.canPower else { return }
+        do {
+            try client.power(action: action)
+        } catch {
+            qualityError = "发送电源请求失败，请重试"
+            return
+        }
+        let current = attempt
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, self.attempt == current else { return }
+            self.disconnect()
+        }
+    }
+
+    private func displayChanged(_ info: FfiDisplayInfo) {
+        let isFirst = display == nil
+        display = info
+        // After a reconnect the host may be a new one that knows nothing of the choice.
+        if isFirst && resolution != .original {
+            setResolution(resolution)
+            return
+        }
+        isChangingResolution = false
+        qualityError = info.error
+    }
 
     public func setBitrateLimit(_ kbps: UInt32) {
         guard let client, case .connected(let info) = state else { return }
         do {
             try client.updateConfig(fps: info.fps, bitrateKbps: kbps, profile: sessionProfile.ffiProfile)
             bitrateLimit = kbps
+            remember { $0.bitrate = .init(value: kbps, insteadOf: sessionProfile.defaultBitrateKbps) }
             qualityError = nil
         } catch {
             qualityError = "发送画质请求失败，请重试"
@@ -197,6 +278,8 @@ public final class RcsClientController: ObservableObject {
         // Keys held now would be released as other keys.
         didSet { if swapCommandAndControl != oldValue { releaseHeldInput() } }
     }
+    /// A Mac has its cursor in the picture, Windows leaves it out. Their system shortcuts differ too.
+    @Published public var hostIsMac = false
     private var heldInputs = HeldInputs()
     @Published public private(set) var lastClipboardNotice: String?
 
@@ -207,6 +290,7 @@ public final class RcsClientController: ObservableObject {
     private let gamepadMonitor = GamepadMonitor()
 
     private var client: RcsClient?
+    private var earlyDisplay: FfiDisplayInfo?
     private var callbackBridge: ClientCallbackBridge?
     private var statsTimer: Timer?
 
@@ -254,7 +338,8 @@ public final class RcsClientController: ObservableObject {
     }
 
     public var activeRoute: FfiConnectionRoute? {
-        state.session?.route
+        // A session that started through the relay can find a direct path later.
+        metrics.route ?? state.session?.route
     }
 
     public func listOnlinePeers(relayAddr: String, token: String) async throws -> [FfiPeerInfo] {
@@ -310,6 +395,7 @@ public final class RcsClientController: ObservableObject {
         token: String,
         clientName: String,
         profile: RcsProfileChoice,
+        maxHeight: UInt32 = 0,
         wallpaperKey: String? = nil
     ) {
         disconnect()
@@ -319,7 +405,7 @@ public final class RcsClientController: ObservableObject {
             return
         }
 
-        start(ConnectionRequest(profile: profile, key: wallpaperKey ?? "addr:" + trimmedAddr) { cancel, bridge in
+        start(ConnectionRequest(profile: profile, maxHeight: maxHeight, key: wallpaperKey ?? "addr:" + trimmedAddr) { cancel, bridge in
             try RcsClient.connect(
                 serverAddr: trimmedAddr,
                 token: token,
@@ -338,6 +424,7 @@ public final class RcsClientController: ObservableObject {
         token: String,
         clientName: String? = nil,
         profile: RcsProfileChoice,
+        maxHeight: UInt32 = 0,
         forceRelay: Bool = false,
         wallpaperKey: String? = nil
     ) {
@@ -356,7 +443,7 @@ public final class RcsClientController: ObservableObject {
         let trimmedName = clientName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedName = trimmedName.isEmpty ? Self.defaultClientName() : trimmedName
 
-        start(ConnectionRequest(profile: profile, key: wallpaperKey ?? "id:" + trimmedDeviceId) { cancel, bridge in
+        start(ConnectionRequest(profile: profile, maxHeight: maxHeight, key: wallpaperKey ?? "id:" + trimmedDeviceId) { cancel, bridge in
             try RcsClient.connectViaRelay(
                 relayAddr: trimmedRelay,
                 relayToken: relayToken,
@@ -380,7 +467,10 @@ public final class RcsClientController: ObservableObject {
         let profile = request.profile
         state = .connecting
         sessionProfile = profile
-        bitrateLimit = profile.defaultBitrateKbps
+        let choices = SessionChoices.load(request.key)
+        bitrateLimit = SessionChoices.current(choices.bitrate, setting: profile.defaultBitrateKbps)
+        maxHeight = SessionChoices.current(choices.maxHeight, setting: request.maxHeight)
+        resolution = choices.ffiResolution
         qualityError = nil
         #if os(iOS)
         // iPadOS does not lock the pointer here, so relative motion would drift away from the
@@ -395,6 +485,9 @@ public final class RcsClientController: ObservableObject {
 
     private func open(_ request: ConnectionRequest) {
         attempt += 1
+        display = nil
+        earlyDisplay = nil
+        isChangingResolution = false
         let current = attempt
         let key = request.key
         let connector = request.connector
@@ -440,6 +533,14 @@ public final class RcsClientController: ObservableObject {
             }
         }
 
+        bridge.onDisplayInfo = { [weak self] info in
+            Task { @MainActor [weak self] in
+                guard let self, self.attempt == current else { return }
+                // It can arrive before the connection is reported as open.
+                if self.client == nil { self.earlyDisplay = info } else { self.displayChanged(info) }
+            }
+        }
+
         bridge.onDisconnect = { [weak self] reason in
             Task { @MainActor [weak self] in
                 guard let self, self.attempt == current else { return }
@@ -475,8 +576,13 @@ public final class RcsClientController: ObservableObject {
                     self.audioPlayer.start()
                     self.gamepadMonitor.start()
                     self.startStatsTimer()
-                    if isBack && self.bitrateLimit != request.profile.defaultBitrateKbps {
+                    if self.bitrateLimit != request.profile.defaultBitrateKbps {
                         self.setBitrateLimit(self.bitrateLimit)
+                    }
+                    if self.maxHeight != 0 { self.setMaxHeight(self.maxHeight) }
+                    if let info = self.earlyDisplay {
+                        self.earlyDisplay = nil
+                        self.displayChanged(info)
                     }
                     try? connectedClient.requestKeyframe()
                 }
@@ -783,6 +889,7 @@ public final class RcsClientController: ObservableObject {
         next.videoFramesReceived = s.videoFramesReceived
         next.videoFramesDropped = s.videoFramesDropped
         next.audioFramesReceived = s.audioFramesReceived
+        next.route = s.route
         metrics = next
     }
 }

@@ -33,8 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub enum QuickAction {
     Limit(u32),
+    MaxHeight(u32),
     Refresh,
     ToggleAudio,
+    Power(rcs_protocol::PowerAction),
 }
 
 /// Drawn over the picture.
@@ -50,6 +52,8 @@ pub enum Notice {
 
 struct WindowState {
     can_switch: bool,
+    can_scale: bool,
+    can_power: bool,
     quick_tx: UnboundedSender<QuickAction>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     input_tx: UnboundedSender<InputEvent>,
@@ -116,6 +120,8 @@ pub fn run_window_loop(
     init_h: u32,
     input_tx: UnboundedSender<InputEvent>,
     can_switch: bool,
+    can_scale: bool,
+    can_power: bool,
     quick_tx: UnboundedSender<QuickAction>,
     on_ready: impl FnOnce(ClientWindowHandle) + Send + 'static,
 ) -> Result<()> {
@@ -161,6 +167,8 @@ pub fn run_window_loop(
                 latest_frame: latest_frame.clone(),
                 input_tx,
                 can_switch,
+                can_scale,
+                can_power,
                 quick_tx,
                 gaming_lock: false,
                 held: HeldInputs::default(),
@@ -470,13 +478,22 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
         (4, "均衡 · 12 Mbps"),
         (5, "高清 · 20 Mbps"),
         (0, ""),
+        (20, "原画分辨率"),
+        (21, "最高 1440p"),
+        (22, "最高 1080p"),
+        (23, "最高 720p"),
+        (0, ""),
         (10, "切换到下一台显示器"),
         (6, "刷新画面"),
         (7, "切换静音"),
         (8, "切换指针锁定    F9"),
+        (11, "让对方电脑睡眠…"),
+        (12, "重启对方电脑…"),
         (9, "断开连接"),
     ] {
         if id == 10 && !windows_map().lock().unwrap().get(&key).is_some_and(|s| s.can_switch) { continue; }
+        if (11..=12).contains(&id) && !windows_map().lock().unwrap().get(&key).is_some_and(|s| s.can_power) { continue; }
+        if id >= 20 && !windows_map().lock().unwrap().get(&key).is_some_and(|s| s.can_scale) { continue; }
         let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
         let _ = AppendMenuW(menu, flags, id, PCWSTR(to_wide(label).as_ptr()));
     }
@@ -489,7 +506,14 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
     }
     let action = match id {
         1..=5 => QuickAction::Limit([0, 4000, 8000, 12000, 20000][id as usize - 1]),
+        20..=23 => QuickAction::MaxHeight([0, 1440, 1080, 720][id as usize - 20]),
         10 => return send_ev(key, InputEvent::NextDisplay),
+        11 if confirmed(hwnd, "对方电脑会进入睡眠，连接随即断开。\n\n睡眠后无法远程唤醒，需要有人在电脑前按键盘或电源键。确定吗？") => {
+            QuickAction::Power(rcs_protocol::PowerAction::Sleep)
+        }
+        12 if confirmed(hwnd, "对方电脑会重新启动，连接随即断开。请先保存文件；有未保存的内容时，重启可能停下来等人处理。\n\n重启后需要登录系统并运行 RCS，才能再次连接。确定吗？") => {
+            QuickAction::Power(rcs_protocol::PowerAction::Restart)
+        }
         6 => QuickAction::Refresh,
         7 => QuickAction::ToggleAudio,
         8 => return toggle_gaming_lock(hwnd, key),
@@ -502,6 +526,12 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
     if let Some(state) = windows_map().lock().unwrap().get(&key) {
         let _ = state.quick_tx.send(action);
     }
+}
+
+unsafe fn confirmed(hwnd: HWND, question: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+    let (text, title) = (to_wide(question), to_wide("RCS"));
+    MessageBoxW(hwnd, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
 }
 
 fn is_reconnecting(key: isize) -> bool {

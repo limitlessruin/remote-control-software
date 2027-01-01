@@ -876,6 +876,8 @@ public protocol RcsClientProtocol : AnyObject {
     
     func disconnect() 
     
+    func power(action: FfiPowerAction) throws 
+    
     func requestKeyframe() throws 
     
     func sendClipboard(text: String) throws 
@@ -883,6 +885,16 @@ public protocol RcsClientProtocol : AnyObject {
     func sendInput(event: FfiInputEvent) throws 
     
     func sessionInfo()  -> FfiSessionInfo
+    
+    /**
+     * Asks the host for a smaller picture. 0 is the original size.
+     */
+    func setMaxHeight(height: UInt32) throws 
+    
+    /**
+     * Changes the host's desktop until this client leaves. Only after `on_display`.
+     */
+    func setResolution(wanted: FfiResolution) throws 
     
     func stats()  -> FfiClientStats
     
@@ -975,6 +987,13 @@ open func disconnect() {try! rustCall() {
 }
 }
     
+open func power(action: FfiPowerAction)throws  {try rustCallWithError(FfiConverterTypeRcsError.lift) {
+    uniffi_rcs_ffi_fn_method_rcsclient_power(self.uniffiClonePointer(),
+        FfiConverterTypeFfiPowerAction.lower(action),$0
+    )
+}
+}
+    
 open func requestKeyframe()throws  {try rustCallWithError(FfiConverterTypeRcsError.lift) {
     uniffi_rcs_ffi_fn_method_rcsclient_request_keyframe(self.uniffiClonePointer(),$0
     )
@@ -1000,6 +1019,26 @@ open func sessionInfo() -> FfiSessionInfo {
     uniffi_rcs_ffi_fn_method_rcsclient_session_info(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Asks the host for a smaller picture. 0 is the original size.
+     */
+open func setMaxHeight(height: UInt32)throws  {try rustCallWithError(FfiConverterTypeRcsError.lift) {
+    uniffi_rcs_ffi_fn_method_rcsclient_set_max_height(self.uniffiClonePointer(),
+        FfiConverterUInt32.lower(height),$0
+    )
+}
+}
+    
+    /**
+     * Changes the host's desktop until this client leaves. Only after `on_display`.
+     */
+open func setResolution(wanted: FfiResolution)throws  {try rustCallWithError(FfiConverterTypeRcsError.lift) {
+    uniffi_rcs_ffi_fn_method_rcsclient_set_resolution(self.uniffiClonePointer(),
+        FfiConverterTypeFfiResolution.lower(wanted),$0
+    )
+}
 }
     
 open func stats() -> FfiClientStats {
@@ -1101,6 +1140,11 @@ public protocol RcsHostProtocol : AnyObject {
      * The bitrate the encoder should use now, or 0 before a maximum is set.
      */
     func videoBitrateKbps()  -> UInt32
+    
+    /**
+     * The height to shrink the picture to now, or 0 for the original size.
+     */
+    func videoMaxHeight()  -> UInt32
     
 }
 
@@ -1262,6 +1306,16 @@ open func videoBitrateKbps() -> UInt32 {
 })
 }
     
+    /**
+     * The height to shrink the picture to now, or 0 for the original size.
+     */
+open func videoMaxHeight() -> UInt32 {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+    uniffi_rcs_ffi_fn_method_rcshost_video_max_height(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 
 }
 
@@ -1404,14 +1458,22 @@ public struct FfiClientStats {
     public var videoFramesReceived: UInt64
     public var videoFramesDropped: UInt64
     public var audioFramesReceived: UInt64
+    /**
+     * The way the session takes now. It can change while connected.
+     */
+    public var route: FfiConnectionRoute
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(rttUs: UInt64, videoFramesReceived: UInt64, videoFramesDropped: UInt64, audioFramesReceived: UInt64) {
+    public init(rttUs: UInt64, videoFramesReceived: UInt64, videoFramesDropped: UInt64, audioFramesReceived: UInt64, 
+        /**
+         * The way the session takes now. It can change while connected.
+         */route: FfiConnectionRoute) {
         self.rttUs = rttUs
         self.videoFramesReceived = videoFramesReceived
         self.videoFramesDropped = videoFramesDropped
         self.audioFramesReceived = audioFramesReceived
+        self.route = route
     }
 }
 
@@ -1431,6 +1493,9 @@ extension FfiClientStats: Equatable, Hashable {
         if lhs.audioFramesReceived != rhs.audioFramesReceived {
             return false
         }
+        if lhs.route != rhs.route {
+            return false
+        }
         return true
     }
 
@@ -1439,6 +1504,7 @@ extension FfiClientStats: Equatable, Hashable {
         hasher.combine(videoFramesReceived)
         hasher.combine(videoFramesDropped)
         hasher.combine(audioFramesReceived)
+        hasher.combine(route)
     }
 }
 
@@ -1453,7 +1519,8 @@ public struct FfiConverterTypeFfiClientStats: FfiConverterRustBuffer {
                 rttUs: FfiConverterUInt64.read(from: &buf), 
                 videoFramesReceived: FfiConverterUInt64.read(from: &buf), 
                 videoFramesDropped: FfiConverterUInt64.read(from: &buf), 
-                audioFramesReceived: FfiConverterUInt64.read(from: &buf)
+                audioFramesReceived: FfiConverterUInt64.read(from: &buf), 
+                route: FfiConverterTypeFfiConnectionRoute.read(from: &buf)
         )
     }
 
@@ -1462,6 +1529,7 @@ public struct FfiConverterTypeFfiClientStats: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.videoFramesReceived, into: &buf)
         FfiConverterUInt64.write(value.videoFramesDropped, into: &buf)
         FfiConverterUInt64.write(value.audioFramesReceived, into: &buf)
+        FfiConverterTypeFfiConnectionRoute.write(value.route, into: &buf)
     }
 }
 
@@ -1478,6 +1546,97 @@ public func FfiConverterTypeFfiClientStats_lift(_ buf: RustBuffer) throws -> Ffi
 #endif
 public func FfiConverterTypeFfiClientStats_lower(_ value: FfiClientStats) -> RustBuffer {
     return FfiConverterTypeFfiClientStats.lower(value)
+}
+
+
+/**
+ * The host's desktop, whose size the client may choose.
+ */
+public struct FfiDisplayInfo {
+    public var current: FfiSize
+    public var original: FfiSize
+    public var sizes: [FfiSize]
+    /**
+     * Why the last request was not met, or not exactly.
+     */
+    public var error: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(current: FfiSize, original: FfiSize, sizes: [FfiSize], 
+        /**
+         * Why the last request was not met, or not exactly.
+         */error: String?) {
+        self.current = current
+        self.original = original
+        self.sizes = sizes
+        self.error = error
+    }
+}
+
+
+
+extension FfiDisplayInfo: Equatable, Hashable {
+    public static func ==(lhs: FfiDisplayInfo, rhs: FfiDisplayInfo) -> Bool {
+        if lhs.current != rhs.current {
+            return false
+        }
+        if lhs.original != rhs.original {
+            return false
+        }
+        if lhs.sizes != rhs.sizes {
+            return false
+        }
+        if lhs.error != rhs.error {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(current)
+        hasher.combine(original)
+        hasher.combine(sizes)
+        hasher.combine(error)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDisplayInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDisplayInfo {
+        return
+            try FfiDisplayInfo(
+                current: FfiConverterTypeFfiSize.read(from: &buf), 
+                original: FfiConverterTypeFfiSize.read(from: &buf), 
+                sizes: FfiConverterSequenceTypeFfiSize.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDisplayInfo, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiSize.write(value.current, into: &buf)
+        FfiConverterTypeFfiSize.write(value.original, into: &buf)
+        FfiConverterSequenceTypeFfiSize.write(value.sizes, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDisplayInfo_lift(_ buf: RustBuffer) throws -> FfiDisplayInfo {
+    return try FfiConverterTypeFfiDisplayInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDisplayInfo_lower(_ value: FfiDisplayInfo) -> RustBuffer {
+    return FfiConverterTypeFfiDisplayInfo.lower(value)
 }
 
 
@@ -1695,6 +1854,14 @@ public func FfiConverterTypeFfiPeerInfo_lower(_ value: FfiPeerInfo) -> RustBuffe
 
 public struct FfiSessionInfo {
     public var canSwitchDisplay: Bool
+    /**
+     * Whether `set_max_height` has an effect.
+     */
+    public var canScale: Bool
+    /**
+     * Whether `power` may be used.
+     */
+    public var canPower: Bool
     public var hostName: String
     public var width: UInt32
     public var height: UInt32
@@ -1704,8 +1871,16 @@ public struct FfiSessionInfo {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(canSwitchDisplay: Bool, hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, route: FfiConnectionRoute) {
+    public init(canSwitchDisplay: Bool, 
+        /**
+         * Whether `set_max_height` has an effect.
+         */canScale: Bool, 
+        /**
+         * Whether `power` may be used.
+         */canPower: Bool, hostName: String, width: UInt32, height: UInt32, fps: UInt32, videoCodec: FfiMediaCodec, route: FfiConnectionRoute) {
         self.canSwitchDisplay = canSwitchDisplay
+        self.canScale = canScale
+        self.canPower = canPower
         self.hostName = hostName
         self.width = width
         self.height = height
@@ -1720,6 +1895,12 @@ public struct FfiSessionInfo {
 extension FfiSessionInfo: Equatable, Hashable {
     public static func ==(lhs: FfiSessionInfo, rhs: FfiSessionInfo) -> Bool {
         if lhs.canSwitchDisplay != rhs.canSwitchDisplay {
+            return false
+        }
+        if lhs.canScale != rhs.canScale {
+            return false
+        }
+        if lhs.canPower != rhs.canPower {
             return false
         }
         if lhs.hostName != rhs.hostName {
@@ -1745,6 +1926,8 @@ extension FfiSessionInfo: Equatable, Hashable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(canSwitchDisplay)
+        hasher.combine(canScale)
+        hasher.combine(canPower)
         hasher.combine(hostName)
         hasher.combine(width)
         hasher.combine(height)
@@ -1763,6 +1946,8 @@ public struct FfiConverterTypeFfiSessionInfo: FfiConverterRustBuffer {
         return
             try FfiSessionInfo(
                 canSwitchDisplay: FfiConverterBool.read(from: &buf), 
+                canScale: FfiConverterBool.read(from: &buf), 
+                canPower: FfiConverterBool.read(from: &buf), 
                 hostName: FfiConverterString.read(from: &buf), 
                 width: FfiConverterUInt32.read(from: &buf), 
                 height: FfiConverterUInt32.read(from: &buf), 
@@ -1774,6 +1959,8 @@ public struct FfiConverterTypeFfiSessionInfo: FfiConverterRustBuffer {
 
     public static func write(_ value: FfiSessionInfo, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.canSwitchDisplay, into: &buf)
+        FfiConverterBool.write(value.canScale, into: &buf)
+        FfiConverterBool.write(value.canPower, into: &buf)
         FfiConverterString.write(value.hostName, into: &buf)
         FfiConverterUInt32.write(value.width, into: &buf)
         FfiConverterUInt32.write(value.height, into: &buf)
@@ -1796,6 +1983,72 @@ public func FfiConverterTypeFfiSessionInfo_lift(_ buf: RustBuffer) throws -> Ffi
 #endif
 public func FfiConverterTypeFfiSessionInfo_lower(_ value: FfiSessionInfo) -> RustBuffer {
     return FfiConverterTypeFfiSessionInfo.lower(value)
+}
+
+
+public struct FfiSize {
+    public var width: UInt32
+    public var height: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(width: UInt32, height: UInt32) {
+        self.width = width
+        self.height = height
+    }
+}
+
+
+
+extension FfiSize: Equatable, Hashable {
+    public static func ==(lhs: FfiSize, rhs: FfiSize) -> Bool {
+        if lhs.width != rhs.width {
+            return false
+        }
+        if lhs.height != rhs.height {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(width)
+        hasher.combine(height)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSize: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSize {
+        return
+            try FfiSize(
+                width: FfiConverterUInt32.read(from: &buf), 
+                height: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSize, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.width, into: &buf)
+        FfiConverterUInt32.write(value.height, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSize_lift(_ buf: RustBuffer) throws -> FfiSize {
+    return try FfiConverterTypeFfiSize.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSize_lower(_ value: FfiSize) -> RustBuffer {
+    return FfiConverterTypeFfiSize.lower(value)
 }
 
 
@@ -2325,6 +2578,150 @@ extension FfiMouseButton: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum FfiPowerAction {
+    
+    case sleep
+    case restart
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPowerAction: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPowerAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPowerAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .sleep
+        
+        case 2: return .restart
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiPowerAction, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .sleep:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .restart:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPowerAction_lift(_ buf: RustBuffer) throws -> FfiPowerAction {
+    return try FfiConverterTypeFfiPowerAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPowerAction_lower(_ value: FfiPowerAction) -> RustBuffer {
+    return FfiConverterTypeFfiPowerAction.lower(value)
+}
+
+
+
+extension FfiPowerAction: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum FfiResolution {
+    
+    case original
+    /**
+     * The shape of this device's screen.
+     */
+    case shape(size: FfiSize
+    )
+    case listed(size: FfiSize
+    )
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiResolution: FfiConverterRustBuffer {
+    typealias SwiftType = FfiResolution
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiResolution {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .original
+        
+        case 2: return .shape(size: try FfiConverterTypeFfiSize.read(from: &buf)
+        )
+        
+        case 3: return .listed(size: try FfiConverterTypeFfiSize.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiResolution, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .original:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .shape(size):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeFfiSize.write(size, into: &buf)
+            
+        
+        case let .listed(size):
+            writeInt(&buf, Int32(3))
+            FfiConverterTypeFfiSize.write(size, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiResolution_lift(_ buf: RustBuffer) throws -> FfiResolution {
+    return try FfiConverterTypeFfiResolution.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiResolution_lower(_ value: FfiResolution) -> RustBuffer {
+    return FfiConverterTypeFfiResolution.lower(value)
+}
+
+
+
+extension FfiResolution: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum FfiStreamProfile {
     
     case office
@@ -2479,6 +2876,11 @@ public protocol RcsClientCallback : AnyObject {
     
     func onClipboardText(text: String) 
     
+    /**
+     * `set_resolution` may be used from now on. Comes again after every change.
+     */
+    func onDisplay(info: FfiDisplayInfo) 
+    
     func onDisconnected(reason: String) 
     
 }
@@ -2617,6 +3019,30 @@ fileprivate struct UniffiCallbackInterfaceRcsClientCallback {
                 writeReturn: writeReturn
             )
         },
+        onDisplay: { (
+            uniffiHandle: UInt64,
+            info: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceRcsClientCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onDisplay(
+                     info: try FfiConverterTypeFfiDisplayInfo.lift(info)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
         onDisconnected: { (
             uniffiHandle: UInt64,
             reason: RustBuffer,
@@ -2711,6 +3137,8 @@ public protocol RcsHostCallback : AnyObject {
     func onInput(event: FfiInputEvent) 
     
     func onRequestKeyframe() 
+    
+    func onPower(action: FfiPowerAction) 
     
     func onClipboardText(text: String) 
     
@@ -2811,6 +3239,30 @@ fileprivate struct UniffiCallbackInterfaceRcsHostCallback {
                     throw UniffiInternalError.unexpectedStaleHandle
                 }
                 return uniffiObj.onRequestKeyframe(
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onPower: { (
+            uniffiHandle: UInt64,
+            action: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceRcsHostCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onPower(
+                     action: try FfiConverterTypeFfiPowerAction.lift(action)
                 )
             }
 
@@ -2977,6 +3429,31 @@ fileprivate struct FfiConverterSequenceTypeFfiPeerInfo: FfiConverterRustBuffer {
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiSize: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiSize]
+
+    public static func write(_ value: [FfiSize], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiSize.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiSize] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiSize]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiSize.read(from: &buf))
+        }
+        return seq
+    }
+}
 public func listOnlinePeers(relayAddr: String, token: String)throws  -> [FfiPeerInfo] {
     return try  FfiConverterSequenceTypeFfiPeerInfo.lift(try rustCallWithError(FfiConverterTypeRcsError.lift) {
     uniffi_rcs_ffi_fn_func_list_online_peers(
@@ -3019,6 +3496,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_method_rcsclient_disconnect() != 28770) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_method_rcsclient_power() != 56717) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_method_rcsclient_request_keyframe() != 57835) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3029,6 +3509,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcsclient_session_info() != 47255) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_rcsclient_set_max_height() != 9754) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_rcsclient_set_resolution() != 41482) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcsclient_stats() != 4770) {
@@ -3064,6 +3550,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_method_rcshost_video_bitrate_kbps() != 39056) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_rcs_ffi_checksum_method_rcshost_video_max_height() != 41075) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_rcs_ffi_checksum_constructor_connectcancel_new() != 32655) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3097,7 +3586,10 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_clipboard_text() != 5990) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_disconnected() != 5739) {
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_display() != 10613) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_disconnected() != 11453) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_rcs_ffi_checksum_method_rcshostcallback_on_client_connected() != 29446) {
@@ -3112,7 +3604,10 @@ private var initializationResult: InitializationResult = {
     if (uniffi_rcs_ffi_checksum_method_rcshostcallback_on_request_keyframe() != 42535) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_rcs_ffi_checksum_method_rcshostcallback_on_clipboard_text() != 44935) {
+    if (uniffi_rcs_ffi_checksum_method_rcshostcallback_on_power() != 23096) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_rcs_ffi_checksum_method_rcshostcallback_on_clipboard_text() != 7685) {
         return InitializationResult.apiChecksumMismatch
     }
 

@@ -16,9 +16,20 @@ export type ToolEvent =
   | { type: "progress"; id: number; bytes: number }
   | { type: "end"; id: number; data: Listing | "done" | "cancelled" | null; error?: string };
 
+export interface PickedUploadItem {
+  stagingId: string;
+  name: string;
+  size: number;
+}
+
+export type MobileFilesEvent =
+  | { type: "picked"; items: PickedUploadItem[]; errors?: string[] }
+  | { type: "interrupted"; reason: string };
+
 declare global {
   interface Window {
     __rcsTools?: (events: ToolEvent[]) => void;
+    __rcsMobileFiles?: (event: MobileFilesEvent) => void;
   }
 }
 

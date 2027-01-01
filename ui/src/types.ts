@@ -28,6 +28,8 @@ export interface UnifiedDevice {
   directAddr?: string | null;
   token: string;
   profile: StreamProfile;
+  /** 画面最高多少行；0 或没有表示原画 */
+  maxHeight?: number;
   savedId?: string | null;
 }
 
@@ -79,7 +81,8 @@ export interface RcsConfig {
   hostFps: number;
   hostBitrateKbps: number;
   hostAudio: boolean;
-  autoStartHost: boolean;
+  /** 手机和平板没有 */
+  launchAtLogin?: boolean;
 }
 
 export interface RcsAppState {
@@ -105,6 +108,9 @@ export type NativeAction =
   | { type: "dragWindow" | "minimizeWindow" | "closeWindow" }
   | { type: "getWallpaper"; payload: { id: string } }
   | { type: "tools"; payload: { text: string } }
+  | { type: "pickUpload"; payload: { kind: "photos" | "files" } }
+  | { type: "shareDownloadedFile"; payload: { name: string } }
+  | { type: "discardUpload"; payload: { id: string } }
   | { type: "getState" }
   | { type: "refreshPeers"; silent?: boolean }
   | { type: "toggleHost" }
@@ -116,6 +122,7 @@ export type NativeAction =
         directAddr?: string | null;
         token: string;
         profile: StreamProfile;
+        maxHeight?: number;
         forceRelay: boolean;
         name?: string;
       };

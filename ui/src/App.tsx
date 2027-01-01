@@ -1,4 +1,4 @@
-import { ProfilePicker, PROFILES } from "./DeviceOptions";
+import { HEIGHTS, ProfilePicker, PROFILES, ResolutionPicker } from "./DeviceOptions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -72,6 +72,13 @@ function PlatformIcon({
 function readPreferences(): Record<string, StreamProfile> {
   try {
     const result = JSON.parse(localStorage.getItem("rcs.profiles") ?? "{}");
+    return result && typeof result === "object" ? result : {};
+  } catch { return {}; }
+}
+
+function readHeights(): Record<string, number> {
+  try {
+    const result = JSON.parse(localStorage.getItem("rcs.heights") ?? "{}");
     return result && typeof result === "object" ? result : {};
   } catch { return {}; }
 }
@@ -162,6 +169,14 @@ export function App() {
     setPreferences(updated);
     try { localStorage.setItem("rcs.profiles", JSON.stringify(updated)); }
     catch { showToast("画质选择仅在本次使用期间有效"); }
+  };
+
+  const [heights, setHeights] = useState(readHeights);
+  const chooseHeight = (dev: UnifiedDevice, height: number) => {
+    const updated = { ...heights, [preferenceKey(dev)]: height };
+    setHeights(updated);
+    try { localStorage.setItem("rcs.heights", JSON.stringify(updated)); }
+    catch { showToast("画面清晰度选择仅在本次使用期间有效"); }
   };
 
   // Assist form local state
@@ -328,9 +343,14 @@ export function App() {
 
     return list.map(dev => {
       const choice = preferences[preferenceKey(dev)];
-      return PROFILES.some(p => p.value === choice) ? { ...dev, profile: choice } : dev;
+      const height = heights[preferenceKey(dev)];
+      return {
+        ...dev,
+        profile: PROFILES.some(p => p.value === choice) ? choice : dev.profile,
+        maxHeight: HEIGHTS.some(h => h.value === height) ? height : 0,
+      };
     });
-  }, [preferences, state.onlinePeers, state.savedDevices, state.host, state.config.token, state.config.hostPort]);
+  }, [preferences, heights, state.onlinePeers, state.savedDevices, state.host, state.config.token, state.config.hostPort]);
 
   useEffect(() => {
     if (!mobile && nav.kind === "device" && !devices.some(d => d.key === nav.key)) {
@@ -430,6 +450,7 @@ export function App() {
       directAddr: dev.directAddr ?? null,
       token: dev.token || state.config.token,
       profile: profileOverride ?? dev.profile,
+      maxHeight: dev.maxHeight ?? 0,
       forceRelay: state.config.forceRelay,
       name: dev.name,
     });
@@ -575,6 +596,7 @@ export function App() {
         )}
 
         <ProfilePicker device={dev} select={chooseProfile} busy={connecting} />
+        <ResolutionPicker device={dev} select={chooseHeight} busy={connecting} />
 
         <div className="device-strip">
           <span className="strip-route">{routeBadgeFor(dev)}</span>
@@ -1218,16 +1240,22 @@ export function App() {
           {state.host.supported && (
             <div className="form-row">
               <span className="form-label">启动行为</span>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={state.config.autoStartHost}
-                  onChange={(e) =>
-                    updateConfig({ autoStartHost: e.target.checked })
-                  }
-                />
-                <span>打开 RCS 时自动开启本机被控</span>
-              </label>
+              {state.config.launchAtLogin !== undefined && (
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={state.config.launchAtLogin}
+                    onChange={(e) =>
+                      updateConfig({ launchAtLogin: e.target.checked })
+                    }
+                  />
+                  <span>开机登录后自动启动 RCS（在后台运行）</span>
+                </label>
+              )}
+              <small>
+                “允许控制本机”会记住上次的状态，下次打开 RCS 时自动恢复。关闭窗口后 RCS 会留在{state.platform === "macos" ? "菜单栏" : "托盘"}
+                继续运行，要退出请点那里的图标。
+              </small>
             </div>
           )}
         </div>
@@ -1386,6 +1414,7 @@ export function App() {
           startConnect={startConnect}
           cancelConnect={cancelConnect}
           chooseProfile={chooseProfile}
+          chooseHeight={chooseHeight}
           updateConfig={updateConfig}
           copy={copyWithToast}
           logs={renderLogs}

@@ -17,7 +17,8 @@ pub struct DxgiCapturer {
     pub bounds: windows::Win32::Foundation::RECT,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
+    /// None after it could not be made again.
+    duplication: Option<IDXGIOutputDuplication>,
     staging: ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
@@ -54,7 +55,7 @@ impl DxgiCapturer {
                 bounds,
                 device,
                 context,
-                duplication,
+                duplication: Some(duplication),
                 staging,
                 width,
                 height,
@@ -104,6 +105,16 @@ impl DxgiCapturer {
         Ok((duplication, staging, width, height, bounds))
     }
 
+    /// Such as `\\\\.\\DISPLAY1`.
+    pub fn device_name(&self) -> Result<String> {
+        unsafe {
+            let device: IDXGIDevice = self.device.cast()?;
+            let name = device.GetAdapter()?.EnumOutputs(self.monitor_index)?.GetDesc()?.DeviceName;
+            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            Ok(String::from_utf16_lossy(&name[..end]))
+        }
+    }
+
     pub fn next_display(&self) -> Result<Option<Self>> {
         unsafe {
             let device: IDXGIDevice = self.device.cast()?;
@@ -120,10 +131,12 @@ impl DxgiCapturer {
     }
 
     pub fn recreate(&mut self) -> Result<()> {
+        // Windows allows only one for each screen.
+        self.duplication = None;
         unsafe {
             let (duplication, staging, width, height, bounds) =
                 Self::create_duplication(&self.device, self.monitor_index)?;
-            self.duplication = duplication;
+            self.duplication = Some(duplication);
             self.staging = staging;
             self.bounds = bounds;
             self.width = width;
@@ -135,22 +148,31 @@ impl DxgiCapturer {
 
     /// Captures a new frame if available within `timeout_ms`. Returns `Ok(None)` on timeout.
     pub fn capture_frame(&mut self, timeout_ms: u32) -> Result<Option<(&[u8], u32, u32)>> {
+        if self.duplication.is_none() {
+            self.recreate()?;
+        }
+        let duplication = self.duplication.clone().context("no screen capture")?;
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            let hr = self
-                .duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource);
+            let hr = duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource);
 
             if let Err(err) = hr {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(None);
                 }
                 if err.code() == DXGI_ERROR_ACCESS_LOST {
+                    drop(duplication);
                     self.recreate()?;
                     return Ok(None);
                 }
                 return Err(err.into());
+            }
+
+            // Only the pointer moved. The picture may be black then, as it is at the start.
+            if frame_info.LastPresentTime == 0 {
+                let _ = duplication.ReleaseFrame();
+                return Ok(None);
             }
 
             let res = (|| -> Result<()> {
@@ -175,7 +197,7 @@ impl DxgiCapturer {
                 Ok(())
             })();
 
-            let _ = self.duplication.ReleaseFrame();
+            let _ = duplication.ReleaseFrame();
             res?;
             Ok(Some((&self.bgra_buf, self.width, self.height)))
         }
@@ -184,5 +206,61 @@ impl DxgiCapturer {
     /// Returns the last captured BGRA buffer with dimensions (useful when forcing a keyframe on static desktop).
     pub fn last_frame(&self) -> (&[u8], u32, u32) {
         (&self.bgra_buf, self.width, self.height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn brightness(bgra: &[u8]) -> u64 {
+        let pixels = bgra.chunks_exact(4).step_by(997);
+        let count = pixels.len() as u64;
+        pixels.map(|p| (u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])) / 3).sum::<u64>() / count.max(1)
+    }
+
+    fn watch(capturer: &mut DxgiCapturer, what: &str) {
+        let (since, mut fresh) = (Instant::now(), Vec::new());
+        while since.elapsed() < Duration::from_secs(2) {
+            if let Some((picture, ..)) = capturer.capture_frame(16).unwrap() {
+                fresh.push((since.elapsed().as_millis(), brightness(picture)));
+            }
+        }
+        println!("{what}: {} fresh, first {:?}, last {}", fresh.len(), fresh.iter().take(4).collect::<Vec<_>>(),
+            brightness(capturer.last_frame().0));
+    }
+
+    /// Only looks. Needs the signed-in desktop.
+    #[test]
+    #[ignore]
+    fn sees_a_still_desktop() {
+        let mut capturer = DxgiCapturer::new(0).unwrap();
+        watch(&mut capturer, "new");
+        capturer.recreate().unwrap();
+        watch(&mut capturer, "again");
+        std::thread::sleep(Duration::from_secs(1));
+        capturer.recreate().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        watch(&mut capturer, "after a wait");
+        unsafe {
+            use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
+            let _ = RedrawWindow(None, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+        watch(&mut capturer, "after a redraw");
+
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let (w, h) = (capturer.width, capturer.height);
+        let mut encoder = crate::host::encoder::MfH264Encoder::new(w, h, 60, 12_000).unwrap();
+        let mut decoder = crate::client::decoder::MfH264Decoder::new(w, h).unwrap();
+        let (mut sent, mut shown) = (0, Vec::new());
+        for i in 0..40 {
+            let _ = capturer.capture_frame(16).unwrap();
+            for frame in encoder.encode_bgra(capturer.last_frame().0, w, h, i % 10 == 0).unwrap() {
+                sent += 1;
+                if let Some(picture) = decoder.decode(&frame.data).unwrap() { shown.push(brightness(&picture.bgra)) }
+            }
+        }
+        println!("{sent} encoded, shown {shown:?}");
     }
 }

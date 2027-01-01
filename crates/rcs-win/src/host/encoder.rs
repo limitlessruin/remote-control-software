@@ -2,11 +2,11 @@ use anyhow::{Context, Result};
 use std::ptr;
 use windows::core::{GUID, Interface, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264EncoderMFT, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    CLSID_MSH264EncoderMFT, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
     IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
@@ -46,14 +46,15 @@ pub struct MfH264Encoder {
     fps: u32,
     frame_index: u64,
     nv12_buf: Vec<u8>,
+    scaled: Vec<u8>,
     cached_sps_pps: Vec<u8>,
     provides_samples: bool,
 }
 
 impl MfH264Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
-        // Ensure even dimensions for NV12 / H.264
-        let width = width & !1;
+        // NVIDIA's encoder reads rows of 16 pixels, and shows noise with other widths.
+        let width = (width & !15).max(16);
         let height = height & !1;
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).context("MFStartup failed")?;
@@ -129,6 +130,7 @@ impl MfH264Encoder {
                 fps,
                 frame_index: 0,
                 nv12_buf: vec![0u8; (width * height * 3 / 2) as usize],
+                scaled: Vec::new(),
                 cached_sps_pps: Vec::new(),
                 provides_samples,
             })
@@ -213,6 +215,13 @@ impl MfH264Encoder {
     ) -> Result<Vec<EncodedFrame>> {
         if force_keyframe {
             self.force_keyframe();
+        }
+        let (mut bgra, mut src_width, mut src_height) = (bgra, src_width, src_height);
+        if (src_width, src_height) != (self.width, self.height) && src_width >= self.width && src_height >= self.height {
+            self.scaled.resize((self.width * self.height * 4) as usize, 0);
+            let size = |w: u32, h: u32| (w as usize, h as usize);
+            shrink_bgra(bgra, size(src_width, src_height), &mut self.scaled, size(self.width, self.height));
+            (bgra, src_width, src_height) = (&self.scaled, self.width, self.height);
         }
         bgra_to_nv12(
             bgra,
@@ -312,8 +321,8 @@ impl MfH264Encoder {
         let mut status = 0u32;
         let hr = self.mft.ProcessOutput(0, &mut output_buffers, &mut status);
 
-        let taken_sample = std::mem::ManuallyDrop::into_inner(output_buffers[0].pSample.clone());
-        let _ = std::mem::ManuallyDrop::into_inner(output_buffers[0].pEvents.clone());
+        let taken_sample = std::mem::ManuallyDrop::take(&mut output_buffers[0].pSample);
+        let _ = std::mem::ManuallyDrop::take(&mut output_buffers[0].pEvents);
 
         if let Err(err) = hr {
             if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
@@ -360,6 +369,11 @@ impl Drop for MfH264Encoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            // Graphics cards run only a few encoders, and keep one until it is shut down.
+            if let Ok(shutdown) = self.mft.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
         }
     }
 }
@@ -418,6 +432,42 @@ fn scan_h264_nals(data: &[u8], cached_sps_pps: &mut Vec<u8>) -> (bool, bool) {
 }
 
 /// Fast integer BGRA -> NV12 conversion (BT.601 studio swing).
+/// Bilinear, which keeps small text readable down to half the size.
+pub fn shrink_bgra(src: &[u8], (sw, sh): (usize, usize), dst: &mut [u8], (w, h): (usize, usize)) {
+    // The pixel before the sampled point, and the weight of the next one in 1/256.
+    let place = |i: usize, from: usize, to: usize| {
+        let at = ((2 * i + 1) * from * 128 / to).saturating_sub(128);
+        let first = (at >> 8).min(from - 1);
+        (first, (first + 1).min(from - 1), (at & 255) as u32)
+    };
+    let columns: Vec<_> = (0..w).map(|x| place(x, sw, w)).collect();
+    // Two colours at a time.
+    let mix = |a: u32, b: u32, t: u32| {
+        const M: u32 = 0x00FF_00FF;
+        let low = ((a & M) * (256 - t) + (b & M) * t) >> 8 & M;
+        let high = ((a >> 8 & M) * (256 - t) + (b >> 8 & M) * t) & !M;
+        low | high
+    };
+    let strip = h.div_ceil(4);
+    std::thread::scope(|scope| {
+        for (n, rows) in dst[..w * h * 4].chunks_mut(strip * w * 4).enumerate() {
+            let columns = &columns;
+            scope.spawn(move || {
+                for (y, out) in rows.chunks_exact_mut(w * 4).enumerate() {
+                    let (top, bottom, ty) = place(n * strip + y, sh, h);
+                    let (top, bottom) = (&src[top * sw * 4..][..sw * 4], &src[bottom * sw * 4..][..sw * 4]);
+                    let pixel = |row: &[u8], x: usize| u32::from_le_bytes(row[x * 4..x * 4 + 4].try_into().unwrap());
+                    for (out, &(x0, x1, tx)) in out.chunks_exact_mut(4).zip(columns) {
+                        let upper = mix(pixel(top, x0), pixel(top, x1), tx);
+                        let lower = mix(pixel(bottom, x0), pixel(bottom, x1), tx);
+                        out.copy_from_slice(&mix(upper, lower, ty).to_le_bytes());
+                    }
+                }
+            });
+        }
+    });
+}
+
 pub fn bgra_to_nv12(
     bgra: &[u8],
     src_w: usize,
@@ -486,7 +536,19 @@ pub fn bgra_to_nv12(
 
 #[cfg(test)]
 mod tests {
-    use super::bgra_to_nv12;
+    use super::{bgra_to_nv12, shrink_bgra};
+
+    #[test]
+    fn shrinking_to_half_averages_and_keeps_flat_areas() {
+        let pixels: Vec<u8> = (0..8 * 4).flat_map(|i| if i % 2 == 0 { [0, 0, 0, 255] } else { [200, 100, 40, 255] }).collect();
+        let mut out = vec![0; 4 * 2 * 4];
+        shrink_bgra(&pixels, (8, 4), &mut out, (4, 2));
+        assert!(out.chunks_exact(4).all(|p| p == [100, 50, 20, 255]), "{out:?}");
+        let flat = [7, 130, 255, 255].repeat(2560 * 1440);
+        let mut out = vec![0; 1920 * 1080 * 4];
+        shrink_bgra(&flat, (2560, 1440), &mut out, (1920, 1080));
+        assert!(out.chunks_exact(4).all(|p| p == [7, 130, 255, 255]));
+    }
 
     #[test]
     fn switch_display_keeps_the_negotiated_canvas() {
