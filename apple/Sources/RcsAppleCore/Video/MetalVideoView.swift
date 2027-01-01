@@ -13,9 +13,19 @@ import UIKit
 
 /// Computes aspect-ratio-preserving video layout and maps view points to normalized [0, 1] host coordinates.
 public enum AspectFitMapper {
-    /// `stretch` fills the whole view and gives up the aspect ratio.
+    /// Above this difference (e.g. a phone held upright) a stretched picture is unreadable.
+    private static let maxStretch: CGFloat = 1.4
+
+    public static func canStretch(videoSize: CGSize, viewSize: CGSize) -> Bool {
+        guard videoSize.width > 0, videoSize.height > 0,
+              viewSize.width > 0, viewSize.height > 0 else { return false }
+        let ratio = (videoSize.width / videoSize.height) / (viewSize.width / viewSize.height)
+        return max(ratio, 1 / ratio) <= maxStretch
+    }
+
+    /// `stretch` fills the whole view and gives up the aspect ratio, unless the shapes differ too much.
     public static func videoRect(videoSize: CGSize, viewSize: CGSize, stretch: Bool = false) -> CGRect {
-        if stretch { return CGRect(origin: .zero, size: viewSize) }
+        if stretch && canStretch(videoSize: videoSize, viewSize: viewSize) { return CGRect(origin: .zero, size: viewSize) }
         guard videoSize.width > 0, videoSize.height > 0,
               viewSize.width > 0, viewSize.height > 0 else {
             return CGRect(origin: .zero, size: viewSize)

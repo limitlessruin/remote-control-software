@@ -127,6 +127,16 @@ final class RcsAppleCoreTests: XCTestCase {
         XCTAssertEqual(topBar.y, 0.0, accuracy: 0.001)
     }
 
+    func testStretchFillsAnIpadButNotAnUprightPhone() {
+        let video = CGSize(width: 2560, height: 1440)
+        let ipad = CGSize(width: 1180, height: 820)
+        XCTAssertEqual(AspectFitMapper.videoRect(videoSize: video, viewSize: ipad, stretch: true),
+                       CGRect(origin: .zero, size: ipad))
+        let phone = CGSize(width: 402, height: 874)
+        XCTAssertEqual(AspectFitMapper.videoRect(videoSize: video, viewSize: phone, stretch: true),
+                       AspectFitMapper.videoRect(videoSize: video, viewSize: phone))
+    }
+
     func testFfiLoopbackHostAndClient() throws {
         final class TestHostCallback: RcsHostCallback {
             let inputExpectation: XCTestExpectation

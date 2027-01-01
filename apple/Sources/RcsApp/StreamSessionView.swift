@@ -43,7 +43,7 @@ struct StreamSessionView: View {
     #endif
     #if os(iOS)
     @State private var showSoftKeyboard: Bool = false
-    @AppStorage("rcs.stretchVideo") private var stretchVideo = false
+    @AppStorage("rcs.stretchVideo") private var stretchVideo = true
     #endif
 
     var body: some View {
@@ -71,7 +71,7 @@ struct StreamSessionView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { showHud = false }
                     ScrollView {
-                        controls
+                        controls(viewSize: geo.size)
                     }
                     .frame(width: min(330, max(1, w - 32)), height: min(300, max(1, h - bottomReserve)))
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
@@ -137,7 +137,8 @@ struct StreamSessionView: View {
         #if os(macOS)
         .onDisappear { restoreWindow() }
         #endif
-        .confirmationDialog("结束本次远程控制？", isPresented: $confirmDisconnect) {
+        // An alert is centred; iPad shows a confirmation dialog as a popover in the view's corner.
+        .alert("结束本次远程控制？", isPresented: $confirmDisconnect) {
             Button("断开连接", role: .destructive) { client.disconnect() }
             Button("取消", role: .cancel) {}
         }
@@ -170,7 +171,7 @@ struct StreamSessionView: View {
         #endif
     }
 
-    private var controls: some View {
+    private func controls(viewSize: CGSize) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(sessionInfo.hostName).font(.headline).lineLimit(1)
@@ -230,6 +231,7 @@ struct StreamSessionView: View {
                     client.frameStore.stretchesToFill = stretchVideo
                     showHud = false
                 }
+                .disabled(!AspectFitMapper.canStretch(videoSize: client.videoSize, viewSize: viewSize))
                 #endif
                 Spacer()
                 Button("断开连接", role: .destructive) { confirmDisconnect = true }
