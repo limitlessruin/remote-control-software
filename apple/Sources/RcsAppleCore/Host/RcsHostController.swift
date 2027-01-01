@@ -46,6 +46,23 @@ private final class HostCallbackBridge: RcsHostCallback, @unchecked Sendable {
     func onClipboardText(text: String) {
         onClipboard?(text)
     }
+
+    func onPower(action: FfiPowerAction) {
+        // The client says goodbye first, so it does not try to reconnect.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+            let process = Process()
+            switch action {
+            case .sleep:
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+                process.arguments = ["sleepnow"]
+            case .restart:
+                // Programs are asked to quit, so unsaved work is not lost.
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = ["-e", "tell application \"System Events\" to restart"]
+            }
+            try? process.run()
+        }
+    }
 }
 
 @MainActor
@@ -164,7 +181,8 @@ public final class RcsHostController: ObservableObject {
         fps: Int,
         bitrateKbps: Int,
         captureAudio: Bool,
-        relayAddr: String? = nil
+        relayAddr: String? = nil,
+        relayToken: String = ""
     ) {
         guard !isRunning else { return }
         errorMessage = nil
@@ -253,6 +271,7 @@ public final class RcsHostController: ObservableObject {
                     fps: UInt32(fps),
                     videoCodec: .h264AnnexB,
                     relayAddr: effectiveRelay,
+                    relayToken: relayToken,
                     deviceId: currentDeviceId,
                     callback: bridge
                 )
@@ -275,7 +294,10 @@ public final class RcsHostController: ObservableObject {
                     self.fpsLock.unlock()
                 }
 
-                refiner.beforeEncode = { enc.setBitrate(kbps: Int32(clamping: rcsHost.videoBitrateKbps())) }
+                refiner.beforeEncode = {
+                    enc.setMaxHeight(rcsHost.videoMaxHeight())
+                    enc.setBitrate(kbps: Int32(clamping: rcsHost.videoBitrateKbps()))
+                }
                 scHost.onVideoPixelBuffer = { pixelBuffer, pts in
                     refiner.push(pixelBuffer, pts: pts)
                 }

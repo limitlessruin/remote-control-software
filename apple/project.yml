@@ -52,6 +52,7 @@ targets:
       path: Resources/Info-macOS.plist
       properties:
         NSLocalNetworkUsageDescription: RCS 需要访问局域网以发现设备并建立远程控制连接。
+        NSAppleEventsUsageDescription: 主控端要求重启这台 Mac 时，RCS 需要通过“系统事件”执行。
     entitlements:
       path: Resources/RCSMac.entitlements
     dependencies:
@@ -91,7 +92,10 @@ targets:
       path: Resources/Info-iOS.plist
       properties:
         UIApplicationSupportsIndirectInputEvents: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         NSLocalNetworkUsageDescription: RCS 需要访问局域网以发现设备并建立远程控制连接。
+        NSPhotoLibraryAddUsageDescription: RCS 需要保存您从远端下载的图片或视频到相册。
     dependencies:
       - target: RcsAppleCore_iOS
       - target: RcsFFI_iOS
@@ -103,7 +107,9 @@ targets:
       - sdk: GameController.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
+      - sdk: PhotosUI.framework
       - sdk: Security.framework
+      - sdk: UniformTypeIdentifiers.framework
       - sdk: VideoToolbox.framework
       - sdk: WebKit.framework
     settings:

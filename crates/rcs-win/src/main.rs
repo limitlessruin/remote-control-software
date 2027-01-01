@@ -8,12 +8,16 @@ mod clipboard;
 mod config;
 #[cfg(any(windows, test))]
 mod downmix;
+#[cfg(any(windows, test))]
+mod held;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod log_store;
 #[cfg(any(windows, test))]
 mod resample;
+#[cfg(any(windows, test))]
+mod screen_shape;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
@@ -55,6 +59,9 @@ fn main() -> anyhow::Result<()> {
         bind: SocketAddr,
         #[arg(long, default_value = "dev-secret")]
         token: String,
+        /// Password of the relay server. Defaults to the one in the settings
+        #[arg(long)]
+        relay_token: Option<String>,
         #[arg(long, default_value_t = 60)]
         fps: u32,
         #[arg(long, default_value_t = 12000)]
@@ -65,6 +72,9 @@ fn main() -> anyhow::Result<()> {
         profile: String,
         #[arg(long)]
         no_audio: bool,
+        /// Start with only the tray icon, without opening the main window
+        #[arg(long)]
+        background: bool,
     }
 
     tracing_subscriber::fmt()
@@ -76,6 +86,7 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let logs = log_store::LogStore::new();
     let saved = config::AppConfig::load();
+    let relay_token = args.relay_token.unwrap_or_else(|| saved.relay_token());
 
     if args.headless_host {
         let controller = host::HostController::new();
@@ -95,6 +106,7 @@ fn main() -> anyhow::Result<()> {
                         Some(s.to_string())
                     }
                 }),
+                relay_token,
                 device_id: saved.device_id,
             },
             logs,
@@ -105,7 +117,7 @@ fn main() -> anyhow::Result<()> {
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
-        controller.stop();
+        controller.stop(false);
         return Ok(());
     }
 
@@ -121,9 +133,11 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| saved.relay_addr.clone());
         return client::run_blocking_session(
             client::ClientConnectParams {
+                max_height: 0,
                 wallpaper_key: None,
                 target: client::ClientTarget::RelayDevice {
                     relay_addr,
+                    relay_token,
                     device_id,
                     force_relay: args.force_relay,
                 },
@@ -139,6 +153,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(target) = args.connect {
         return client::run_blocking_session(
             client::ClientConnectParams {
+                max_height: 0,
                 wallpaper_key: None,
                 target: client::ClientTarget::Direct(target),
                 token: args.token,
@@ -150,5 +165,9 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    ui::RcsApp::run(logs)
+    // A hidden window is easy to forget; starting RCS again shows it instead of a second copy.
+    if ui::already_running(!args.background) {
+        return Ok(());
+    }
+    ui::RcsApp::run(logs, args.background)
 }

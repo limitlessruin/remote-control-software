@@ -8,11 +8,15 @@ license.workspace = true
 anyhow.workspace = true
 bincode.workspace = true
 bytes.workspace = true
+if-addrs = "0.16.0"
 quinn.workspace = true
 # Only for a type in quinn's congestion controller trait that quinn does not re-export.
 quinn-proto = { version = "0.11", default-features = false }
 rand = "0.8"
 rcgen.workspace = true
+ring = "0.17"
+socket2 = { version = "0.6", features = ["all"] }
+rcs-guard = { path = "../rcs-guard" }
 rcs-protocol = { path = "../rcs-protocol" }
 rustls.workspace = true
 serde.workspace = true
@@ -22,9 +26,11 @@ tracing.workspace = true
 # libopus translated to Rust, so no platform needs a C build of it.
 unsafe-libopus = "0.2"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 portable-pty = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-socket2 = { version = "0.6", features = ["all"] }

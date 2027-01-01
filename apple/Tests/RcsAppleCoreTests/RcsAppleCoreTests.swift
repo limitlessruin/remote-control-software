@@ -52,6 +52,54 @@ final class RcsAppleCoreTests: XCTestCase {
         )
     }
 
+    func testHeldInputsAreReleasedOnceAndOnlyIfPressed() {
+        func key(_ hid: UInt16, _ pressed: Bool) -> FfiInputEvent { .key(hidUsage: hid, pressed: pressed) }
+        let ctrl = HidKeyMapper.hidLeftControl
+        var held = HeldInputs()
+        XCTAssertFalse(held.update(key(0xE3, false)), "never pressed")
+        XCTAssertTrue(held.release().isEmpty)
+
+        XCTAssertTrue(held.update(key(ctrl, true)))
+        XCTAssertTrue(held.update(key(0x04, true)))
+        XCTAssertTrue(held.update(key(0x04, true)), "keys repeat")
+        XCTAssertTrue(held.update(.mouseButton(button: .left, pressed: true)))
+        XCTAssertTrue(held.update(.mouseMoveRelative(dx: 1, dy: 1)))
+        XCTAssertTrue(held.update(key(0x05, true)))
+        XCTAssertTrue(held.update(key(0x05, false)))
+        // The window loses focus.
+        XCTAssertEqual(
+            held.release(),
+            [.mouseButton(button: .left, pressed: false), key(0x04, false), key(ctrl, false)]
+        )
+        // The real releases come later, if at all.
+        XCTAssertFalse(held.update(key(0x04, false)))
+        XCTAssertFalse(held.update(.mouseButton(button: .left, pressed: false)))
+        XCTAssertTrue(held.release().isEmpty)
+        XCTAssertTrue(held.update(key(0x04, true)))
+        XCTAssertTrue(held.update(key(0x04, false)))
+    }
+
+    func testReleasingCommandReleasesOnlyOrdinaryKeys() {
+        var held = HeldInputs()
+        for hid in [HidKeyMapper.hidLeftControl, 0x06, HidKeyMapper.hidLeftShift] {
+            XCTAssertTrue(held.update(.key(hidUsage: hid, pressed: true)))
+        }
+        XCTAssertTrue(held.update(.mouseButton(button: .left, pressed: true)))
+        XCTAssertEqual(held.release(where: HeldInputs.isOrdinaryKey), [.key(hidUsage: 0x06, pressed: false)])
+        XCTAssertEqual(held.release().count, 3)
+    }
+
+    func testModifiersOfBothSidesAreToldApart() {
+        let shift: UInt = 1 << 17
+        // Left and right Shift are down, then the left one is released.
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x3C, flags: shift | 0x6), true)
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x38, flags: shift | 0x4), false)
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x3C, flags: 0), false)
+        // Without the bits of the sides, the general flag decides.
+        XCTAssertEqual(HidKeyMapper.isModifierDown(macKeyCode: 0x38, flags: shift), true)
+        XCTAssertNil(HidKeyMapper.isModifierDown(macKeyCode: 0x39, flags: 1 << 16))
+    }
+
     func testAspectFitMapperLetterboxAndPillarbox() {
         // 16:9 video in 16:10 view -> letterboxed vertically
         let rect = AspectFitMapper.videoRect(
@@ -79,8 +127,73 @@ final class RcsAppleCoreTests: XCTestCase {
         XCTAssertEqual(topBar.y, 0.0, accuracy: 0.001)
     }
 
+    func testCursorIsDrawnWhereTheHostPutsIt() {
+        let video = CGSize(width: 1920, height: 1080), view = CGSize(width: 1600, height: 1000)
+        for stretch in [false, true] {
+            let point = AspectFitMapper.viewPoint(normalized: CGPoint(x: 0.25, y: 0.75), videoSize: video,
+                                                  viewSize: view, stretch: stretch)
+            let back = AspectFitMapper.normalizedPoint(viewPoint: point, videoSize: video, viewSize: view, stretch: stretch)
+            XCTAssertEqual(back.x, 0.25, accuracy: 0.001)
+            XCTAssertEqual(back.y, 0.75, accuracy: 0.001)
+        }
+    }
+
+    #if os(macOS)
+    func testSystemShortcutKeysCarryTheFunctionFlag() {
+        XCTAssertEqual(HidKeyMapper.functionFlags(hid: 0x44), .maskSecondaryFn) // F11
+        XCTAssertTrue(HidKeyMapper.functionFlags(hid: 0x52).contains(.maskNumericPad)) // up arrow
+        XCTAssertEqual(HidKeyMapper.functionFlags(hid: 0x07), [])
+    }
+    #endif
+
+    func testVirtualMouseStaysOnScreenAndOffTheCursor() {
+        let size = CGSize(width: 112, height: 124)
+        for view in [CGSize(width: 402, height: 874), CGSize(width: 874, height: 402), CGSize(width: 1180, height: 820)] {
+            var onLeft = false
+            for y in stride(from: 0, through: view.height, by: 20) {
+                let forth = Array(stride(from: 0, through: view.width, by: 2))
+                for x in forth + forth.reversed() {
+                    let cursor = CGPoint(x: x, y: y)
+                    let place = VirtualMouseLayout.frame(cursor: cursor, size: size, gap: 16, margin: 8,
+                                                         in: view, wasOnLeft: onLeft)
+                    onLeft = place.onLeft
+                    XCTAssertTrue(CGRect(origin: .zero, size: view).contains(place.frame), "\(cursor) \(view)")
+                    XCTAssertFalse(place.frame.contains(cursor))
+                }
+            }
+        }
+        // It keeps its side while there is room.
+        let middle = CGPoint(x: 590, y: 300), ipad = CGSize(width: 1180, height: 820)
+        for side in [false, true] {
+            XCTAssertEqual(VirtualMouseLayout.frame(cursor: middle, size: size, gap: 16, margin: 8, in: ipad,
+                                                    wasOnLeft: side).onLeft, side)
+        }
+    }
+
+    func testTrackpadMotionIsPreciseWhenSlowAndStaysInside() {
+        let rect = CGRect(x: 0, y: 50, width: 1000, height: 500)
+        let start = CGPoint(x: 0.5, y: 0.5)
+        let slow = TrackpadMotion.moved(start, by: CGPoint(x: 10, y: -5), speed: 0, in: rect)
+        XCTAssertEqual(slow.x, 0.51, accuracy: 0.0001)
+        XCTAssertEqual(slow.y, 0.49, accuracy: 0.0001)
+        XCTAssertGreaterThan(TrackpadMotion.moved(start, by: CGPoint(x: 10, y: 0), speed: 800, in: rect).x, slow.x)
+        XCTAssertEqual(TrackpadMotion.moved(start, by: CGPoint(x: 9000, y: -9000), speed: 0, in: rect), CGPoint(x: 1, y: 0))
+        XCTAssertEqual(TrackpadMotion.moved(start, by: CGPoint(x: 9, y: 9), speed: 0, in: .zero), start)
+    }
+
+    func testStretchFillsAnIpadButNotAnUprightPhone() {
+        let video = CGSize(width: 2560, height: 1440)
+        let ipad = CGSize(width: 1180, height: 820)
+        XCTAssertEqual(AspectFitMapper.videoRect(videoSize: video, viewSize: ipad, stretch: true),
+                       CGRect(origin: .zero, size: ipad))
+        let phone = CGSize(width: 402, height: 874)
+        XCTAssertEqual(AspectFitMapper.videoRect(videoSize: video, viewSize: phone, stretch: true),
+                       AspectFitMapper.videoRect(videoSize: video, viewSize: phone))
+    }
+
     func testFfiLoopbackHostAndClient() throws {
         final class TestHostCallback: RcsHostCallback {
+            func onPower(action: FfiPowerAction) {}
             let inputExpectation: XCTestExpectation
             var receivedInput: FfiInputEvent?
             init(inputExpectation: XCTestExpectation) {
@@ -97,6 +210,7 @@ final class RcsAppleCoreTests: XCTestCase {
         }
 
         final class TestClientCallback: RcsClientCallback {
+            func onDisplay(info: FfiDisplayInfo) {}
             let videoExpectation: XCTestExpectation
             var receivedFrame: FfiVideoFrame?
             init(videoExpectation: XCTestExpectation) {
@@ -106,6 +220,7 @@ final class RcsAppleCoreTests: XCTestCase {
                 receivedFrame = frame
                 videoExpectation.fulfill()
             }
+            func onConnectStage(stage: FfiConnectStage) {}
             func onWallpaper(jpeg: Data) {}
             func onAudioFrame(frame: FfiAudioFrame) {}
             func onClipboardText(text: String) {}
@@ -137,6 +252,7 @@ final class RcsAppleCoreTests: XCTestCase {
             token: "test-token",
             clientName: "apple-test-client",
             profile: .gaming,
+            cancel: ConnectCancel(),
             callback: clientCb
         )
         defer { client.disconnect() }
@@ -165,6 +281,7 @@ final class RcsAppleCoreTests: XCTestCase {
 
     func testFfiHostStartWithRelayLoopback() throws {
         final class NoopHostCallback: RcsHostCallback {
+            func onPower(action: FfiPowerAction) {}
             func onClientConnected(peerAddr: String, clientName: String, profile: FfiStreamProfile) {}
             func onClientDisconnected(peerAddr: String) {}
             func onInput(event: FfiInputEvent) {}
@@ -181,6 +298,7 @@ final class RcsAppleCoreTests: XCTestCase {
             fps: 60,
             videoCodec: .h264AnnexB,
             relayAddr: nil,
+            relayToken: "",
             deviceId: "123-456-789",
             callback: NoopHostCallback()
         )

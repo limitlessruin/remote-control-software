@@ -286,6 +286,20 @@ typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod4)(uint64_t, RustBu
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD5
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD5
+typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod5)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD6
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK_METHOD6
+typedef void (*UniffiCallbackInterfaceRcsClientCallbackMethod6)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_HOST_CALLBACK_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_HOST_CALLBACK_METHOD0
 typedef void (*UniffiCallbackInterfaceRcsHostCallbackMethod0)(uint64_t, RustBuffer, RustBuffer, RustBuffer, void* _Nonnull, 
@@ -321,14 +335,23 @@ typedef void (*UniffiCallbackInterfaceRcsHostCallbackMethod4)(uint64_t, RustBuff
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_HOST_CALLBACK_METHOD5
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RCS_HOST_CALLBACK_METHOD5
+typedef void (*UniffiCallbackInterfaceRcsHostCallbackMethod5)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_RCS_CLIENT_CALLBACK
 typedef struct UniffiVTableCallbackInterfaceRcsClientCallback {
-    UniffiCallbackInterfaceRcsClientCallbackMethod0 _Nonnull onWallpaper;
-    UniffiCallbackInterfaceRcsClientCallbackMethod1 _Nonnull onVideoFrame;
-    UniffiCallbackInterfaceRcsClientCallbackMethod2 _Nonnull onAudioFrame;
-    UniffiCallbackInterfaceRcsClientCallbackMethod3 _Nonnull onClipboardText;
-    UniffiCallbackInterfaceRcsClientCallbackMethod4 _Nonnull onDisconnected;
+    UniffiCallbackInterfaceRcsClientCallbackMethod0 _Nonnull onConnectStage;
+    UniffiCallbackInterfaceRcsClientCallbackMethod1 _Nonnull onWallpaper;
+    UniffiCallbackInterfaceRcsClientCallbackMethod2 _Nonnull onVideoFrame;
+    UniffiCallbackInterfaceRcsClientCallbackMethod3 _Nonnull onAudioFrame;
+    UniffiCallbackInterfaceRcsClientCallbackMethod4 _Nonnull onClipboardText;
+    UniffiCallbackInterfaceRcsClientCallbackMethod5 _Nonnull onDisplay;
+    UniffiCallbackInterfaceRcsClientCallbackMethod6 _Nonnull onDisconnected;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceRcsClientCallback;
 
@@ -340,10 +363,32 @@ typedef struct UniffiVTableCallbackInterfaceRcsHostCallback {
     UniffiCallbackInterfaceRcsHostCallbackMethod1 _Nonnull onClientDisconnected;
     UniffiCallbackInterfaceRcsHostCallbackMethod2 _Nonnull onInput;
     UniffiCallbackInterfaceRcsHostCallbackMethod3 _Nonnull onRequestKeyframe;
-    UniffiCallbackInterfaceRcsHostCallbackMethod4 _Nonnull onClipboardText;
+    UniffiCallbackInterfaceRcsHostCallbackMethod4 _Nonnull onPower;
+    UniffiCallbackInterfaceRcsHostCallbackMethod5 _Nonnull onClipboardText;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceRcsHostCallback;
 
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_CONNECTCANCEL
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_CONNECTCANCEL
+void*_Nonnull uniffi_rcs_ffi_fn_clone_connectcancel(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_FREE_CONNECTCANCEL
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_FREE_CONNECTCANCEL
+void uniffi_rcs_ffi_fn_free_connectcancel(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_CONNECTCANCEL_NEW
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_CONNECTCANCEL_NEW
+void*_Nonnull uniffi_rcs_ffi_fn_constructor_connectcancel_new(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_CONNECTCANCEL_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_CONNECTCANCEL_CANCEL
+void uniffi_rcs_ffi_fn_method_connectcancel_cancel(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_DEVICETOOLS
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CLONE_DEVICETOOLS
@@ -388,17 +433,22 @@ void uniffi_rcs_ffi_fn_free_rcsclient(void*_Nonnull ptr, RustCallStatus *_Nonnul
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSCLIENT_CONNECT
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSCLIENT_CONNECT
-void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcsclient_connect(RustBuffer server_addr, RustBuffer token, RustBuffer client_name, RustBuffer profile, uint64_t callback, RustCallStatus *_Nonnull out_status
+void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcsclient_connect(RustBuffer server_addr, RustBuffer token, RustBuffer client_name, RustBuffer profile, void*_Nonnull cancel, uint64_t callback, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSCLIENT_CONNECT_VIA_RELAY
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSCLIENT_CONNECT_VIA_RELAY
-void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcsclient_connect_via_relay(RustBuffer relay_addr, RustBuffer target_device_id, RustBuffer token, RustBuffer client_name, RustBuffer profile, int8_t force_relay, uint64_t callback, RustCallStatus *_Nonnull out_status
+void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcsclient_connect_via_relay(RustBuffer relay_addr, RustBuffer relay_token, RustBuffer target_device_id, RustBuffer token, RustBuffer client_name, RustBuffer profile, int8_t force_relay, void*_Nonnull cancel, uint64_t callback, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_DISCONNECT
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_DISCONNECT
 void uniffi_rcs_ffi_fn_method_rcsclient_disconnect(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_POWER
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_POWER
+void uniffi_rcs_ffi_fn_method_rcsclient_power(void*_Nonnull ptr, RustBuffer action, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_REQUEST_KEYFRAME
@@ -419,6 +469,16 @@ void uniffi_rcs_ffi_fn_method_rcsclient_send_input(void*_Nonnull ptr, RustBuffer
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_SESSION_INFO
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_SESSION_INFO
 RustBuffer uniffi_rcs_ffi_fn_method_rcsclient_session_info(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_SET_MAX_HEIGHT
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_SET_MAX_HEIGHT
+void uniffi_rcs_ffi_fn_method_rcsclient_set_max_height(void*_Nonnull ptr, uint32_t height, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_SET_RESOLUTION
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_SET_RESOLUTION
+void uniffi_rcs_ffi_fn_method_rcsclient_set_resolution(void*_Nonnull ptr, RustBuffer wanted, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSCLIENT_STATS
@@ -448,7 +508,7 @@ void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcshost_start(RustBuffer bind_addr, 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSHOST_START_WITH_RELAY
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_CONSTRUCTOR_RCSHOST_START_WITH_RELAY
-void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcshost_start_with_relay(RustBuffer bind_addr, RustBuffer token, RustBuffer host_name, uint32_t width, uint32_t height, uint32_t fps, RustBuffer video_codec, RustBuffer relay_addr, RustBuffer device_id, uint64_t callback, RustCallStatus *_Nonnull out_status
+void*_Nonnull uniffi_rcs_ffi_fn_constructor_rcshost_start_with_relay(RustBuffer bind_addr, RustBuffer token, RustBuffer host_name, uint32_t width, uint32_t height, uint32_t fps, RustBuffer video_codec, RustBuffer relay_addr, RustBuffer relay_token, RustBuffer device_id, uint64_t callback, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_BROADCAST_CLIPBOARD
@@ -494,6 +554,11 @@ void uniffi_rcs_ffi_fn_method_rcshost_stop(void*_Nonnull ptr, RustCallStatus *_N
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_VIDEO_BITRATE_KBPS
 uint32_t uniffi_rcs_ffi_fn_method_rcshost_video_bitrate_kbps(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_VIDEO_MAX_HEIGHT
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_METHOD_RCSHOST_VIDEO_MAX_HEIGHT
+uint32_t uniffi_rcs_ffi_fn_method_rcshost_video_max_height(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_FN_INIT_CALLBACK_VTABLE_RCSCLIENTCALLBACK
@@ -797,6 +862,12 @@ uint16_t uniffi_rcs_ffi_checksum_func_list_online_peers(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_CONNECTCANCEL_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_CONNECTCANCEL_CANCEL
+uint16_t uniffi_rcs_ffi_checksum_method_connectcancel_cancel(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_TOOLS
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_DEVICETOOLS_ALLOW_TOOLS
 uint16_t uniffi_rcs_ffi_checksum_method_devicetools_allow_tools(void
@@ -821,6 +892,12 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_disconnect(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_POWER
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_POWER
+uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_power(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_REQUEST_KEYFRAME
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_REQUEST_KEYFRAME
 uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_request_keyframe(void
@@ -842,6 +919,18 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_send_input(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_SESSION_INFO
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_SESSION_INFO
 uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_session_info(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_SET_MAX_HEIGHT
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_SET_MAX_HEIGHT
+uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_set_max_height(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_SET_RESOLUTION
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENT_SET_RESOLUTION
+uint16_t uniffi_rcs_ffi_checksum_method_rcsclient_set_resolution(void
     
 );
 #endif
@@ -911,6 +1000,18 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcshost_video_bitrate_kbps(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_VIDEO_MAX_HEIGHT
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOST_VIDEO_MAX_HEIGHT
+uint16_t uniffi_rcs_ffi_checksum_method_rcshost_video_max_height(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_CONNECTCANCEL_NEW
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_CONNECTCANCEL_NEW
+uint16_t uniffi_rcs_ffi_checksum_constructor_connectcancel_new(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_DEVICETOOLS_NEW
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_CONSTRUCTOR_DEVICETOOLS_NEW
 uint16_t uniffi_rcs_ffi_checksum_constructor_devicetools_new(void
@@ -941,6 +1042,12 @@ uint16_t uniffi_rcs_ffi_checksum_constructor_rcshost_start_with_relay(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_CONNECT_STAGE
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_CONNECT_STAGE
+uint16_t uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_connect_stage(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_WALLPAPER
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_WALLPAPER
 uint16_t uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_wallpaper(void
@@ -962,6 +1069,12 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_audio_frame(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_CLIPBOARD_TEXT
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_CLIPBOARD_TEXT
 uint16_t uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_clipboard_text(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_DISPLAY
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSCLIENTCALLBACK_ON_DISPLAY
+uint16_t uniffi_rcs_ffi_checksum_method_rcsclientcallback_on_display(void
     
 );
 #endif
@@ -992,6 +1105,12 @@ uint16_t uniffi_rcs_ffi_checksum_method_rcshostcallback_on_input(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOSTCALLBACK_ON_REQUEST_KEYFRAME
 #define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOSTCALLBACK_ON_REQUEST_KEYFRAME
 uint16_t uniffi_rcs_ffi_checksum_method_rcshostcallback_on_request_keyframe(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOSTCALLBACK_ON_POWER
+#define UNIFFI_FFIDEF_UNIFFI_RCS_FFI_CHECKSUM_METHOD_RCSHOSTCALLBACK_ON_POWER
+uint16_t uniffi_rcs_ffi_checksum_method_rcshostcallback_on_power(void
     
 );
 #endif

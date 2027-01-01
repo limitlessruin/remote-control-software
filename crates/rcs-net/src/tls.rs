@@ -19,6 +19,14 @@ fn low_latency_transport() -> TransportConfig {
     transport
 }
 
+/// How much a client may send before the host has read it, until it proved the password.
+const LOGIN_WINDOW: u32 = 64 * 1024;
+
+/// Lifts the limits that hold until a client has proved the password.
+pub(crate) fn trust(conn: &quinn::Connection) {
+    conn.set_receive_window(VarInt::MAX);
+}
+
 /// Generates a self-signed TLS 1.3 server configuration for direct/Tailscale P2P QUIC sessions.
 pub fn make_server_config() -> Result<ServerConfig> {
     let cert = rcgen::generate_simple_self_signed(vec![
@@ -44,6 +52,12 @@ pub fn make_server_config() -> Result<ServerConfig> {
     let mut server_config = ServerConfig::with_crypto(Arc::new(quic_crypto));
     // The host sends the media, so its sending rate follows the bandwidth estimate.
     let mut transport = low_latency_transport();
+    // Everything a client sends without a login has to fit in little memory. Clients open one
+    // stream, and the tools raise that limit themselves. Datagrams only carry reports.
+    transport.receive_window(LOGIN_WINDOW.into());
+    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.datagram_receive_buffer_size(Some(LOGIN_WINDOW as usize));
     transport.congestion_controller_factory(Arc::new(MediaRateConfig::default()));
     server_config.transport_config(Arc::new(transport));
     Ok(server_config)

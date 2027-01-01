@@ -13,9 +13,19 @@ import UIKit
 
 /// Computes aspect-ratio-preserving video layout and maps view points to normalized [0, 1] host coordinates.
 public enum AspectFitMapper {
-    /// `stretch` fills the whole view and gives up the aspect ratio.
+    /// Above this difference (e.g. a phone held upright) a stretched picture is unreadable.
+    private static let maxStretch: CGFloat = 1.4
+
+    public static func canStretch(videoSize: CGSize, viewSize: CGSize) -> Bool {
+        guard videoSize.width > 0, videoSize.height > 0,
+              viewSize.width > 0, viewSize.height > 0 else { return false }
+        let ratio = (videoSize.width / videoSize.height) / (viewSize.width / viewSize.height)
+        return max(ratio, 1 / ratio) <= maxStretch
+    }
+
+    /// `stretch` fills the whole view and gives up the aspect ratio, unless the shapes differ too much.
     public static func videoRect(videoSize: CGSize, viewSize: CGSize, stretch: Bool = false) -> CGRect {
-        if stretch { return CGRect(origin: .zero, size: viewSize) }
+        if stretch && canStretch(videoSize: videoSize, viewSize: viewSize) { return CGRect(origin: .zero, size: viewSize) }
         guard videoSize.width > 0, videoSize.height > 0,
               viewSize.width > 0, viewSize.height > 0 else {
             return CGRect(origin: .zero, size: viewSize)
@@ -51,6 +61,42 @@ public enum AspectFitMapper {
             x: min(max(nx, 0.0), 1.0),
             y: min(max(ny, 0.0), 1.0)
         )
+    }
+
+    /// The inverse of `normalizedPoint`.
+    public static func viewPoint(
+        normalized: CGPoint,
+        videoSize: CGSize,
+        viewSize: CGSize,
+        stretch: Bool = false
+    ) -> CGPoint {
+        let rect = videoRect(videoSize: videoSize, viewSize: viewSize, stretch: stretch)
+        return CGPoint(x: rect.minX + normalized.x * rect.width, y: rect.minY + normalized.y * rect.height)
+    }
+}
+
+/// Places the on-screen mouse next to the cursor, never on top of it and never off the screen.
+public enum VirtualMouseLayout {
+    public static func frame(cursor: CGPoint, size: CGSize, gap: CGFloat, margin: CGFloat,
+                             in view: CGSize, wasOnLeft: Bool) -> (frame: CGRect, onLeft: Bool) {
+        let needed = gap + size.width + margin
+        let fitsRight = cursor.x + needed <= view.width
+        let fitsLeft = cursor.x - needed >= 0
+        // Only change sides when the current one runs out, or it would flicker around the middle.
+        let onLeft = wasOnLeft ? (fitsLeft || !fitsRight) : (!fitsRight && fitsLeft)
+        let x = onLeft ? cursor.x - gap - size.width : cursor.x + gap
+        let y = min(max(cursor.y, margin), max(margin, view.height - size.height - margin))
+        return (CGRect(origin: CGPoint(x: x, y: y), size: size), onLeft)
+    }
+}
+
+/// Moves a cursor by finger travel, like a laptop trackpad: slow is precise, fast covers the screen.
+public enum TrackpadMotion {
+    public static func moved(_ cursor: CGPoint, by travel: CGPoint, speed: CGFloat, in rect: CGRect) -> CGPoint {
+        guard rect.width > 0, rect.height > 0 else { return cursor }
+        let gain = 1 + min(max(speed, 0) / 800, 1.5)
+        return CGPoint(x: min(max(cursor.x + travel.x * gain / rect.width, 0), 1),
+                       y: min(max(cursor.y + travel.y * gain / rect.height, 0), 1))
     }
 }
 

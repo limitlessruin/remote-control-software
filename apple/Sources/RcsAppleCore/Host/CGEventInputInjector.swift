@@ -94,7 +94,8 @@ public final class CGEventInputInjector: @unchecked Sendable {
                 virtualKey: CGKeyCode(macKeyCode),
                 keyDown: pressed
             ) {
-                keyEv.flags = activeModifierFlags
+                // Real keyboards mark these keys; system shortcuts such as F11 do not react without it.
+                keyEv.flags = activeModifierFlags.union(HidKeyMapper.functionFlags(hid: hidUsage))
                 keyEv.post(tap: .cghidEventTap)
             }
 

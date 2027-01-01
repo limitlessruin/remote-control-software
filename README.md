@@ -7,6 +7,7 @@
 * **共享核心（Rust）**：
   * `crates/rcs-protocol`：统一二进制协议（会话握手、视频/音频分片帧头、相对/绝对鼠标、键盘扫描码、手柄、剪贴板、文件元数据、流控/心跳）。
   * `crates/rcs-net`：基于 **QUIC (`quinn` + `rustls-ring`)** 的低延迟传输引擎。音视频帧走 **QUIC Unreliable Datagram**（MTU 分片 + 超时丢弃，零队头阻塞），控制指令/剪贴板/文件走 **QUIC Reliable Bidirectional Stream**。
+  * `crates/rcs-guard`：密码试错限流与未认证连接数限制，被控端和中继服务器共用。
   * `crates/rcs-relay`：轻量设备注册、在线发现与公网中继服务器（支持局域网 / Tailscale 直连优先，公网中继兜底）。
   * `crates/rcs-ffi`：基于 **UniFFI** 的跨平台 FFI 绑定，供 Apple 端（macOS / iOS / iPadOS）Swift 直接调用。
 * **统一前端 UI（`ui/` → React + TypeScript + Vite 单文件产物）**：

@@ -28,6 +28,8 @@ export interface UnifiedDevice {
   directAddr?: string | null;
   token: string;
   profile: StreamProfile;
+  /** 画面最高多少行；0 或没有表示原画 */
+  maxHeight?: number;
   savedId?: string | null;
 }
 
@@ -52,17 +54,24 @@ export interface PermissionsStatus {
 }
 
 export interface ClientStatus {
+  /** 原生端的连接次数；Windows 端没有 */
+  attempt?: number;
+  /** 正在进行的真实连接阶段；只有 Apple 端会上报 */
+  stage?: "finding" | "direct" | "relay" | "handshake" | null;
   connecting: boolean;
   connected: boolean;
   hostName: string;
   routeLabel: string;
   lastError?: string | null;
+  /** lastError 的分类，见 explain.ts */
+  errorKind?: string | null;
 }
 
 export interface RcsConfig {
   allowTools: boolean;
   relayAddr: string;
   token: string;
+  relayToken: string;
   clientName: string;
   forceRelay: boolean;
   clientAudio: boolean;
@@ -72,11 +81,16 @@ export interface RcsConfig {
   hostFps: number;
   hostBitrateKbps: number;
   hostAudio: boolean;
-  autoStartHost: boolean;
+  /** 手机和平板没有 */
+  launchAtLogin?: boolean;
 }
 
 export interface RcsAppState {
   recentKeys?: string[];
+  /** 上次连接成功的时间（Unix 秒） */
+  recentTimes?: Record<string, number>;
+  /** 中继已经返回过在线列表 */
+  hasPeerList?: boolean;
   wallpaperRevision?: number;
   platform: PlatformKind;
   config: RcsConfig;
@@ -94,6 +108,9 @@ export type NativeAction =
   | { type: "dragWindow" | "minimizeWindow" | "closeWindow" }
   | { type: "getWallpaper"; payload: { id: string } }
   | { type: "tools"; payload: { text: string } }
+  | { type: "pickUpload"; payload: { kind: "photos" | "files" } }
+  | { type: "shareDownloadedFile"; payload: { name: string } }
+  | { type: "discardUpload"; payload: { id: string } }
   | { type: "getState" }
   | { type: "refreshPeers"; silent?: boolean }
   | { type: "toggleHost" }
@@ -105,8 +122,21 @@ export type NativeAction =
         directAddr?: string | null;
         token: string;
         profile: StreamProfile;
+        maxHeight?: number;
         forceRelay: boolean;
         name?: string;
+      };
+    }
+  | { type: "cancelConnect" }
+  | {
+      type: "updateSavedDevice";
+      payload: {
+        id: string;
+        name: string;
+        platform: string;
+        deviceId?: string | null;
+        address: string;
+        token: string;
       };
     }
   | { type: "saveConfig"; payload: Partial<RcsConfig> }

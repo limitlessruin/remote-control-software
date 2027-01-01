@@ -1,3 +1,8 @@
+mod autostart;
+mod tray;
+
+pub use tray::already_running;
+
 use crate::client::{ClientConnectParams, ClientLauncher, ClientTarget};
 use crate::config::{detect_local_ips, AppConfig, SavedDevice, SavedProfile};
 use crate::host::{HostController, HostStartParams};
@@ -28,6 +33,8 @@ const UI_HTML: &str = include_str!("../../../../ui/dist/index.html");
 enum UserEvent {
     IpcMessage(String),
     CloseRequested,
+    ShowWindow,
+    Quit,
     PushState,
     Toast(String),
     AutoRefreshPeers,
@@ -63,6 +70,7 @@ struct BridgeStatePayload {
 struct BridgeConfig {
     allow_tools: bool,
     relay_addr: String,
+    relay_token: String,
     token: String,
     client_name: String,
     force_relay: bool,
@@ -73,7 +81,7 @@ struct BridgeConfig {
     host_fps: u32,
     host_bitrate_kbps: u32,
     host_audio: bool,
-    auto_start_host: bool,
+    launch_at_login: bool,
 }
 
 #[derive(Serialize)]
@@ -121,6 +129,7 @@ struct BridgeClientStatus {
     host_name: String,
     route_label: String,
     last_error: Option<String>,
+    error_kind: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -152,17 +161,19 @@ struct IncomingPayload {
     direct_addr: Option<String>,
     token: Option<String>,
     profile: Option<String>,
+    max_height: Option<u32>,
     force_relay: Option<bool>,
     name: Option<String>,
 
     // saveConfig
     relay_addr: Option<String>,
+    relay_token: Option<String>,
     client_audio: Option<bool>,
     host_port: Option<u16>,
     host_fps: Option<u32>,
     host_bitrate_kbps: Option<u32>,
     host_audio: Option<bool>,
-    auto_start_host: Option<bool>,
+    launch_at_login: Option<bool>,
 
     // addSavedDevice / removeSavedDevice
     id: Option<String>,
@@ -183,6 +194,7 @@ pub struct RcsApp {
     tools: rcs_tools::Tools,
     config: AppConfig,
     force_relay: bool,
+    launch_at_login: bool,
     local_ips: Vec<(String, String)>,
     host: Arc<HostController>,
     client: Arc<ClientLauncher>,
@@ -193,7 +205,7 @@ pub struct RcsApp {
 }
 
 impl RcsApp {
-    pub fn run(logs: LogStore) -> anyhow::Result<()> {
+    pub fn run(logs: LogStore, background: bool) -> anyhow::Result<()> {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
 
@@ -211,7 +223,8 @@ impl RcsApp {
             .with_undecorated_shadow(true)
             .with_inner_size(LogicalSize::new(HOME_WIDTH * scale, HOME_HEIGHT * scale))
             .with_resizable(false)
-            .with_maximizable(false);
+            .with_maximizable(false)
+            .with_visible(!background);
         if let Some(icon) = load_app_icon() {
             builder = builder.with_window_icon(Some(icon));
         }
@@ -241,6 +254,9 @@ impl RcsApp {
         }
 
         let mut app = Self::new(logs, proxy.clone());
+        let tray = tray::Tray::new(proxy.clone())
+            .inspect_err(|e| tracing::warn!("no tray icon: {e}"))
+            .ok();
 
         // Background ticker: keeps live host/client/log state synced every 500ms and refreshes peers every 15s
         let tick_proxy = proxy.clone();
@@ -269,7 +285,29 @@ impl RcsApp {
                     ..
                 }
                 | Event::UserEvent(UserEvent::CloseRequested) => {
-                    app.host.stop();
+                    match tray.as_ref().filter(|t| t.is_shown()) {
+                        Some(tray) => {
+                            app.config.save();
+                            window.set_visible(false);
+                            tray.explain_hidden();
+                        }
+                        // Nothing could bring the window back.
+                        None => {
+                            let _ = app.proxy.send_event(UserEvent::Quit);
+                        }
+                    }
+                }
+                Event::UserEvent(UserEvent::ShowWindow) => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                }
+                Event::UserEvent(UserEvent::Quit) => {
+                    if let Some(tray) = &tray {
+                        tray.remove();
+                    }
+                    app.host.stop(false);
+                    app.host.wait_stopped(Duration::from_secs(4));
                     app.config.save();
                     *control_flow = ControlFlow::Exit;
                 }
@@ -314,6 +352,7 @@ impl RcsApp {
             tools: Default::default(),
             config,
             force_relay: false,
+            launch_at_login: autostart::is_enabled(),
             local_ips,
             host,
             client,
@@ -372,8 +411,12 @@ impl RcsApp {
                 self.push_state_if_changed(webview, true);
             }
             "toggleHost" => {
-                if self.host.is_running() {
-                    self.host.stop();
+                let running = self.host.is_running();
+                // The switch comes back the way it was left.
+                self.config.auto_start_host = !running;
+                self.config.save();
+                if running {
+                    self.host.stop(true);
                     self.logs.info("已停止本机被控");
                     push_toast(webview, "已停止本机被控");
                 } else {
@@ -418,6 +461,7 @@ impl RcsApp {
                     if !relay.is_empty() {
                         ClientTarget::RelayDevice {
                             relay_addr: relay,
+                            relay_token: self.config.relay_token(),
                             device_id: dev_id,
                             force_relay,
                         }
@@ -442,6 +486,7 @@ impl RcsApp {
                         target,
                         token,
                         profile: profile.into(),
+                        max_height: p.max_height.unwrap_or(0),
                         audio_enabled: self.config.client_audio,
                     },
                     self.logs.clone(),
@@ -457,6 +502,10 @@ impl RcsApp {
                 }
                 if let Some(v) = p.relay_addr {
                     self.config.relay_addr = v;
+                    dirty = true;
+                }
+                if let Some(v) = p.relay_token {
+                    self.config.relay_token = Some(v);
                     dirty = true;
                 }
                 if let Some(v) = p.token {
@@ -486,9 +535,11 @@ impl RcsApp {
                     self.config.host_audio = v;
                     dirty = true;
                 }
-                if let Some(v) = p.auto_start_host {
-                    self.config.auto_start_host = v;
-                    dirty = true;
+                if let Some(v) = p.launch_at_login {
+                    if let Err(message) = autostart::set(v) {
+                        let _ = self.proxy.send_event(UserEvent::Toast(message.into()));
+                    }
+                    self.launch_at_login = autostart::is_enabled();
                 }
                 if dirty {
                     self.config.save();
@@ -515,7 +566,9 @@ impl RcsApp {
                 let token = p
                     .token
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| self.config.host_token.clone());
+                    // Empty follows the shared password when that changes.
+                    .filter(|s| *s != self.config.host_token)
+                    .unwrap_or_default();
                 self.config.devices.push(SavedDevice {
                     name: name.clone(),
                     address: addr,
@@ -576,6 +629,7 @@ impl RcsApp {
             } else {
                 Some(relay.to_string())
             },
+            relay_token: self.config.relay_token(),
             device_id: self.config.device_id.clone(),
         };
         if let Err(err) = self.host.start(params, self.logs.clone()) {
@@ -591,7 +645,7 @@ impl RcsApp {
         if relay.is_empty() {
             return;
         }
-        let token = self.config.host_token.clone();
+        let token = self.config.relay_token();
         let disc = self.discovery.clone();
         let logs = self.logs.clone();
         let proxy = self.proxy.clone();
@@ -644,6 +698,7 @@ impl RcsApp {
             config: BridgeConfig {
                 allow_tools: self.config.allow_tools,
                 relay_addr: self.config.relay_addr.clone(),
+                relay_token: self.config.relay_token(),
                 token: self.config.host_token.clone(),
                 client_name: comp_name.clone(),
                 force_relay: self.force_relay,
@@ -654,7 +709,7 @@ impl RcsApp {
                 host_fps: self.config.host_fps,
                 host_bitrate_kbps: self.config.host_bitrate_kbps,
                 host_audio: self.config.host_audio,
-                auto_start_host: self.config.auto_start_host,
+                launch_at_login: self.launch_at_login,
             },
             online_peers: peers
                 .into_iter()
@@ -713,6 +768,7 @@ impl RcsApp {
                 host_name: client_st.host_name,
                 route_label: client_st.route_label,
                 last_error: client_st.last_error,
+                error_kind: client_st.error_kind,
             },
             permissions: BridgePermissions {
                 required: false,

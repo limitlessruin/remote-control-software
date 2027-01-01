@@ -1,4 +1,5 @@
 use crate::client::decoder::DecodedFrame;
+use crate::held::HeldInputs;
 use anyhow::Result;
 use rcs_protocol::{win_vk_to_hid, InputEvent, MouseButton};
 use std::collections::HashMap;
@@ -8,12 +9,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, SetStretchBltMode, StretchDIBits,
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, DT_CENTER, DT_NOPREFIX, HDC, TRANSPARENT,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
     RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
@@ -22,25 +25,44 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetWindowTextW, ShowCursor, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 pub enum QuickAction {
     Limit(u32),
+    MaxHeight(u32),
     Refresh,
     ToggleAudio,
+    Power(rcs_protocol::PowerAction),
+}
+
+/// Drawn over the picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    None,
+    /// Nothing arrives at the moment. Everything still works.
+    Unstable,
+    /// The connection is lost. The last picture stays, input goes nowhere, and Esc or a click on the
+    /// notice closes the window.
+    Reconnecting,
 }
 
 struct WindowState {
     can_switch: bool,
+    can_scale: bool,
+    can_power: bool,
     quick_tx: UnboundedSender<QuickAction>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     input_tx: UnboundedSender<InputEvent>,
     gaming_lock: bool,
+    held: HeldInputs,
+    notice: Notice,
 }
+
+const WM_NOTICE: u32 = WM_APP + 1;
 
 static CLASS_REG: Once = Once::new();
 static WINDOWS: OnceLock<Mutex<HashMap<isize, WindowState>>> = OnceLock::new();
@@ -74,6 +96,14 @@ impl ClientWindowHandle {
         }
     }
 
+    pub fn set_notice(&self, notice: Notice) {
+        // The window's own thread does it, because the pointer lock belongs to that.
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let _ = PostMessageW(hwnd, WM_NOTICE, WPARAM(notice as usize), LPARAM(0));
+        }
+    }
+
     pub fn request_close(&self) {
         unsafe {
             let hwnd = HWND(self.hwnd_raw as *mut _);
@@ -90,6 +120,8 @@ pub fn run_window_loop(
     init_h: u32,
     input_tx: UnboundedSender<InputEvent>,
     can_switch: bool,
+    can_scale: bool,
+    can_power: bool,
     quick_tx: UnboundedSender<QuickAction>,
     on_ready: impl FnOnce(ClientWindowHandle) + Send + 'static,
 ) -> Result<()> {
@@ -135,8 +167,12 @@ pub fn run_window_loop(
                 latest_frame: latest_frame.clone(),
                 input_tx,
                 can_switch,
+                can_scale,
+                can_power,
                 quick_tx,
                 gaming_lock: false,
+                held: HeldInputs::default(),
+                notice: Notice::None,
             },
         );
 
@@ -173,7 +209,47 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let key = hwnd.0 as isize;
+    if is_reconnecting(key) {
+        match msg {
+            WM_KEYDOWN if wparam.0 == 0x1B => {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            // Pointer lock would hide the cursor.
+            WM_KEYDOWN if wparam.0 == 0x78 => return LRESULT(0),
+            WM_LBUTTONUP => {
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                let notice = notice_rect(rect.right, rect.bottom);
+                let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+                if (notice.left..notice.right).contains(&x) && (notice.top..notice.bottom).contains(&y) {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     match msg {
+        WM_NOTICE => {
+            let notice = match wparam.0 {
+                n if n == Notice::Unstable as usize => Notice::Unstable,
+                n if n == Notice::Reconnecting as usize => Notice::Reconnecting,
+                _ => Notice::None,
+            };
+            if notice == Notice::Reconnecting {
+                // Gives the mouse back for a click on the notice.
+                if is_locked(key) {
+                    toggle_gaming_lock(hwnd, key);
+                }
+                release(key, HeldInputs::release);
+            }
+            if let Some(state) = windows_map().lock().unwrap().get_mut(&key) {
+                state.notice = notice;
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return LRESULT(0);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -215,6 +291,20 @@ unsafe extern "system" fn wnd_proc(
                                 DIB_RGB_COLORS,
                                 SRCCOPY,
                             );
+                            match state.notice {
+                                Notice::None => {}
+                                Notice::Unstable => {
+                                    let half = (dst_w / 2).min(150);
+                                    let rect = RECT { left: dst_w / 2 - half, top: 10, right: dst_w / 2 + half, bottom: 38 };
+                                    draw_notice(hdc, rect, 5, "网络不稳定，正在等待对方回应");
+                                }
+                                Notice::Reconnecting => draw_notice(
+                                    hdc,
+                                    notice_rect(dst_w, dst_h),
+                                    14,
+                                    "网络中断，正在重连…\r\n点击这里或按 Esc 断开连接",
+                                ),
+                            }
                         }
                     }
                 }
@@ -278,12 +368,12 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_LBUTTONDOWN => send_btn(key, MouseButton::Left, true),
-        WM_LBUTTONUP => send_btn(key, MouseButton::Left, false),
-        WM_RBUTTONDOWN => send_btn(key, MouseButton::Right, true),
-        WM_RBUTTONUP => send_btn(key, MouseButton::Right, false),
-        WM_MBUTTONDOWN => send_btn(key, MouseButton::Middle, true),
-        WM_MBUTTONUP => send_btn(key, MouseButton::Middle, false),
+        WM_LBUTTONDOWN => send_btn(hwnd, MouseButton::Left, true),
+        WM_LBUTTONUP => send_btn(hwnd, MouseButton::Left, false),
+        WM_RBUTTONDOWN => send_btn(hwnd, MouseButton::Right, true),
+        WM_RBUTTONUP => send_btn(hwnd, MouseButton::Right, false),
+        WM_MBUTTONDOWN => send_btn(hwnd, MouseButton::Middle, true),
+        WM_MBUTTONUP => send_btn(hwnd, MouseButton::Middle, false),
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let btn = if xbtn == 1 {
@@ -291,7 +381,7 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 MouseButton::Forward
             };
-            send_btn(key, btn, msg == WM_XBUTTONDOWN);
+            send_btn(hwnd, btn, msg == WM_XBUTTONDOWN);
             return LRESULT(1);
         }
         WM_MOUSEWHEEL => {
@@ -343,7 +433,17 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        // From here on, releases go to another window.
+        WM_KILLFOCUS => {
+            // Otherwise the mouse would go on moving the remote pointer.
+            if is_locked(key) {
+                toggle_gaming_lock(hwnd, key);
+            }
+            release(key, HeldInputs::release);
+        }
+        WM_CAPTURECHANGED if lparam.0 != key => release(key, HeldInputs::release_buttons),
         WM_CLOSE => {
+            release(key, HeldInputs::release);
             let _ = ClipCursor(None);
             ShowCursor(true);
             let _ = DestroyWindow(hwnd);
@@ -365,7 +465,9 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
         TPM_RETURNCMD, TPM_NONOTIFY,
     };
     let Ok(menu) = CreatePopupMenu() else { return };
-    let locked = windows_map().lock().unwrap().get(&key).is_some_and(|s| s.gaming_lock);
+    // The menu gets the keyboard and the mouse until it closes.
+    release(key, HeldInputs::release);
+    let locked = is_locked(key);
     if locked {
         toggle_gaming_lock(hwnd, key);
     }
@@ -376,13 +478,22 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
         (4, "均衡 · 12 Mbps"),
         (5, "高清 · 20 Mbps"),
         (0, ""),
+        (20, "原画分辨率"),
+        (21, "最高 1440p"),
+        (22, "最高 1080p"),
+        (23, "最高 720p"),
+        (0, ""),
         (10, "切换到下一台显示器"),
         (6, "刷新画面"),
         (7, "切换静音"),
         (8, "切换指针锁定    F9"),
+        (11, "让对方电脑睡眠…"),
+        (12, "重启对方电脑…"),
         (9, "断开连接"),
     ] {
         if id == 10 && !windows_map().lock().unwrap().get(&key).is_some_and(|s| s.can_switch) { continue; }
+        if (11..=12).contains(&id) && !windows_map().lock().unwrap().get(&key).is_some_and(|s| s.can_power) { continue; }
+        if id >= 20 && !windows_map().lock().unwrap().get(&key).is_some_and(|s| s.can_scale) { continue; }
         let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
         let _ = AppendMenuW(menu, flags, id, PCWSTR(to_wide(label).as_ptr()));
     }
@@ -395,7 +506,14 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
     }
     let action = match id {
         1..=5 => QuickAction::Limit([0, 4000, 8000, 12000, 20000][id as usize - 1]),
+        20..=23 => QuickAction::MaxHeight([0, 1440, 1080, 720][id as usize - 20]),
         10 => return send_ev(key, InputEvent::NextDisplay),
+        11 if confirmed(hwnd, "对方电脑会进入睡眠，连接随即断开。\n\n睡眠后无法远程唤醒，需要有人在电脑前按键盘或电源键。确定吗？") => {
+            QuickAction::Power(rcs_protocol::PowerAction::Sleep)
+        }
+        12 if confirmed(hwnd, "对方电脑会重新启动，连接随即断开。请先保存文件；有未保存的内容时，重启可能停下来等人处理。\n\n重启后需要登录系统并运行 RCS，才能再次连接。确定吗？") => {
+            QuickAction::Power(rcs_protocol::PowerAction::Restart)
+        }
         6 => QuickAction::Refresh,
         7 => QuickAction::ToggleAudio,
         8 => return toggle_gaming_lock(hwnd, key),
@@ -410,7 +528,39 @@ unsafe fn show_controls(hwnd: HWND, key: isize) {
     }
 }
 
+unsafe fn confirmed(hwnd: HWND, question: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+    let (text, title) = (to_wide(question), to_wide("RCS"));
+    MessageBoxW(hwnd, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+}
+
+fn is_reconnecting(key: isize) -> bool {
+    windows_map().lock().unwrap().get(&key).is_some_and(|s| s.notice == Notice::Reconnecting)
+}
+
+/// Of [`Notice::Reconnecting`].
+fn notice_rect(width: i32, height: i32) -> RECT {
+    let (half, top) = ((width / 2 - 8).clamp(1, 190), (height / 2 - 34).max(0));
+    RECT { left: width / 2 - half, top, right: width / 2 + half, bottom: top + 68 }
+}
+
+unsafe fn draw_notice(hdc: HDC, mut rect: RECT, padding: i32, text: &str) {
+    let brush = CreateSolidBrush(COLORREF(0x30_24_20));
+    FillRect(hdc, &rect, brush);
+    let _ = DeleteObject(brush);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, COLORREF(0xFF_FF_FF));
+    rect.top += padding;
+    let mut text: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(hdc, &mut text, &mut rect, DT_CENTER | DT_NOPREFIX);
+}
+
+fn is_locked(key: isize) -> bool {
+    windows_map().lock().unwrap().get(&key).is_some_and(|s| s.gaming_lock)
+}
+
 unsafe fn toggle_gaming_lock(hwnd: HWND, key: isize) {
+    release(key, HeldInputs::release);
     if let Ok(mut map) = windows_map().lock() {
         if let Some(state) = map.get_mut(&key) {
             state.gaming_lock = !state.gaming_lock;
@@ -443,14 +593,41 @@ unsafe fn toggle_gaming_lock(hwnd: HWND, key: isize) {
     }
 }
 
-fn send_btn(key: isize, button: MouseButton, pressed: bool) {
+/// Captures the mouse while a button is held, so that its release arrives outside the window too.
+unsafe fn send_btn(hwnd: HWND, button: MouseButton, pressed: bool) {
+    let key = hwnd.0 as isize;
+    let has_buttons = || windows_map().lock().unwrap().get(&key).is_some_and(|s| s.held.has_buttons());
+    let before = has_buttons();
     send_ev(key, InputEvent::MouseButton { button, pressed });
+    // Both calls may run `wnd_proc`, which locks the map.
+    match (before, has_buttons()) {
+        (false, true) => {
+            SetCapture(hwnd);
+        }
+        (true, false) => {
+            let _ = ReleaseCapture();
+        }
+        _ => {}
+    }
 }
 
 fn send_ev(key: isize, event: InputEvent) {
-    if let Ok(map) = windows_map().lock() {
-        if let Some(state) = map.get(&key) {
-            let _ = state.input_tx.send(event);
+    if let Ok(mut map) = windows_map().lock() {
+        if let Some(state) = map.get_mut(&key) {
+            if state.notice != Notice::Reconnecting && state.held.update(&event) {
+                let _ = state.input_tx.send(event);
+            }
+        }
+    }
+}
+
+/// Sends the releases that `take` returns.
+fn release(key: isize, take: fn(&mut HeldInputs) -> Vec<InputEvent>) {
+    if let Ok(mut map) = windows_map().lock() {
+        if let Some(state) = map.get_mut(&key) {
+            for event in take(&mut state.held) {
+                let _ = state.input_tx.send(event);
+            }
         }
     }
 }

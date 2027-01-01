@@ -1,23 +1,31 @@
+use crate::auth::Password;
+use crate::failure::{
+    ConnectFailure, FailureKind, CLOSE_BAD_LOGIN, CLOSE_HOST_STOPPED, CLOSE_LOCKED, CLOSE_LOGIN_TIMEOUT, CLOSE_NORMAL,
+    CLOSE_STALLED, CLOSE_UNAUTHORIZED, CLOSE_VERSION,
+};
 use crate::feedback::{sequence_of, ArrivalRecorder};
 use crate::fragment::{fragment_media_frame_default, FrameReassembler, ReassembledFrame};
+use crate::input::{ClientInput, Held};
 use crate::media_link::MediaLink;
 use crate::opus::{AudioReceiver, Encoder, FRAME_BYTES};
 use crate::relay_client::{
     detect_lan_addrs, read_relay_msg, resolve_socket_addr, spawn_host_relay_agent, write_relay_msg,
     HostRelayRegistration,
 };
-use crate::relay_socket::{make_client_socket, make_host_socket, RcsUdpSocket};
+use crate::relay_socket::{canonical, make_client_socket, make_host_socket, RcsUdpSocket};
 use crate::tools;
-use crate::tls::{make_client_config, make_server_config};
+use crate::tls::{make_client_config, make_server_config, trust};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
+use rcs_guard::{wait_text, Entry, Limiter, Place, Refusal, WaitingRoom};
 use rcs_protocol::{
-    ControlMessage, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage,
-    StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
+    ControlMessage, DisplayInfo, Hello, HelloAck, InputEvent, MediaCodec, MediaKind, RelayMessage, RelayRefusal,
+    PowerAction, Resolution, StreamProfile, FEATURE_DISPLAY_SWITCH, FEATURE_POWER, FEATURE_RESOLUTION, FEATURE_SCALING, FEATURE_MEDIA_FEEDBACK, FEATURE_OPUS_AUDIO, PROTOCOL_VERSION,
 };
+use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,9 +33,20 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 const MAX_CONTROL_MSG_BYTES: usize = 4 * 1024 * 1024;
+/// Enough for every first message. Later ones may be long clipboard texts.
+const MAX_LOGIN_BYTES: usize = 16 * 1024;
 const MAX_WALLPAPER_BYTES: usize = 512 * 1024;
 /// How often a client reports the arrival of media packets.
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
+/// The longest time to spend on telling the other side that a connection ends.
+const GOODBYE: Duration = Duration::from_millis(300);
+
+/// Head start for direct/LAN candidates before starting the relay attempt in parallel.
+const DIRECT_HEAD_START: Duration = Duration::from_millis(300);
+/// If relay wins while direct is almost ready, let direct take over.
+const DIRECT_TIE_BREAK: Duration = Duration::from_millis(80);
+/// Fallback wait for in-flight direct candidates if the relay handshake itself fails.
+const DIRECT_FALLBACK_WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRoute {
@@ -68,6 +87,7 @@ pub(crate) async fn read_message<T: serde::de::DeserializeOwned>(recv: &mut Recv
 /// Where the device tools connect to: by device ID through the relay, or else directly.
 pub struct ToolTarget<'a> {
     pub relay: &'a str,
+    pub relay_token: &'a str,
     pub device: &'a str,
     pub address: &'a str,
     pub token: &'a str,
@@ -78,28 +98,34 @@ pub struct ToolTarget<'a> {
 /// Returns the host's answer to `request`.
 pub(crate) async fn open_tool(
     target: &ToolTarget<'_>,
-    request: &ControlMessage,
-) -> Result<(Connection, ConnectionRoute, ControlMessage)> {
-    let (_endpoint, conn, route) = if !target.device.is_empty() && !target.relay.is_empty() {
-        ClientSession::relay_transport(
-            target.relay,
-            target.device.into(),
-            target.token.into(),
-            target.force_relay,
-        )
-        .await?
-    } else {
-        ClientSession::direct_transport(resolve_socket_addr(target.address).await?).await?
+    request: impl FnOnce(String) -> ControlMessage,
+) -> Result<(Connection, ConnectionRoute, ControlMessage, RecvStream, Password)> {
+    let connect = async {
+        if !target.device.is_empty() && !target.relay.is_empty() {
+            ClientSession::relay_transport(
+                target.relay,
+                target.device.into(),
+                target.relay_token.into(),
+                target.force_relay,
+                &|_| {},
+            )
+            .await
+        } else {
+            ClientSession::direct_transport(resolve_socket_addr(target.address).await?).await
+        }
     };
+    let (password, (_endpoint, _route_source, conn, route)) =
+        Password::new_during(target.token, connect).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    write_control(&mut send, request).await?;
+    let proof = password.client_proof(&conn)?;
+    write_control(&mut send, &request(proof)).await?;
     let answer = match read_control(&mut recv).await {
         Ok(answer) => answer,
         // Hosts close with 1 for a wrong password. Those that do not know the request drop the
         // connection, which closes it with 0.
         Err(err) => return Err(match conn.close_reason() {
-            Some(ConnectionError::ApplicationClosed(close)) if close.error_code == 1u32.into() => {
-                anyhow!("连接密码不正确，请检查两台设备的 RCS 连接密码是否一致")
+            Some(ConnectionError::ApplicationClosed(close)) if close.error_code == CLOSE_UNAUTHORIZED.into() => {
+                anyhow!("连接密码不正确，请确认两台设备的连接密码一致，并且 RCS 都已更新")
             }
             Some(ConnectionError::ApplicationClosed(close)) if close.reason.is_empty() => {
                 anyhow!("远端 RCS 版本过旧，不支持此功能，请先更新远端的 RCS")
@@ -107,7 +133,7 @@ pub(crate) async fn open_tool(
             _ => err.context("远端没有回应"),
         }),
     };
-    Ok((conn, route, answer))
+    Ok((conn, route, answer, recv, password))
 }
 
 async fn write_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
@@ -122,10 +148,14 @@ pub async fn read_control(recv: &mut RecvStream) -> Result<ControlMessage> {
 }
 
 async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
+    read_frame_up_to(recv, MAX_CONTROL_MSG_BYTES).await
+}
+
+async fn read_frame_up_to(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_CONTROL_MSG_BYTES {
+    if len == 0 || len > max {
         return Err(anyhow!("invalid control frame length: {len}"));
     }
     let mut buf = vec![0u8; len];
@@ -136,7 +166,10 @@ async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
 #[derive(Debug, Clone)]
 pub struct HostServerConfig {
     pub bind_addr: SocketAddr,
+    /// Protects this host. Never sent anywhere.
     pub token: String,
+    /// Lets this host register at the relay.
+    pub relay_token: String,
     pub host_name: String,
     pub width: u32,
     pub height: u32,
@@ -163,6 +196,7 @@ pub enum HostEvent {
     Input(InputEvent),
     ClipboardText(String),
     RequestKeyFrame,
+    Power(PowerAction),
     UpdateConfig {
         fps: u32,
         bitrate_kbps: u32,
@@ -177,12 +211,71 @@ fn requested_limit(kbps: u32) -> u32 {
 
 struct ActiveClient {
     requested_kbps: u32,
+    /// The picture height it chose, and when.
+    max_height: Option<(Instant, u32)>,
+    /// The desktop size it chose, and when.
+    resolution: Option<(Instant, Resolution)>,
+    wants_display: bool,
     conn: Connection,
-    control_tx: Arc<Mutex<SendStream>>,
+    control: Arc<ControlStream>,
     /// Set if the client reports arrivals. Other clients get media at a fixed bitrate.
     link: Option<MediaLink>,
     /// Gets Opus instead of PCM.
     opus: bool,
+}
+
+/// The control stream to one client, which several tasks write to.
+struct ControlStream {
+    conn: Connection,
+    /// Held for a whole message, so messages never mix.
+    stream: Mutex<SendStream>,
+    /// The next text to send. A newer one replaces it, because only the latest is of use.
+    clipboard: std::sync::Mutex<Option<Bytes>>,
+    /// Ends the connection after this long without progress.
+    stall: Duration,
+}
+
+impl ControlStream {
+    async fn send(&self, message: &ControlMessage) -> Result<()> {
+        let message = message.to_bytes()?;
+        let mut stream = self.stream.lock().await;
+        self.write(&mut stream, &message).await
+    }
+
+    /// Must not be cancelled, or later messages would continue inside this one. After a timeout,
+    /// the connection is closed before anybody else gets the stream.
+    async fn write(&self, stream: &mut SendStream, message: &[u8]) -> Result<()> {
+        let len = (message.len() as u32).to_be_bytes();
+        for mut rest in [&len[..], message] {
+            while !rest.is_empty() {
+                // Limits the time without progress, not the total, which may be long on slow links.
+                let Ok(written) = tokio::time::timeout(self.stall, stream.write(rest)).await else {
+                    self.conn.close(CLOSE_STALLED.into(), b"client stopped reading");
+                    return Err(anyhow!("client stopped reading"));
+                };
+                rest = &rest[written?..];
+            }
+        }
+        Ok(())
+    }
+
+    /// Does not wait. At most one text waits behind the one being sent.
+    fn send_clipboard(self: &Arc<Self>, message: Bytes) {
+        let waiting = self.clipboard.lock().unwrap().replace(message);
+        if waiting.is_some() {
+            return;
+        }
+        let control = self.clone();
+        tokio::spawn(async move {
+            let mut stream = control.stream.lock().await;
+            let message = control.clipboard.lock().unwrap().take();
+            if let Some(message) = message {
+                if let Err(err) = control.write(&mut stream, &message).await {
+                    debug!("clipboard not sent to {}: {err:#}", control.conn.remote_address());
+                }
+            }
+        });
+    }
 }
 
 /// Audio waiting to be encoded: codec, timestamp and data.
@@ -251,6 +344,7 @@ pub struct HostMediaSender {
     video_frame_id: Arc<AtomicU32>,
     audio_tx: mpsc::Sender<AudioInput>,
     max_video_kbps: Arc<AtomicU32>,
+    display: Arc<std::sync::Mutex<Option<DisplayInfo>>>,
 }
 
 impl HostMediaSender {
@@ -276,13 +370,35 @@ impl HostMediaSender {
         (max > 0).then(|| slowest.unwrap_or(max).min(max).min(requested))
     }
 
+    /// The height to shrink the picture to, or 0 for the original size. All clients share one
+    /// encoder, so the latest choice of those still connected counts.
+    pub async fn video_max_height(&self) -> u32 {
+        let clients = self.clients.read().await;
+        clients.iter().filter_map(|c| c.max_height).max_by_key(|(at, _)| *at).map_or(0, |(_, height)| height)
+    }
+
+    /// The desktop size the latest choice of those still connected asks for. None if nobody chose.
+    pub async fn resolution(&self) -> Option<Resolution> {
+        let clients = self.clients.read().await;
+        clients.iter().filter_map(|c| c.resolution).max_by_key(|(at, _)| *at).map(|(_, r)| r)
+    }
+
+    /// Tells the clients about the desktop size, now and when they connect. Lets them change it.
+    pub async fn set_display(&self, info: DisplayInfo) {
+        *self.display.lock().unwrap() = Some(info.clone());
+        for client in self.clients.read().await.iter().filter(|c| c.wants_display) {
+            let (control, info) = (client.control.clone(), info.clone());
+            tokio::spawn(async move { control.send(&ControlMessage::Display(info)).await });
+        }
+    }
+
     // A separate stream keeps optional previews out of the control protocol.
     pub async fn send_wallpaper(&self, peer: SocketAddr, jpeg: &[u8]) -> Result<()> {
         if jpeg.is_empty() || jpeg.len() > MAX_WALLPAPER_BYTES {
             return Err(anyhow!("invalid wallpaper size"));
         }
         let conn = self.clients.read().await.iter()
-            .find(|client| client.conn.remote_address() == peer)
+            .find(|client| canonical(client.conn.remote_address()) == peer)
             .map(|client| client.conn.clone())
             .context("wallpaper recipient disconnected")?;
         let mut stream = conn.open_uni().await?;
@@ -321,11 +437,15 @@ impl HostMediaSender {
         let _ = self.audio_tx.try_send((codec, timestamp_us, data));
     }
 
+    /// Hands the text to every client's own sender, so none waits for another.
     pub async fn broadcast_clipboard(&self, text: String) {
-        let clients = self.clients.read().await;
-        for client in clients.iter() {
-            let mut tx = client.control_tx.lock().await;
-            let _ = write_control(&mut tx, &ControlMessage::ClipboardText(text.clone())).await;
+        let message = match ControlMessage::ClipboardText(text).to_bytes() {
+            // Clients drop the connection when a message is longer.
+            Ok(message) if message.len() <= MAX_CONTROL_MSG_BYTES => Bytes::from(message),
+            _ => return warn!("clipboard text is too long to send"),
+        };
+        for client in self.clients.read().await.iter() {
+            client.control.send_clipboard(message.clone());
         }
     }
 
@@ -342,21 +462,27 @@ impl HostMediaSender {
 
 pub struct HostServer {
     endpoint: Endpoint,
+    local_addr: SocketAddr,
     media_sender: HostMediaSender,
     events_rx: mpsc::Receiver<HostEvent>,
+    held: Held,
     relay_stop_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl HostServer {
     pub fn bind(config: HostServerConfig) -> Result<Self> {
+        Self::bind_with(config, Limits::default())
+    }
+
+    fn bind_with(config: HostServerConfig, limits: Limits) -> Result<Self> {
         let server_config = make_server_config()?;
-        let udp_sock: Arc<RcsUdpSocket> = make_host_socket(config.bind_addr)
+        let password = Password::new(&config.token);
+        // IPv6 may make the port reachable from the whole internet.
+        let relay = config.relay_addr.as_deref().unwrap_or_default();
+        let udp_sock: Arc<RcsUdpSocket> = make_host_socket(config.bind_addr, relay, password.is_private())
             .with_context(|| format!("bind UDP host socket on {}", config.bind_addr))?;
-        #[cfg(target_os = "macos")]
-        if let Some(relay) = &config.relay_addr {
-            udp_sock.bind_interface(relay)?;
-        }
-        let actual_port = udp_sock.local_addr_direct()?.port();
+        let udp_local = udp_sock.local_addr_direct()?;
+        let actual_port = udp_local.port();
 
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -382,18 +508,16 @@ impl HostServer {
                 .platform
                 .clone()
                 .unwrap_or_else(|| std::env::consts::OS.to_string());
-            let lan_addrs = detect_lan_addrs(actual_port);
             spawn_host_relay_agent(
                 HostRelayRegistration {
                     relay_addr: relay_addr.to_string(),
-                    token: config.token.clone(),
+                    token: config.relay_token.clone(),
                     device_id,
                     host_name: config.host_name.clone(),
                     platform,
-                    lan_addrs,
                     quic_port: actual_port,
                 },
-                udp_sock,
+                udp_sock.clone(),
                 stop_rx,
             );
             Some(stop_tx)
@@ -411,20 +535,38 @@ impl HostServer {
             video_frame_id: Arc::new(AtomicU32::new(0)),
             audio_tx,
             max_video_kbps: Arc::new(AtomicU32::new(0)),
+            display: Arc::default(),
         };
         let max_video_kbps = media_sender.max_video_kbps.clone();
 
+        let held = Held::default();
+        let gate = Arc::new(Gate { password, limits, socket: udp_sock, held: held.clone(), display: media_sender.display.clone() });
         let accept_endpoint = endpoint.clone();
+        let local_addr = udp_local;
         tokio::spawn(async move {
             info!("QUIC host listening on {}", config.bind_addr);
             while let Some(incoming) = accept_endpoint.accept().await {
+                let source = gate.socket.source_ip(incoming.remote_address());
+                let place = match gate.limits.waiting.enter(source, incoming.remote_address_validated()) {
+                    Entry::Enter(place) => place,
+                    Entry::ProveAddress => {
+                        let _ = incoming.retry();
+                        continue;
+                    }
+                    Entry::Full => {
+                        debug!("too many connections without login, refused {source}");
+                        incoming.refuse();
+                        continue;
+                    }
+                };
                 let cfg = config.clone();
+                let gate = gate.clone();
                 let clients_ref = clients.clone();
                 let ev_tx = events_tx.clone();
                 let max_kbps = max_video_kbps.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        handle_incoming(incoming, cfg, clients_ref, ev_tx, max_kbps).await
+                        handle_incoming(incoming, place, cfg, gate, clients_ref, ev_tx, max_kbps).await
                     {
                         warn!("client session ended with error: {err:#}");
                     }
@@ -434,14 +576,16 @@ impl HostServer {
 
         Ok(Self {
             endpoint,
+            local_addr,
             media_sender,
             events_rx,
+            held,
             relay_stop_tx: std::sync::Mutex::new(relay_stop_tx),
         })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.endpoint.local_addr()?)
+        Ok(self.local_addr)
     }
 
     pub fn media_sender(&self) -> HostMediaSender {
@@ -452,54 +596,157 @@ impl HostServer {
         self.events_rx.recv().await
     }
 
+    /// Releases for everything the clients still hold down. Inject them when you stop handling
+    /// events, because those of the closed connections are not seen then.
+    pub fn release_held(&self) -> Vec<InputEvent> {
+        self.held.release_all()
+    }
+
+    /// Clients take this for a restart and try to come back. See [`Self::stop_sharing`].
     pub fn close(&self) {
+        self.close_with(CLOSE_NORMAL, "host shutdown");
+    }
+
+    fn close_with(&self, code: u32, reason: &str) {
         if let Ok(mut guard) = self.relay_stop_tx.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(());
             }
         }
-        self.endpoint.close(0u32.into(), b"host shutdown");
+        self.endpoint.close(code.into(), reason.as_bytes());
+    }
+
+    /// Like [`Self::close`], and waits until the clients have been told. Use it before the runtime
+    /// ends, because they would otherwise only notice after 15 seconds.
+    pub async fn shutdown(&self) {
+        self.close();
+        self.say_goodbye().await;
+    }
+
+    /// Like [`Self::shutdown`], and tells the clients that the user ended it, so they do not try to
+    /// come back.
+    pub async fn stop_sharing(&self) {
+        self.close_with(CLOSE_HOST_STOPPED, "host stopped sharing");
+        self.say_goodbye().await;
+    }
+
+    async fn say_goodbye(&self) {
+        let _ = tokio::time::timeout(GOODBYE, self.endpoint.wait_idle()).await;
     }
 }
 
-async fn handle_incoming(
-    incoming: quinn::Incoming,
-    config: HostServerConfig,
-    clients: Arc<RwLock<Vec<ActiveClient>>>,
-    events_tx: mpsc::Sender<HostEvent>,
-    max_video_kbps: Arc<AtomicU32>,
-) -> Result<()> {
-    let conn = incoming.await.context("accept QUIC connection")?;
-    let peer_addr = conn.remote_address();
-    let (mut send, mut recv) = conn.accept_bi().await.context("accept control stream")?;
+/// What every way into the host has to pass.
+struct Gate {
+    password: Password,
+    limits: Limits,
+    socket: Arc<RcsUdpSocket>,
+    held: Held,
+    /// What `HostMediaSender::set_display` was last given.
+    display: Arc<std::sync::Mutex<Option<DisplayInfo>>>,
+}
 
-    let first = read_frame(&mut recv).await.context("read Hello")?;
+struct Limits {
+    limiter: Limiter,
+    waiting: WaitingRoom,
+    /// From the first packet of a connection until its password has been accepted.
+    login: Duration,
+    /// How long a client may leave the control stream unread.
+    stall: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            limiter: Limiter::default(),
+            waiting: WaitingRoom::default(),
+            login: Duration::from_secs(10),
+            stall: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Why a client may not enter: what the connection is closed with, and what the client is told.
+struct Denied {
+    code: u32,
+    reason: String,
+}
+
+impl Gate {
+    fn admit(&self, conn: &Connection, version: u32, proof: &str) -> Result<(), Denied> {
+        // Says nothing about the password, so it does not count as a guess.
+        if version != PROTOCOL_VERSION {
+            return Err(Denied { code: CLOSE_VERSION, reason: "两端 RCS 版本不兼容，请都更新到最新版".into() });
+        }
+        let source = self.socket.source_ip(conn.remote_address());
+        self.limits.limiter.attempt(source, || self.password.accepts_client(conn, proof)).map_err(|refusal| match refusal {
+            // Older apps look for this text.
+            Refusal::WrongPassword => {
+                Denied { code: CLOSE_UNAUTHORIZED, reason: "invalid protocol version or token".into() }
+            }
+            Refusal::Locked(wait) => Denied { code: CLOSE_LOCKED, reason: locked_message(wait) },
+        })
+    }
+}
+
+fn locked_message(wait: Duration) -> String {
+    format!("连接密码错误次数过多，请在 {}后再试", wait_text(wait))
+}
+
+/// Ends the stream and waits a little until the client has all of it. Closing the connection
+/// earlier could lose the answer.
+async fn finish_answer(send: &mut SendStream) -> Result<()> {
+    send.finish()?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+    Ok(())
+}
+
+/// A client that proved the password.
+enum Login {
+    Session { hello: Hello, features: u32, send: SendStream, recv: RecvStream },
+    Tools,
+}
+
+/// Reads the first message and answers it. Returns `None` if there is nothing more to do.
+async fn login(conn: &Connection, config: &HostServerConfig, gate: &Gate) -> Result<Option<Login>> {
+    let password = &gate.password;
+    let peer_addr = canonical(conn.remote_address());
+    let (mut send, mut recv) = conn.accept_bi().await.context("accept control stream")?;
+    let first = match read_frame_up_to(&mut recv, MAX_LOGIN_BYTES).await {
+        Ok(first) => first,
+        Err(err) => {
+            conn.close(CLOSE_BAD_LOGIN.into(), b"invalid first message");
+            return Err(err.context("read Hello"));
+        }
+    };
     let (first, features) = ControlMessage::from_bytes_with_features(&first)?;
     let hello = match first {
         // From versions whose tools needed an SSH server.
         ControlMessage::OpenSsh { .. } => {
             let answer = Err("两端 RCS 版本不一致，请更新本机的 RCS".into());
             write_control(&mut send, &ControlMessage::SshReady(answer)).await?;
-            send.finish()?;
-            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-            return Ok(());
+            finish_answer(&mut send).await?;
+            return Ok(None);
         }
         ControlMessage::OpenTools { protocol_version, token } => {
-            if protocol_version != PROTOCOL_VERSION || token.is_empty() || token != config.token {
-                conn.close(1u32.into(), b"unauthorized");
-                return Err(anyhow!("rejected tool connection from {peer_addr}"));
+            if let Err(Denied { code, reason }) = gate.admit(conn, protocol_version, &token) {
+                // Clients have their own text for a wrong password.
+                if code != CLOSE_UNAUTHORIZED {
+                    write_control(&mut send, &ControlMessage::ToolsReady(Err(reason.clone()))).await?;
+                    finish_answer(&mut send).await?;
+                }
+                conn.close(code.into(), reason.as_bytes());
+                return Err(anyhow!("rejected tool connection from {peer_addr}: {reason}"));
             }
-            let refusal = tools::refusal(&token);
+            let refusal = tools::refusal(password);
             let answer = refusal.map_or(Ok(()), |reason| Err(reason.into()));
             write_control(&mut send, &ControlMessage::ToolsReady(answer)).await?;
-            send.finish()?;
+            write_message(&mut send, &password.host_proof(conn)?).await?;
             if refusal.is_some() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-            } else {
-                info!("Device tools opened by {peer_addr}");
-                tools::serve(&conn).await;
+                finish_answer(&mut send).await?;
+                return Ok(None);
             }
-            return Ok(());
+            send.finish()?;
+            return Ok(Some(Login::Tools));
         }
         ControlMessage::Hello(h) => h,
         other => {
@@ -507,10 +754,10 @@ async fn handle_incoming(
         }
     };
 
-    if hello.protocol_version != PROTOCOL_VERSION || hello.token != config.token {
+    if let Err(Denied { code, reason }) = gate.admit(conn, hello.protocol_version, &hello.token) {
         let ack = HelloAck {
             accepted: false,
-            reason: Some("invalid protocol version or token".into()),
+            reason: Some(reason.clone()),
             host_name: config.host_name.clone(),
             width: config.width,
             height: config.height,
@@ -519,14 +766,16 @@ async fn handle_incoming(
             audio_codec: config.audio_codec,
         };
         let _ = write_control(&mut send, &ControlMessage::HelloAck(ack)).await;
-        conn.close(1u32.into(), b"unauthorized");
-        return Err(anyhow!("rejected client {peer_addr}: bad token or version"));
+        let _ = finish_answer(&mut send).await;
+        conn.close(code.into(), reason.as_bytes());
+        return Err(anyhow!("rejected client {peer_addr}: {reason}"));
     }
 
     let opus = features & FEATURE_OPUS_AUDIO != 0;
     let ack = HelloAck {
         accepted: true,
-        reason: None,
+        // Older clients only read this when they were rejected.
+        reason: password.host_proof(conn)?,
         host_name: config.host_name.clone(),
         width: config.width,
         height: config.height,
@@ -535,27 +784,87 @@ async fn handle_incoming(
         audio_codec: config.audio_codec.map(|c| if opus { MediaCodec::Opus48kStereo } else { c }),
     };
     let reply = ControlMessage::HelloAck(ack)
-        .to_bytes_with_features(features & FEATURE_DISPLAY_SWITCH)?;
+        .to_bytes_with_features(features & (FEATURE_DISPLAY_SWITCH | FEATURE_SCALING | FEATURE_POWER))?;
     write_frame(&mut send, &reply)
         .await
         .context("send HelloAck")?;
+    Ok(Some(Login::Session { hello, features, send, recv }))
+}
 
-    let control_tx = Arc::new(Mutex::new(send));
+async fn handle_incoming(
+    incoming: quinn::Incoming,
+    place: Place,
+    config: HostServerConfig,
+    gate: Arc<Gate>,
+    clients: Arc<RwLock<Vec<ActiveClient>>>,
+    events_tx: mpsc::Sender<HostEvent>,
+    max_video_kbps: Arc<AtomicU32>,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + gate.limits.login;
+    let conn = tokio::time::timeout_at(deadline, incoming.into_future())
+        .await
+        .context("QUIC handshake timed out")?
+        .context("accept QUIC connection")?;
+    let peer_addr = canonical(conn.remote_address());
+    let Ok(login) = tokio::time::timeout_at(deadline, login(&conn, &config, &gate)).await else {
+        conn.close(CLOSE_LOGIN_TIMEOUT.into(), b"login timed out");
+        return Err(anyhow!("{peer_addr} did not log in in time"));
+    };
+    let Some(login) = login? else { return Ok(()) };
+    drop(place);
+    trust(&conn);
+    gate.socket.start_direct_upgrade(peer_addr, conn.clone());
+    let (hello, features, send, mut recv) = match login {
+        Login::Tools => {
+            info!("Device tools opened by {peer_addr}");
+            tools::serve(&conn).await;
+            return Ok(());
+        }
+        Login::Session { hello, features, send, recv } => (hello, features, send, recv),
+    };
+
+    let opus = features & FEATURE_OPUS_AUDIO != 0;
+    let control = Arc::new(ControlStream {
+        conn: conn.clone(),
+        stream: Mutex::new(send),
+        clipboard: std::sync::Mutex::new(None),
+        stall: gate.limits.stall,
+    });
     let conn_id = conn.stable_id();
     let adaptive = features & FEATURE_MEDIA_FEEDBACK != 0 && max_video_kbps.load(Ordering::Relaxed) > 0;
     let link = adaptive.then(|| {
         let ev_tx = events_tx.clone();
+        let waiting = Arc::new(AtomicBool::new(false));
         MediaLink::spawn(conn.clone(), max_video_kbps, opus, move || {
-            let _ = ev_tx.try_send(HostEvent::RequestKeyFrame);
+            // One request in line is enough for all that come meanwhile.
+            if waiting.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let (ev_tx, waiting) = (ev_tx.clone(), waiting.clone());
+            tokio::spawn(async move {
+                let permit = ev_tx.reserve().await;
+                waiting.store(false, Ordering::Release);
+                if let Ok(permit) = permit {
+                    permit.send(HostEvent::RequestKeyFrame);
+                }
+            });
         })
     });
     clients.write().await.push(ActiveClient {
         requested_kbps: requested_limit(hello.preferred_bitrate_kbps),
+        max_height: None,
+        resolution: None,
+        wants_display: features & FEATURE_RESOLUTION != 0,
         conn: conn.clone(),
-        control_tx: control_tx.clone(),
+        control: control.clone(),
         link,
         opus,
     });
+
+    let display = gate.display.lock().unwrap().clone();
+    if let Some(display) = display.filter(|_| features & FEATURE_RESOLUTION != 0) {
+        control.send(&ControlMessage::Display(display)).await?;
+    }
 
     info!("Client {} ({}) connected", hello.client_name, peer_addr);
     let _ = events_tx
@@ -567,16 +876,22 @@ async fn handle_incoming(
         .await;
     let _ = events_tx.send(HostEvent::RequestKeyFrame).await;
 
+    let mut inputs = ClientInput::new(conn_id, events_tx.clone(), gate.held.clone());
     loop {
-        match read_control(&mut recv).await {
+        let message = read_control(&mut recv).await;
+        // Clients send a ping every second, so no motion waits for longer.
+        inputs.try_flush();
+        match message {
             Ok(ControlMessage::Input(input)) => {
-                let _ = events_tx.try_send(HostEvent::Input(input));
+                if inputs.push(input).await.is_err() {
+                    break;
+                }
             }
             Ok(ControlMessage::ClipboardText(text)) => {
                 let _ = events_tx.send(HostEvent::ClipboardText(text)).await;
             }
             Ok(ControlMessage::RequestKeyFrame) => {
-                let _ = events_tx.try_send(HostEvent::RequestKeyFrame);
+                let _ = events_tx.send(HostEvent::RequestKeyFrame).await;
             }
             Ok(ControlMessage::Ping {
                 seq,
@@ -587,9 +902,26 @@ async fn handle_incoming(
                     client_time_us,
                     server_time_us: now_micros(),
                 };
-                let mut tx = control_tx.lock().await;
-                if write_control(&mut tx, &pong).await.is_err() {
+                if control.send(&pong).await.is_err() {
                     break;
+                }
+            }
+            Ok(ControlMessage::SetMaxHeight(height)) => {
+                let height = if height == 0 { 0 } else { height.clamp(360, 4320) };
+                if let Some(active) = clients.write().await.iter_mut()
+                    .find(|c| c.conn.stable_id() == conn_id)
+                {
+                    active.max_height = Some((Instant::now(), height));
+                }
+            }
+            Ok(ControlMessage::Power(action)) => {
+                let _ = events_tx.send(HostEvent::Power(action)).await;
+            }
+            Ok(ControlMessage::SetResolution(wanted)) => {
+                if let Some(active) = clients.write().await.iter_mut()
+                    .find(|c| c.conn.stable_id() == conn_id)
+                {
+                    active.resolution = Some((Instant::now(), wanted));
                 }
             }
             Ok(ControlMessage::UpdateConfig {
@@ -619,6 +951,7 @@ async fn handle_incoming(
         .write()
         .await
         .retain(|c| c.conn.stable_id() != conn_id);
+    let _ = inputs.finish().await;
     let _ = events_tx
         .send(HostEvent::ClientDisconnected { peer_addr })
         .await;
@@ -626,12 +959,25 @@ async fn handle_incoming(
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ClientStats {
     pub rtt_us: u64,
     pub video_frames_received: u64,
     pub video_frames_dropped: u64,
     pub audio_frames_received: u64,
+    pub route: ConnectionRoute,
+}
+
+impl Default for ClientStats {
+    fn default() -> Self {
+        Self {
+            rtt_us: 0,
+            video_frames_received: 0,
+            video_frames_dropped: 0,
+            audio_frames_received: 0,
+            route: ConnectionRoute::Direct,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -639,8 +985,25 @@ pub enum ClientEvent {
     VideoFrame(ReassembledFrame),
     AudioFrame(ReassembledFrame),
     ClipboardText(String),
-    Disconnected(String),
+    /// The host lets this client choose the desktop size. Comes again after every change.
+    Display(DisplayInfo),
+    Disconnected(ConnectFailure),
 }
+
+/// What a connection attempt is doing, reported as it happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// Asking the relay server for the device.
+    FindingDevice,
+    /// Trying the device's own addresses.
+    Direct,
+    /// Going through the public relay.
+    Relay,
+    /// The transport is up; waiting for the host to accept.
+    Handshake,
+}
+
+type OnStage<'a> = &'a (dyn Fn(ConnectStage) + Send + Sync);
 
 pub struct ClientSession {
     endpoint: Endpoint,
@@ -648,7 +1011,12 @@ pub struct ClientSession {
     control_tx: Arc<Mutex<SendStream>>,
     pub ack: HelloAck,
     pub can_switch_display: bool,
+    /// Whether [`Self::set_max_height`] has an effect.
+    pub can_scale: bool,
+    /// Whether [`Self::power`] may be used.
+    pub can_power: bool,
     pub route: ConnectionRoute,
+    route_source: Option<(Arc<RcsUdpSocket>, SocketAddr)>,
     rtt_us: Arc<AtomicU64>,
     video_rx_count: Arc<AtomicU64>,
     video_drop_count: Arc<AtomicU64>,
@@ -677,14 +1045,28 @@ impl ClientSession {
         client_name: String,
         profile: StreamProfile,
     ) -> Result<Self> {
-        let (endpoint, conn, route) = Self::direct_transport(server_addr).await?;
-        Self::finish_handshake(endpoint, conn, route, token, client_name, profile).await
+        Self::connect_observed(server_addr, token, client_name, profile, &|_| {}).await
+    }
+
+    /// Like [`Self::connect`]. Dropping the future abandons the attempt.
+    pub async fn connect_observed(
+        server_addr: SocketAddr,
+        token: String,
+        client_name: String,
+        profile: StreamProfile,
+        on_stage: OnStage<'_>,
+    ) -> Result<Self> {
+        on_stage(ConnectStage::Direct);
+        let (password, (endpoint, route_source, conn, route)) =
+            Password::new_during(&token, Self::direct_transport(server_addr)).await?;
+        on_stage(ConnectStage::Handshake);
+        Self::finish_handshake(endpoint, route_source, conn, route, password, client_name, profile).await
     }
 
     async fn direct_transport(
         server_addr: SocketAddr,
-    ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
-        let udp_sock = make_client_socket()?;
+    ) -> Result<(Endpoint, Option<(Arc<RcsUdpSocket>, SocketAddr)>, Connection, ConnectionRoute)> {
+        let udp_sock = make_client_socket("")?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             None,
@@ -699,7 +1081,7 @@ impl ClientSession {
             .await
             .with_context(|| format!("connect to host {server_addr}"))?;
 
-        Ok((endpoint, conn, ConnectionRoute::Direct))
+        Ok((endpoint, None, conn, ConnectionRoute::Direct))
     }
 
     /// Connects to a remote host by `target_device_id` via a public `rcs-relay` server:
@@ -708,29 +1090,48 @@ impl ClientSession {
     /// 3. Automatically falls back to encrypted QUIC-over-UDP relay forwarding if P2P cannot penetrate NAT
     pub async fn connect_via_relay(
         relay_addr: &str,
+        relay_token: String,
         target_device_id: String,
         token: String,
         client_name: String,
         profile: StreamProfile,
         force_relay: bool,
     ) -> Result<Self> {
-        let (endpoint, conn, route) =
-            Self::relay_transport(relay_addr, target_device_id, token.clone(), force_relay).await?;
-        Self::finish_handshake(endpoint, conn, route, token, client_name, profile).await
+        Self::connect_via_relay_observed(
+            relay_addr, relay_token, target_device_id, token, client_name, profile, force_relay, &|_| {},
+        )
+        .await
+    }
+
+    /// Like [`Self::connect_via_relay`]. Dropping the future abandons the attempt.
+    pub async fn connect_via_relay_observed(
+        relay_addr: &str,
+        relay_token: String,
+        target_device_id: String,
+        token: String,
+        client_name: String,
+        profile: StreamProfile,
+        force_relay: bool,
+        on_stage: OnStage<'_>,
+    ) -> Result<Self> {
+        let connect = Self::relay_transport(relay_addr, target_device_id, relay_token, force_relay, on_stage);
+        let (password, (endpoint, route_source, conn, route)) = Password::new_during(&token, connect).await?;
+        on_stage(ConnectStage::Handshake);
+        Self::finish_handshake(endpoint, route_source, conn, route, password, client_name, profile).await
     }
 
     async fn relay_transport(
         relay_addr: &str,
         target_device_id: String,
-        token: String,
+        relay_token: String,
         force_relay: bool,
-    ) -> Result<(Endpoint, Connection, ConnectionRoute)> {
+        on_stage: OnStage<'_>,
+    ) -> Result<(Endpoint, Option<(Arc<RcsUdpSocket>, SocketAddr)>, Connection, ConnectionRoute)> {
+        on_stage(ConnectStage::FindingDevice);
         let tcp_addr = resolve_socket_addr(relay_addr).await?;
-        let udp_sock = make_client_socket()?;
-        #[cfg(target_os = "macos")]
-        udp_sock.bind_interface(relay_addr)?;
+        let udp_sock = make_client_socket(relay_addr)?;
         let local_port = udp_sock.local_addr_direct()?.port();
-        let client_lan_addrs = if force_relay { Vec::new() } else { detect_lan_addrs(local_port) };
+        let client_lan_addrs = if force_relay { Vec::new() } else { detect_lan_addrs(local_port, relay_addr, udp_sock.has_v6()) };
 
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -753,7 +1154,14 @@ impl ClientSession {
                 if force_relay {
                     return Ok(None);
                 }
-                let addr = udp_sock.probe_public_addr(guessed_udp).await.ok();
+                // Cap guessed-port STUN so a non-standard relay UDP port cannot stall fast connect.
+                let addr = tokio::time::timeout(
+                    Duration::from_millis(750),
+                    udp_sock.probe_public_addr(guessed_udp),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
                 Ok(addr.map(|a| a.to_string()))
             }
         )?;
@@ -762,7 +1170,7 @@ impl ClientSession {
         write_relay_msg(
             &mut stream,
             &RelayMessage::RequestConnect {
-                token: token.clone(),
+                token: relay_token,
                 target_device_id: target_device_id.clone(),
                 client_public_addr,
                 client_lan_addrs,
@@ -788,10 +1196,16 @@ impl ClientSession {
                 reason,
                 ..
             } => {
-                return Err(anyhow!(
-                    "relay rejected connection to '{target_device_id}': {}",
-                    reason.unwrap_or_else(|| "unknown".into())
-                ));
+                let refusal = RelayRefusal::from(reason.as_deref().unwrap_or("unknown"));
+                let kind = match refusal {
+                    RelayRefusal::WrongToken => FailureKind::WrongRelayPassword,
+                    RelayRefusal::LockedOut(_) => FailureKind::LockedOut,
+                    RelayRefusal::Offline { .. } => FailureKind::Offline,
+                    RelayRefusal::Busy => FailureKind::Interrupted,
+                    RelayRefusal::Other(_) => FailureKind::Unknown,
+                };
+                let message = format!("relay rejected connection to '{target_device_id}': {refusal}");
+                return Err(ConnectFailure::new(kind, message).into());
             }
             other => return Err(anyhow!("unexpected relay response: {other:?}")),
         };
@@ -799,46 +1213,150 @@ impl ClientSession {
 
         let relay_udp_addr = SocketAddr::new(tcp_addr.ip(), relay_udp_port);
 
-        // Step 2: Try direct LAN + P2P hole-punching first (unless force_relay is set)
+        let mut candidates: Vec<(SocketAddr, ConnectionRoute)> = Vec::new();
         if !force_relay {
-            let mut candidates: Vec<(SocketAddr, ConnectionRoute)> = Vec::new();
             for s in &host_lan_addrs {
                 if let Ok(sa) = s.parse::<SocketAddr>() {
-                    candidates.push((sa, ConnectionRoute::Direct));
-                }
-            }
-            if let Some(pub_s) = &host_public_addr {
-                if let Ok(sa) = pub_s.parse::<SocketAddr>() {
-                    if !candidates.iter().any(|(a, _)| *a == sa) {
+                    if sa.is_ipv4() {
+                        candidates.push((sa, ConnectionRoute::Direct));
+                    } else if udp_sock.has_v6() {
                         candidates.push((sa, ConnectionRoute::P2pHolePunched));
                     }
                 }
             }
-
-            if !candidates.is_empty() {
-                let raw_addrs: Vec<SocketAddr> = candidates.iter().map(|(a, _)| *a).collect();
-                info!(
-                    "Session {session_id}: attempting P2P/LAN hole punch to {:?}",
-                    raw_addrs
-                );
-                let punch_sock = udp_sock.clone();
-                let punch_targets = raw_addrs.clone();
-                tokio::spawn(async move {
-                    punch_sock.send_punch_burst(&punch_targets, session_id).await;
-                });
-
-                // QUIC Initial packets also open NAT mappings. Let retries overlap the burst.
-                if let Some((conn, route)) = race_direct_connect(&endpoint, &candidates).await {
-                    info!("Session {session_id}: connected directly via {}", route.label());
-                    return Ok((endpoint, conn, route));
+            if let Some(pub_s) = &host_public_addr {
+                if let Ok(sa) = pub_s.parse::<SocketAddr>() {
+                    if (sa.is_ipv4() || udp_sock.has_v6())
+                        && !candidates.iter().any(|(a, _)| *a == sa)
+                    {
+                        candidates.push((sa, ConnectionRoute::P2pHolePunched));
+                    }
                 }
-                warn!(
-                    "Session {session_id}: direct/P2P timed out, falling back to public UDP relay {relay_udp_addr}"
-                );
             }
         }
 
-        // Step 3: Encrypted QUIC-over-UDP relay fallback (100% NAT-proof)
+        // Step 2: Give direct/LAN candidates a short head start, then race relay in parallel.
+        if !force_relay && !candidates.is_empty() {
+            let raw_addrs: Vec<SocketAddr> = candidates.iter().map(|(a, _)| *a).collect();
+            info!(
+                "Session {session_id}: attempting P2P/LAN hole punch to {:?}",
+                raw_addrs
+            );
+            let punch_sock = udp_sock.clone();
+            let punch_targets = raw_addrs.clone();
+            let punch_handle = tokio::spawn(async move {
+                punch_sock.send_punch_burst(&punch_targets, session_id).await;
+            });
+
+            on_stage(ConnectStage::Direct);
+            let (mut direct_rx, direct_handles) = start_direct_race(&endpoint, &candidates);
+            let mut direct_done = false;
+
+            match tokio::time::timeout(DIRECT_HEAD_START, direct_rx.recv()).await {
+                Ok(Some((conn, route))) => {
+                    punch_handle.abort();
+                    cleanup_direct_race(direct_handles, direct_rx);
+                    info!("Session {session_id}: connected directly via {}", route.label());
+                    return Ok((endpoint, None, conn, route));
+                }
+                Ok(None) => direct_done = true,
+                Err(_) => {}
+            }
+
+            // Head start elapsed without a direct winner: start relay while direct continues.
+            on_stage(ConnectStage::Relay);
+            let vaddr = udp_sock.register_relay_route_with_candidates(
+                session_id,
+                relay_udp_addr,
+                &candidates,
+            );
+            let reg_sock = udp_sock.clone();
+            tokio::spawn(async move {
+                reg_sock.send_relay_reg(session_id, relay_udp_addr).await;
+            });
+            let relay_connect = endpoint
+                .connect(vaddr, "rcs.local")
+                .context("start relayed QUIC connect")?;
+            let relay_fut = tokio::time::timeout(Duration::from_secs(8), relay_connect);
+            tokio::pin!(relay_fut);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    direct = direct_rx.recv(), if !direct_done => match direct {
+                        Some((conn, route)) => {
+                            punch_handle.abort();
+                            cleanup_direct_race(direct_handles, direct_rx);
+                            info!("Session {session_id}: connected directly via {}", route.label());
+                            return Ok((endpoint, None, conn, route));
+                        }
+                        None => direct_done = true,
+                    },
+                    relay_res = &mut relay_fut => {
+                        match relay_res {
+                            Ok(Ok(relay_conn)) => {
+                                // Direct wins if it is ready at about the same time as relay.
+                                if !direct_done {
+                                    if let Ok(Some((direct_conn, direct_route))) =
+                                        tokio::time::timeout(DIRECT_TIE_BREAK, direct_rx.recv()).await
+                                    {
+                                        relay_conn.close(0u32.into(), b"prefer direct");
+                                        punch_handle.abort();
+                                        cleanup_direct_race(direct_handles, direct_rx);
+                                        info!(
+                                            "Session {session_id}: direct won tie-break via {}",
+                                            direct_route.label()
+                                        );
+                                        return Ok((endpoint, None, direct_conn, direct_route));
+                                    }
+                                }
+                                punch_handle.abort();
+                                cleanup_direct_race(direct_handles, direct_rx);
+                                udp_sock.start_direct_upgrade(vaddr, relay_conn.clone());
+                                info!(
+                                    "Session {session_id}: connected via public UDP relay ({relay_udp_addr})"
+                                );
+                                return Ok((
+                                    endpoint,
+                                    Some((udp_sock, vaddr)),
+                                    relay_conn,
+                                    ConnectionRoute::PublicRelay,
+                                ));
+                            }
+                            relay_err => {
+                                // Relay failed; let still-running direct candidates finish briefly.
+                                if !direct_done {
+                                    if let Ok(Some((direct_conn, direct_route))) =
+                                        tokio::time::timeout(DIRECT_FALLBACK_WAIT, direct_rx.recv()).await
+                                    {
+                                        punch_handle.abort();
+                                        cleanup_direct_race(direct_handles, direct_rx);
+                                        info!(
+                                            "Session {session_id}: connected directly via {} after relay error",
+                                            direct_route.label()
+                                        );
+                                        return Ok((endpoint, None, direct_conn, direct_route));
+                                    }
+                                }
+                                punch_handle.abort();
+                                cleanup_direct_race(direct_handles, direct_rx);
+                                relay_err
+                                    .with_context(|| {
+                                        format!(
+                                            "中继握手超时，信令已连通，请检查双方到 {relay_udp_addr} 的 UDP 路由"
+                                        )
+                                    })?
+                                    .context("relayed QUIC handshake failed")?;
+                                unreachable!()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Encrypted QUIC-over-UDP relay only (force_relay or no direct candidates)
+        on_stage(ConnectStage::Relay);
         let vaddr = udp_sock.register_relay_route(session_id, relay_udp_addr);
         udp_sock.send_relay_reg(session_id, relay_udp_addr).await;
 
@@ -850,25 +1368,36 @@ impl ClientSession {
         .with_context(|| format!("中继握手超时，信令已连通，请检查双方到 {relay_udp_addr} 的 UDP 路由"))?
         .context("relayed QUIC handshake failed")?;
 
+        if !force_relay {
+            udp_sock.start_direct_upgrade(vaddr, conn.clone());
+        }
         info!(
             "Session {session_id}: connected via public UDP relay ({relay_udp_addr})"
         );
-        Ok((endpoint, conn, ConnectionRoute::PublicRelay))
+        Ok((
+            endpoint,
+            Some((udp_sock, vaddr)),
+            conn,
+            ConnectionRoute::PublicRelay,
+        ))
     }
 
     async fn finish_handshake(
         endpoint: Endpoint,
+        route_source: Option<(Arc<RcsUdpSocket>, SocketAddr)>,
         conn: Connection,
         route: ConnectionRoute,
-        token: String,
+        password: Password,
         client_name: String,
         profile: StreamProfile,
     ) -> Result<Self> {
+        // A closed connection says more than the stream that broke because of it.
+        let failed = |err: anyhow::Error| closed_by(&conn, err);
         let (mut send, mut recv) = conn.open_bi().await.context("open control stream")?;
 
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
-            token,
+            token: password.client_proof(&conn)?,
             client_name,
             preferred_fps: match profile {
                 StreamProfile::Gaming => 120,
@@ -885,20 +1414,25 @@ impl ClientSession {
             want_audio: true,
         };
         let hello = ControlMessage::Hello(hello)
-            .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO | FEATURE_DISPLAY_SWITCH)?;
-        write_frame(&mut send, &hello).await?;
+            .to_bytes_with_features(FEATURE_MEDIA_FEEDBACK | FEATURE_OPUS_AUDIO | FEATURE_DISPLAY_SWITCH | FEATURE_SCALING | FEATURE_RESOLUTION | FEATURE_POWER)?;
+        write_frame(&mut send, &hello).await.map_err(failed)?;
 
-        let (reply, features) = ControlMessage::from_bytes_with_features(&read_frame(&mut recv).await?)?;
+        let reply = read_frame(&mut recv).await.map_err(failed)?;
+        let (reply, features) = ControlMessage::from_bytes_with_features(&reply)?;
         let ack = match reply {
             ControlMessage::HelloAck(ack) => ack,
             other => return Err(anyhow!("unexpected handshake response: {other:?}")),
         };
         if !ack.accepted {
-            return Err(anyhow!(
-                "host rejected session: {}",
-                ack.reason.unwrap_or_else(|| "unknown".into())
-            ));
+            // The code that follows tells the reason. Hosts have always sent one.
+            let kind = match tokio::time::timeout(Duration::from_secs(1), conn.closed()).await {
+                Ok(closed) => FailureKind::of_connection(&closed),
+                Err(_) => FailureKind::WrongPassword,
+            };
+            let reason = ack.reason.unwrap_or_else(|| "unknown".into());
+            return Err(ConnectFailure::new(kind, format!("host rejected session: {reason}")).into());
         }
+        password.check_host(&conn, ack.reason.as_deref())?;
 
         let control_tx = Arc::new(Mutex::new(send));
         let (events_tx, events_rx) = mpsc::channel(256);
@@ -910,6 +1444,7 @@ impl ClientSession {
         // Task 1: control stream receiver
         let ctrl_events = events_tx.clone();
         let ctrl_rtt = rtt_us.clone();
+        let ctrl_conn = conn.clone();
         tokio::spawn(async move {
             loop {
                 match read_control(&mut recv).await {
@@ -920,10 +1455,13 @@ impl ClientSession {
                     Ok(ControlMessage::ClipboardText(text)) => {
                         let _ = ctrl_events.send(ClientEvent::ClipboardText(text)).await;
                     }
+                    Ok(ControlMessage::Display(info)) => {
+                        let _ = ctrl_events.send(ClientEvent::Display(info)).await;
+                    }
                     Ok(_) => {}
                     Err(err) => {
                         let _ = ctrl_events
-                            .send(ClientEvent::Disconnected(err.to_string()))
+                            .send(ClientEvent::Disconnected(ConnectFailure::of(&closed_by(&ctrl_conn, err))))
                             .await;
                         break;
                     }
@@ -1010,7 +1548,7 @@ impl ClientSession {
                     }
                     Err(err) => {
                         let _ = dg_events
-                            .send(ClientEvent::Disconnected(err.to_string()))
+                            .send(ClientEvent::Disconnected(ConnectFailure::of(&err.into())))
                             .await;
                         break;
                     }
@@ -1047,7 +1585,10 @@ impl ClientSession {
             control_tx,
             ack,
             can_switch_display: features & FEATURE_DISPLAY_SWITCH != 0,
+            can_scale: features & FEATURE_SCALING != 0,
+            can_power: features & FEATURE_POWER != 0,
             route,
+            route_source,
             rtt_us,
             video_rx_count,
             video_drop_count,
@@ -1067,6 +1608,32 @@ impl ClientSession {
     pub async fn request_keyframe(&self) -> Result<()> {
         let mut tx = self.control_tx.lock().await;
         write_control(&mut tx, &ControlMessage::RequestKeyFrame).await
+    }
+
+    /// Asks the host for a smaller picture. 0 is the original size.
+    pub async fn set_max_height(&self, height: u32) -> Result<()> {
+        if !self.can_scale {
+            return Err(anyhow!("host does not support changing the resolution"));
+        }
+        let mut tx = self.control_tx.lock().await;
+        write_control(&mut tx, &ControlMessage::SetMaxHeight(height)).await?;
+        // A host encodes nothing while its screen is still, and this shows the change at once.
+        write_control(&mut tx, &ControlMessage::RequestKeyFrame).await
+    }
+
+    /// Puts the host's computer to sleep or restarts it.
+    pub async fn power(&self, action: PowerAction) -> Result<()> {
+        if !self.can_power {
+            return Err(anyhow!("host does not support sleep and restart"));
+        }
+        let mut tx = self.control_tx.lock().await;
+        write_control(&mut tx, &ControlMessage::Power(action)).await
+    }
+
+    /// Only after a [`ClientEvent::Display`], because other hosts end the connection.
+    pub async fn set_resolution(&self, wanted: Resolution) -> Result<()> {
+        let mut tx = self.control_tx.lock().await;
+        write_control(&mut tx, &ControlMessage::SetResolution(wanted)).await
     }
 
     pub async fn send_clipboard(&self, text: String) -> Result<()> {
@@ -1096,12 +1663,23 @@ impl ClientSession {
         self.events_rx.recv().await
     }
 
+    /// Counts everything the network delivers, for a [`crate::LinkMonitor`].
+    pub fn packets_received(&self) -> u64 {
+        self.conn.stats().udp_rx.datagrams
+    }
+
     pub fn stats(&self) -> ClientStats {
+        let route = self
+            .route_source
+            .as_ref()
+            .and_then(|(sock, vaddr)| sock.active_route(*vaddr))
+            .unwrap_or(self.route);
         ClientStats {
             rtt_us: self.rtt_us.load(Ordering::Relaxed),
             video_frames_received: self.video_rx_count.load(Ordering::Relaxed),
             video_frames_dropped: self.video_drop_count.load(Ordering::Relaxed),
             audio_frames_received: self.audio_rx_count.load(Ordering::Relaxed),
+            route,
         }
     }
 
@@ -1109,14 +1687,28 @@ impl ClientSession {
         self.conn.close(0u32.into(), b"client disconnect");
         self.endpoint.close(0u32.into(), b"client shutdown");
     }
+
+    /// Like [`Self::close`], and waits until the host has been told. See [`HostServer::shutdown`].
+    pub async fn shutdown(&self) {
+        self.close();
+        let _ = tokio::time::timeout(GOODBYE, self.endpoint.wait_idle()).await;
+    }
 }
 
-async fn race_direct_connect(
+/// Replaces an error by the reason why the connection was closed, if it was.
+fn closed_by(conn: &Connection, err: anyhow::Error) -> anyhow::Error {
+    conn.close_reason().map_or(err, anyhow::Error::from)
+}
+
+fn start_direct_race(
     endpoint: &Endpoint,
     candidates: &[(SocketAddr, ConnectionRoute)],
-) -> Option<(Connection, ConnectionRoute)> {
-    let (tx, mut rx) = mpsc::channel(candidates.len().max(1));
-    let mut handles = Vec::new();
+) -> (
+    mpsc::Receiver<(Connection, ConnectionRoute)>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let (tx, rx) = mpsc::channel(candidates.len().max(1));
+    let mut handles = Vec::with_capacity(candidates.len());
 
     for &(addr, route) in candidates {
         let ep = endpoint.clone();
@@ -1124,28 +1716,36 @@ async fn race_direct_connect(
         handles.push(tokio::spawn(async move {
             if let Ok(connecting) = ep.connect(addr, "rcs.local") {
                 if let Ok(conn) = connecting.await {
-                    let _ = tx_c.send((conn, route)).await;
+                    if let Err(err) = tx_c.send((conn, route)).await {
+                        err.0 .0.close(0u32.into(), b"lost race");
+                    }
                 }
             }
         }));
     }
     drop(tx);
+    (rx, handles)
+}
 
-    let winner = tokio::time::timeout(Duration::from_millis(1800), rx.recv())
-        .await
-        .ok()
-        .flatten();
-
+fn cleanup_direct_race(
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    mut rx: mpsc::Receiver<(Connection, ConnectionRoute)>,
+) {
     for h in handles {
         h.abort();
     }
-    winner
+    rx.close();
+    while let Ok((conn, _)) = rx.try_recv() {
+        conn.close(0u32.into(), b"lost race");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconnectPolicy;
     use rcs_protocol::{
+        MouseButton,
         decode_probe, decode_relay_data, decode_relay_reg, encode_probe_ack, PeerInfo,
         RELAY_ROLE_HOST,
     };
@@ -1161,7 +1761,7 @@ mod tests {
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let hello = ControlMessage::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
-            token: "t".into(),
+            token: Password::new_during("t", async { Ok(()) }).await.unwrap().0.client_proof(&conn).unwrap(),
             client_name: "c".into(),
             profile: StreamProfile::Balanced,
             want_audio: true,
@@ -1187,10 +1787,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_latest_choice_of_a_connected_client_sets_the_height() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let media = host.media_sender();
+        let (a, b) = (connect(addr, "private").await.unwrap(), connect(addr, "private").await.unwrap());
+        let becomes = |wanted: u32| {
+            let media = media.clone();
+            async move {
+                let reached = async {
+                    while media.video_max_height().await != wanted {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), reached).await.expect("wrong height");
+            }
+        };
+        assert!(a.can_scale);
+        assert_eq!(media.video_max_height().await, 0);
+        a.set_max_height(1080).await.unwrap();
+        becomes(1080).await;
+        b.set_max_height(1).await.unwrap();
+        becomes(360).await;
+        b.close();
+        becomes(1080).await;
+        a.set_max_height(0).await.unwrap();
+        becomes(0).await;
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn clients_choose_the_desktop_size_until_they_leave() {
+        let host = test_host("127.0.0.1:0", "private");
+        let media = host.media_sender();
+        let info = DisplayInfo { current: (2560, 1440), original: (2560, 1440), sizes: vec![(2560, 1440)], error: None };
+        media.set_display(info.clone()).await;
+        let mut a = connect(host.local_addr().unwrap(), "private").await.unwrap();
+        let next = async |a: &mut ClientSession| loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), a.next_event()).await.expect("no display");
+            if let ClientEvent::Display(info) = event.unwrap() { return info }
+        };
+        assert_eq!(next(&mut a).await, info);
+        let becomes = async |wanted| {
+            let reached = async {
+                while media.resolution().await != wanted { tokio::time::sleep(Duration::from_millis(5)).await }
+            };
+            tokio::time::timeout(Duration::from_secs(5), reached).await.expect("wrong size");
+        };
+        assert_eq!(media.resolution().await, None);
+        a.set_resolution(Resolution::Shape(2360, 1640)).await.unwrap();
+        becomes(Some(Resolution::Shape(2360, 1640))).await;
+        let changed = DisplayInfo { current: (2072, 1440), ..info };
+        media.set_display(changed.clone()).await;
+        assert_eq!(next(&mut a).await, changed);
+        a.close();
+        becomes(None).await;
+        host.close();
+    }
+
+    #[tokio::test]
     async fn opus_only_goes_to_clients_that_know_it() {
         let server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "t".into(),
+            relay_token: String::new(),
             host_name: "h".into(),
             width: 1280,
             height: 720,
@@ -1250,6 +1910,7 @@ mod tests {
         let mut server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "secret".into(),
+            relay_token: String::new(),
             host_name: "test-host".into(),
             width: 1920,
             height: 1080,
@@ -1296,6 +1957,12 @@ mod tests {
         }
         assert!(got_input);
         assert!(client.can_switch_display);
+        assert!(client.can_power);
+        client.power(PowerAction::Sleep).await.unwrap();
+        let slept = async {
+            while !matches!(server.next_event().await, Some(HostEvent::Power(PowerAction::Sleep))) {}
+        };
+        tokio::time::timeout(Duration::from_secs(5), slept).await.expect("no power event");
         client.send_input(InputEvent::NextDisplay).await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(2), server.next_event()).await.unwrap();
         assert!(matches!(event, Some(HostEvent::Input(InputEvent::NextDisplay))));
@@ -1310,7 +1977,7 @@ mod tests {
             assert_eq!(media_tx.video_bitrate_kbps().await, Some(expected));
         }
 
-        let peer = media_tx.clients.read().await[0].conn.remote_address();
+        let peer = canonical(media_tx.clients.read().await[0].conn.remote_address());
         media_tx.send_wallpaper(peer, b"preview").await.unwrap();
         let preview = tokio::time::timeout(Duration::from_secs(2), client.receive_wallpaper())
             .await.unwrap().unwrap();
@@ -1400,7 +2067,8 @@ mod tests {
                     });
                     while let Ok(msg) = read_relay_msg(&mut r).await {
                         match msg {
-                            RelayMessage::RegisterHost { peer, .. } => {
+                            RelayMessage::RegisterHost { token, peer } => {
+                                assert_eq!(token, "relay-secret");
                                 peers_ref
                                     .write()
                                     .await
@@ -1421,8 +2089,9 @@ mod tests {
                                 let _ = tx.send(RelayMessage::PeerList { peers: list });
                             }
                             RelayMessage::RequestConnect {
-                                target_device_id, ..
+                                token, target_device_id, ..
                             } => {
+                                assert_eq!(token, "relay-secret");
                                 if let Some((info, host_tx)) =
                                     peers_ref.read().await.get(&target_device_id).cloned()
                                 {
@@ -1451,7 +2120,8 @@ mod tests {
 
         let host = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
-            token: "relay-secret".into(),
+            token: "device-secret".into(),
+            relay_token: "relay-secret".into(),
             host_name: "relayed-host".into(),
             width: 1280,
             height: 720,
@@ -1480,16 +2150,23 @@ mod tests {
         assert!(found, "host should appear in public relay peer list");
 
         // Force full encrypted QUIC-over-UDP relay path!
-        let mut client = ClientSession::connect_via_relay(
+        let stages = std::sync::Mutex::new(Vec::new());
+        let mut client = ClientSession::connect_via_relay_observed(
             &relay_tcp_addr.to_string(),
-            "WIN-999001".into(),
             "relay-secret".into(),
+            "WIN-999001".into(),
+            "device-secret".into(),
             "ios-ipad".into(),
             StreamProfile::Office,
             true,
+            &|stage| stages.lock().unwrap().push(stage),
         )
         .await
         .unwrap();
+        assert_eq!(
+            stages.into_inner().unwrap(),
+            [ConnectStage::FindingDevice, ConnectStage::Relay, ConnectStage::Handshake]
+        );
 
         assert_eq!(client.route, ConnectionRoute::PublicRelay);
         assert_eq!(client.ack.host_name, "relayed-host");
@@ -1512,11 +2189,745 @@ mod tests {
         host.close();
     }
 
+    fn test_host(bind: &str, password: &str) -> HostServer {
+        limited_host(bind, password, Limits::default())
+    }
+
+    fn limited_host(bind: &str, password: &str, limits: Limits) -> HostServer {
+        let config = HostServerConfig {
+            bind_addr: bind.parse().unwrap(),
+            token: password.into(),
+            relay_token: String::new(),
+            host_name: "h".into(),
+            width: 1,
+            height: 1,
+            fps: 1,
+            video_codec: MediaCodec::H264AnnexB,
+            audio_codec: None,
+            relay_addr: None,
+            device_id: None,
+            platform: None,
+        };
+        HostServer::bind_with(config, limits).unwrap()
+    }
+
+    async fn open_tools(addr: SocketAddr, password: &str) -> Result<tools::ToolClient> {
+        let address = addr.to_string();
+        let target =
+            ToolTarget { relay: "", relay_token: "", device: "", address: &address, token: password, force_relay: false };
+        let connect = tools::ToolClient::connect(&target);
+        Ok(tokio::time::timeout(Duration::from_secs(5), connect).await.expect("no answer")?.0)
+    }
+
+    /// Fails with what the application would show.
+    async fn error_of<T>(attempt: impl std::future::Future<Output = Result<T>>) -> String {
+        format!("{:#}", attempt.await.err().expect("got in"))
+    }
+
+    const LOCKED: &str = "密码错误次数过多";
+
+    #[tokio::test]
+    async fn guessing_locks_sessions_and_tools_together() {
+        let (time, clock) = rcs_guard::manual_clock();
+        let host = limited_host(
+            "127.0.0.1:0",
+            "private",
+            Limits { limiter: Limiter::new(Default::default(), clock), ..Limits::default() },
+        );
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        let mut before = connect(v4, "private").await.unwrap();
+
+        // Neither way alone reaches the limit of five.
+        for _ in 0..2 {
+            assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+            assert!(error_of(open_tools(v4, "wrong")).await.contains("密码不正确"));
+        }
+        // Success starts the count again.
+        open_tools(v4, "private").await.unwrap();
+        for _ in 0..2 {
+            assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+            assert!(error_of(open_tools(v4, "wrong")).await.contains("密码不正确"));
+        }
+        assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+
+        for password in ["private", "wrong"] {
+            for err in [error_of(connect(v4, password)).await, error_of(open_tools(v4, password)).await] {
+                assert!(err.contains("连接密码错误次数过多，请在 30 秒后再试"), "{err}");
+            }
+        }
+        // Others are not affected, nor are sessions that are already open.
+        connect(v6, "private").await.unwrap().close();
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9]).await;
+        let event = tokio::time::timeout(Duration::from_secs(3), before.next_event()).await.unwrap();
+        assert!(matches!(event, Some(ClientEvent::VideoFrame(_))), "{event:?}");
+
+        *time.lock().unwrap() += Duration::from_secs(30);
+        open_tools(v4, "private").await.unwrap();
+        // The count is gone, too.
+        assert!(!error_of(connect(v4, "wrong")).await.contains(LOCKED));
+        connect(v4, "private").await.unwrap().close();
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn relayed_sessions_share_a_source() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        // Each session has another virtual address. The host itself stands in for the relay.
+        let relayed = |session: u64, password: &'static str| async move {
+            let socket = make_client_socket("").unwrap();
+            let mut endpoint = Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(), None, socket.clone(), Arc::new(TokioRuntime),
+            )
+            .unwrap();
+            endpoint.set_default_client_config(make_client_config().unwrap());
+            let virtual_addr = socket.register_relay_route(session, addr);
+            let conn = endpoint.connect(virtual_addr, "rcs.local").unwrap().await.unwrap();
+            let (password, route) = (Password::new(password), ConnectionRoute::PublicRelay);
+            ClientSession::finish_handshake(endpoint, Some((socket, virtual_addr)), conn, route, password, "c".into(), StreamProfile::Office).await
+        };
+        relayed(70_001, "private").await.unwrap().close();
+        for session in 70_002..70_007 {
+            assert!(!error_of(relayed(session, "wrong")).await.contains(LOCKED));
+        }
+        assert!(error_of(relayed(70_007, "private")).await.contains(LOCKED));
+        // Imitating a relay is no second chance for a direct client.
+        assert!(error_of(connect(addr, "private")).await.contains(LOCKED));
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn an_old_client_is_not_a_guess() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        for _ in 0..8 {
+            let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(make_client_config().unwrap());
+            let conn = endpoint.connect(addr, "rcs.local").unwrap().await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let request = ControlMessage::OpenTools { protocol_version: PROTOCOL_VERSION + 1, token: "x".into() };
+            write_control(&mut send, &request).await.unwrap();
+            conn.closed().await;
+        }
+        connect(addr, "private").await.unwrap().close();
+        host.close();
+    }
+
+    /// Connects without sending anything.
+    async fn silent(addr: SocketAddr) -> Result<(Endpoint, Connection)> {
+        let bind = if addr.is_ipv4() { "127.0.0.1:0" } else { "[::1]:0" };
+        let mut endpoint = Endpoint::client(bind.parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(make_client_config().unwrap());
+        let conn = endpoint.connect(addr, "rcs.local").unwrap().await?;
+        Ok((endpoint, conn))
+    }
+
+    /// Logs in, and leaves reading and writing to the test.
+    async fn raw_session(addr: SocketAddr) -> (Endpoint, Connection, SendStream, RecvStream) {
+        let (endpoint, conn) = silent(addr).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = ControlMessage::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: Password::new("private").client_proof(&conn).unwrap(),
+            client_name: "raw".into(),
+            profile: StreamProfile::Office,
+            want_audio: false,
+            preferred_fps: 60,
+            preferred_bitrate_kbps: 0,
+            preferred_codec: MediaCodec::H264AnnexB,
+        });
+        write_control(&mut send, &hello).await.unwrap();
+        assert!(matches!(read_control(&mut recv).await.unwrap(), ControlMessage::HelloAck(ack) if ack.accepted));
+        (endpoint, conn, send, recv)
+    }
+
+    /// The code the host closes the connection with.
+    async fn close_code(conn: &Connection) -> u64 {
+        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await.expect("still open");
+        let ConnectionError::ApplicationClosed(close) = reason else { panic!("{reason:?}") };
+        close.error_code.into_inner()
+    }
+
+    #[tokio::test]
+    async fn who_does_not_log_in_is_disconnected() {
+        let limits = Limits { login: Duration::from_secs(1), ..Limits::default() };
+        let host = limited_host("127.0.0.1:0", "private", limits);
+        let addr = host.local_addr().unwrap();
+        let mut session = connect(addr, "private").await.unwrap();
+        let start = Instant::now();
+        let ((_a, quiet), (_b, unfinished)) = tokio::try_join!(silent(addr), silent(addr)).unwrap();
+        // Announces more than it sends.
+        let (mut send, _recv) = unfinished.open_bi().await.unwrap();
+        send.write_all(&[0, 0, 1, 0, 7]).await.unwrap();
+        for conn in [quiet, unfinished] {
+            assert_eq!(close_code(&conn).await, CLOSE_LOGIN_TIMEOUT.into());
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        // Sessions stay open for longer than that.
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9]).await;
+        let event = tokio::time::timeout(Duration::from_secs(3), session.next_event()).await.unwrap();
+        assert!(matches!(event, Some(ClientEvent::VideoFrame(_))), "{event:?}");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn only_the_first_message_has_to_be_short() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let (_endpoint, conn) = silent(addr).await.unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let start = Instant::now();
+        // The length alone is enough.
+        send.write_all(&(MAX_LOGIN_BYTES as u32 + 1).to_be_bytes()).await.unwrap();
+        assert_eq!(close_code(&conn).await, CLOSE_BAD_LOGIN.into());
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let session = connect(addr, "private").await.unwrap();
+        let text = "长".repeat(1_000_000);
+        session.send_clipboard(text.clone()).await.unwrap();
+        let received = async {
+            loop {
+                if let Some(HostEvent::ClipboardText(text)) = host.next_event().await {
+                    break text;
+                }
+            }
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(5), received).await.unwrap() == text);
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn waiting_connections_do_not_shut_others_out() {
+        let limits = Limits { waiting: WaitingRoom::new(6, 4), ..Limits::default() };
+        let host = limited_host("127.0.0.1:0", "private", limits);
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        let mut session = connect(v4, "private").await.unwrap();
+        // Half of them have to prove their address first.
+        let mut waiting = Vec::new();
+        for _ in 0..4 {
+            waiting.push(silent(v4).await.unwrap());
+        }
+        let refused = |result: Result<ClientSession>| {
+            let err = format!("{:#}", result.err().expect("got in"));
+            assert!(err.contains("refused"), "{err}");
+        };
+        refused(connect(v4, "private").await);
+        // Neither other sources nor sessions are affected, and a login frees its place.
+        let mut others = Vec::new();
+        for _ in 0..4 {
+            others.push(connect(v6, "private").await.unwrap());
+        }
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9]).await;
+        let event = tokio::time::timeout(Duration::from_secs(3), session.next_event()).await.unwrap();
+        assert!(matches!(event, Some(ClientEvent::VideoFrame(_))), "{event:?}");
+        for _ in 0..2 {
+            waiting.push(silent(v6).await.unwrap());
+        }
+        refused(connect(v6, "private").await);
+
+        for (_, conn) in &waiting {
+            conn.close(0u32.into(), b"");
+        }
+        let again = async {
+            while connect(v4, "private").await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), again).await.expect("places are not freed");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn many_devices_can_reconnect_at_once() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            attempts.spawn(async move { connect(addr, "private").await.map(|_| ()) });
+        }
+        while let Some(result) = attempts.join_next().await {
+            result.unwrap().unwrap();
+        }
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn a_stuck_client_holds_up_nobody() {
+        let limits = Limits { stall: Duration::from_secs(2), ..Limits::default() };
+        let host = limited_host("127.0.0.1:0", "private", limits);
+        let addr = host.local_addr().unwrap();
+        let media = host.media_sender();
+        let (_endpoint, stuck, _send, _unread) = raw_session(addr).await;
+        let mut session = connect(addr, "private").await.unwrap();
+        let (mut texts, mut slowest) = (Vec::new(), Duration::ZERO);
+        // More than the stuck client's receive window, for less time than it has.
+        for round in 0..10 {
+            let start = Instant::now();
+            media.broadcast_clipboard(format!("{round}{}", "x".repeat(900_000))).await;
+            connect(addr, "private").await.unwrap().close();
+            media.send_video_frame(MediaCodec::H264AnnexB, true, round, &[7; 3000]).await;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), session.next_event()).await {
+                    Ok(Some(ClientEvent::VideoFrame(frame))) if frame.timestamp_us == round => break,
+                    Ok(Some(ClientEvent::ClipboardText(text))) => texts.push(text),
+                    Ok(Some(ClientEvent::VideoFrame(_) | ClientEvent::AudioFrame(_))) => {}
+                    other => panic!("round {round}: {other:?}"),
+                }
+            }
+            slowest = slowest.max(start.elapsed());
+        }
+        println!("slowest round: {slowest:?}");
+        assert!(slowest < Duration::from_millis(1500), "{slowest:?}");
+        while !texts.last().is_some_and(|text| text.starts_with('9')) {
+            match tokio::time::timeout(Duration::from_secs(5), session.next_event()).await.unwrap() {
+                Some(ClientEvent::ClipboardText(text)) => texts.push(text),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(texts.iter().all(|text| text.len() == 900_001));
+
+        assert_eq!(close_code(&stuck).await, CLOSE_STALLED.into());
+        let only_one = async {
+            while media.client_count().await != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), only_one).await.expect("not removed");
+        host.close();
+    }
+
+    async fn next_input(host: &mut HostServer) -> InputEvent {
+        let next = async {
+            loop {
+                if let HostEvent::Input(input) = host.next_event().await.unwrap() {
+                    break input;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), next).await.expect("no input")
+    }
+
+    fn key(hid_usage: u16, pressed: bool) -> InputEvent {
+        InputEvent::Key { hid_usage, pressed }
+    }
+
+    fn button(button: MouseButton, pressed: bool) -> InputEvent {
+        InputEvent::MouseButton { button, pressed }
+    }
+
+    #[tokio::test]
+    async fn a_lost_client_holds_no_keys() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let session = connect(addr, "private").await.unwrap();
+        let pressed =
+            [key(0xE0, true), key(0xE1, true), key(4, true), button(MouseButton::Left, true), button(MouseButton::Back, true)];
+        for event in &pressed {
+            session.send_input(event.clone()).await.unwrap();
+        }
+        // Released by the client itself, so not again by the host.
+        session.send_input(key(4, false)).await.unwrap();
+        for event in pressed.iter().chain([&key(4, false)]) {
+            assert_eq!(next_input(&mut host).await, *event);
+        }
+        session.close();
+        let released = [button(MouseButton::Back, false), button(MouseButton::Left, false), key(0xE1, false), key(0xE0, false)];
+        for event in released {
+            assert_eq!(next_input(&mut host).await, event);
+        }
+        let event = tokio::time::timeout(Duration::from_secs(3), host.next_event()).await.unwrap();
+        assert!(matches!(event, Some(HostEvent::ClientDisconnected { .. })), "{event:?}");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn a_key_two_clients_hold_stays_down_until_both_are_gone() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let (a, b) = (connect(addr, "private").await.unwrap(), connect(addr, "private").await.unwrap());
+        for client in [&a, &b] {
+            client.send_input(key(0xE0, true)).await.unwrap();
+            assert_eq!(next_input(&mut host).await, key(0xE0, true));
+        }
+        a.close();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), host.next_event()).await.unwrap().unwrap() {
+                HostEvent::ClientDisconnected { .. } => break,
+                HostEvent::Input(input) => panic!("{input:?}"),
+                _ => {}
+            }
+        }
+        b.send_input(key(5, true)).await.unwrap();
+        assert_eq!(next_input(&mut host).await, key(5, true));
+        // Stopping the host leaves nothing pressed either.
+        assert_eq!(host.release_held(), [key(5, false), key(0xE0, false)]);
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_motion_loses_no_click_and_no_distance() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let (_endpoint, conn, mut send, _recv) = raw_session(addr).await;
+        let other = connect(addr, "private").await.unwrap();
+        const MOVES: i32 = 20_000;
+        // Far more than the queue holds, while nobody takes anything out of it.
+        for n in 1..=MOVES {
+            let motion = InputEvent::MouseMoveRelative { dx: 1, dy: 0 };
+            write_control(&mut send, &ControlMessage::Input(motion)).await.unwrap();
+            if n % 1000 == 0 {
+                for pressed in [true, false] {
+                    write_control(&mut send, &ControlMessage::Input(key((n / 1000) as u16, pressed))).await.unwrap();
+                }
+            }
+        }
+        write_control(&mut send, &ControlMessage::Input(button(MouseButton::Left, true))).await.unwrap();
+        send.finish().unwrap();
+        let full = async {
+            while host.events_rx.len() < 512 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Gives the rest time to arrive at the full queue.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), full).await.expect("the queue never filled");
+
+        let (mut distance, mut keys) = (0, Vec::new());
+        loop {
+            match next_input(&mut host).await {
+                InputEvent::MouseMoveRelative { dx, .. } => distance += dx,
+                InputEvent::Key { hid_usage, pressed } => {
+                    assert_eq!(distance, i32::from(hid_usage) * 1000);
+                    keys.push((hid_usage, pressed));
+                }
+                InputEvent::MouseButton { pressed: true, .. } => assert_eq!(distance, MOVES),
+                InputEvent::MouseButton { pressed: false, .. } => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(keys, (1..=20).flat_map(|hid| [(hid, true), (hid, false)]).collect::<Vec<_>>());
+        other.send_input(key(4, true)).await.unwrap();
+        assert_eq!(next_input(&mut host).await, key(4, true));
+        conn.close(0u32.into(), b"");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn clipboard_texts_and_pongs_do_not_mix() {
+        let host = test_host("127.0.0.1:0", "private");
+        let (_endpoint, _conn, mut send, mut recv) = raw_session(host.local_addr().unwrap()).await;
+        const PINGS: u64 = 300;
+        let pings = tokio::spawn(async move {
+            for seq in 0..PINGS {
+                write_control(&mut send, &ControlMessage::Ping { seq, client_time_us: 0 }).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            send
+        });
+        let media = host.media_sender();
+        let texts = tokio::spawn(async move {
+            for n in 0..=100u32 {
+                media.broadcast_clipboard(format!("{n:03}{}", "长".repeat(70_000))).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let (mut next_pong, mut last_text) = (0, -1);
+        while next_pong < PINGS || last_text < 100 {
+            let message = tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv)).await;
+            match message.expect("nothing more came").expect("broken message") {
+                ControlMessage::Pong { seq, .. } => {
+                    assert_eq!(seq, next_pong);
+                    next_pong += 1;
+                }
+                ControlMessage::ClipboardText(text) => {
+                    assert_eq!(text.len(), 210_003);
+                    let n: i32 = text[..3].parse().unwrap();
+                    assert!(n > last_text);
+                    last_text = n;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        texts.await.unwrap();
+        pings.await.unwrap();
+        host.close();
+    }
+
+    async fn connect(addr: SocketAddr, password: &str) -> Result<ClientSession> {
+        let connect = ClientSession::connect(addr, password.into(), "c".into(), StreamProfile::Office);
+        tokio::time::timeout(Duration::from_secs(5), connect).await.expect("no answer")
+    }
+
+    #[tokio::test]
+    async fn sessions_and_media_work_over_ipv6() {
+        let mut host = test_host("127.0.0.1:0", "private");
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        for addr in [v6, v4] {
+            let mut client = connect(addr, "private").await.unwrap();
+            loop {
+                if let Some(HostEvent::ClientConnected { peer_addr, .. }) = host.next_event().await {
+                    assert_eq!(peer_addr.is_ipv4(), addr.is_ipv4(), "{peer_addr}");
+                    break;
+                }
+            }
+            host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, &[7; 9000]).await;
+            let event = tokio::time::timeout(Duration::from_secs(3), client.next_event()).await.unwrap();
+            assert!(matches!(event, Some(ClientEvent::VideoFrame(f)) if f.data[..] == [7; 9000]));
+            client.close();
+        }
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn the_public_password_does_not_open_ipv6() {
+        let host = test_host("127.0.0.1:0", "dev-secret");
+        let v4 = host.local_addr().unwrap();
+        let v6 = SocketAddr::new("::1".parse().unwrap(), v4.port());
+        // Free, because the host did not open it.
+        let taken = std::net::UdpSocket::bind(v6);
+        assert!(taken.is_ok(), "{taken:?}");
+        connect(v4, "dev-secret").await.unwrap().close();
+        host.close();
+    }
+
+    /// Lets a session that ended come back, quickly enough for a test.
+    const QUICK: ReconnectPolicy = ReconnectPolicy {
+        first_delay: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+        patience: Duration::from_secs(5),
+        limit: Duration::from_secs(10),
+    };
+
+    async fn next_video(session: &mut ClientSession) -> Result<Bytes, ConnectFailure> {
+        let next = async {
+            loop {
+                match session.next_event().await.expect("no reason given") {
+                    ClientEvent::VideoFrame(frame) => return Ok(frame.data),
+                    ClientEvent::Disconnected(failure) => return Err(failure),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), next).await.expect("nothing happened")
+    }
+
+    /// Starts a host on a port that an earlier one may still be giving back.
+    async fn restart_host(addr: SocketAddr, password: &str) -> HostServer {
+        let start = Instant::now();
+        while std::net::UdpSocket::bind(addr).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the port stays in use");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        test_host(&addr.to_string(), password)
+    }
+
+    #[tokio::test]
+    async fn a_session_comes_back_after_the_host_restarts() {
+        let host = test_host("127.0.0.1:0", "private");
+        let addr = host.local_addr().unwrap();
+        let mut session = connect(addr, "private").await.unwrap();
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, b"before").await;
+        assert_eq!(next_video(&mut session).await.unwrap(), "before");
+
+        host.close();
+        drop(host);
+        let lost = next_video(&mut session).await.unwrap_err();
+        assert_eq!(lost.kind, FailureKind::HostClosed, "{lost}");
+        drop(session);
+        let restart = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            restart_host(addr, "private").await
+        };
+        let (session, host) = tokio::join!(QUICK.run(lost, || connect(addr, "private")), restart);
+        let mut session = session.unwrap();
+        host.media_sender().send_video_frame(MediaCodec::H264AnnexB, true, 1, b"after").await;
+        assert_eq!(next_video(&mut session).await.unwrap(), "after");
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn clients_do_not_return_to_a_host_that_stopped_sharing() {
+        for (stopped, kind, tries) in [(true, FailureKind::HostStopped, false), (false, FailureKind::HostClosed, true)] {
+            let host = test_host("127.0.0.1:0", "private");
+            let mut session = connect(host.local_addr().unwrap(), "private").await.unwrap();
+            if stopped {
+                host.stop_sharing().await;
+            } else {
+                host.shutdown().await;
+            }
+            let lost = next_video(&mut session).await.unwrap_err();
+            assert_eq!(lost.kind, kind, "{lost}");
+            let tried = std::cell::Cell::new(false);
+            let connect = || async {
+                tried.set(true);
+                Ok(())
+            };
+            assert_eq!(QUICK.run(lost, connect).await.is_ok(), tries);
+            assert_eq!(tried.get(), tries);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_network_shows_before_the_connection_ends() {
+        let host = test_host("127.0.0.1:0", "private");
+        let (near, far) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        far.connect(host.local_addr().unwrap()).await.unwrap();
+        let addr = near.local_addr().unwrap();
+        let broken = Arc::new(AtomicBool::new(false));
+        let is_broken = broken.clone();
+        tokio::spawn(async move {
+            let (mut up, mut down) = ([0; 2048], [0; 2048]);
+            let mut client = None;
+            loop {
+                let (to_host, len) = tokio::select! {
+                    Ok((len, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        (true, len)
+                    }
+                    Ok(len) = far.recv(&mut down) => (false, len),
+                };
+                if is_broken.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if to_host {
+                    let _ = far.send(&up[..len]).await;
+                } else if let Some(client) = client {
+                    let _ = near.send_to(&down[..len], client).await;
+                }
+            }
+        });
+        let session = connect(addr, "private").await.unwrap();
+        broken.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The packets are real, and the clock is not.
+        let mut link = crate::LinkMonitor::default();
+        let start = Instant::now();
+        let second = |n| start + Duration::from_secs(n);
+        let silent: Vec<_> = (0..5).map(|n| link.is_silent(session.packets_received(), second(n))).collect();
+        assert_eq!(silent, [false, false, false, true, true]);
+
+        broken.store(false, Ordering::Relaxed);
+        let before = session.packets_received();
+        let back = async {
+            while session.packets_received() == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), back).await.expect("nothing arrives");
+        assert!(!link.is_silent(session.packets_received(), second(5)));
+        session.close();
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn refused_clients_try_only_once() {
+        let start = Instant::now();
+        let (time, clock) = rcs_guard::manual_clock();
+        let host = limited_host(
+            "127.0.0.1:0",
+            "changed",
+            Limits { limiter: Limiter::new(Default::default(), clock), ..Limits::default() },
+        );
+        let addr = host.local_addr().unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let reconnect = |password: &'static str| {
+            attempts.set(0);
+            let lost = ConnectFailure::new(FailureKind::Interrupted, "lost");
+            let attempts = &attempts;
+            async move {
+                let connect = || {
+                    attempts.set(attempts.get() + 1);
+                    connect(addr, password)
+                };
+                QUICK.run(lost, connect).await.err().expect("got in").kind
+            }
+        };
+        for _ in 0..5 {
+            assert_eq!(reconnect("old").await, FailureKind::WrongPassword);
+            assert_eq!(attempts.get(), 1);
+        }
+        assert_eq!(reconnect("changed").await, FailureKind::LockedOut);
+        assert_eq!(attempts.get(), 1);
+        *time.lock().unwrap() += Duration::from_secs(30);
+        connect(addr, "changed").await.unwrap().close();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        host.close();
+    }
+
+    #[tokio::test]
+    async fn an_incompatible_version_is_told_apart_from_a_wrong_password() {
+        let host = test_host("127.0.0.1:0", "private");
+        let (_endpoint, conn) = silent(host.local_addr().unwrap()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let request = ControlMessage::OpenTools { protocol_version: PROTOCOL_VERSION + 1, token: "x".into() };
+        write_control(&mut send, &request).await.unwrap();
+        let answer = read_control(&mut recv).await.unwrap();
+        assert!(matches!(&answer, ControlMessage::ToolsReady(Err(text)) if text.contains("版本不兼容")), "{answer:?}");
+        assert_eq!(close_code(&conn).await, CLOSE_VERSION.into());
+        host.close();
+    }
+
+    #[test]
+    fn deriving_the_key_is_quick_enough() {
+        let start = Instant::now();
+        Password::new("private");
+        println!("key derived in {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_are_refused() {
+        for (host, client) in [("private", "other"), ("private", "dev-secret"), ("dev-secret", "private"), ("", "")] {
+            let server = test_host("127.0.0.1:0", host);
+            let result = connect(server.local_addr().unwrap(), client).await;
+            assert!(result.is_err(), "{host:?} accepted {client:?}");
+            server.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_impostor_learns_no_password_and_is_noticed() {
+        let endpoint = Endpoint::server(make_server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        // Accepts everybody, and sends the client's own proof back.
+        let impostor = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let ControlMessage::Hello(hello) = read_control(&mut recv).await.unwrap() else { panic!() };
+            let ack = HelloAck {
+                accepted: true,
+                reason: Some(hello.token.clone()),
+                host_name: "h".into(),
+                width: 1,
+                height: 1,
+                fps: 1,
+                video_codec: MediaCodec::H264AnnexB,
+                audio_codec: None,
+            };
+            write_control(&mut send, &ControlMessage::HelloAck(ack)).await.unwrap();
+            conn.closed().await;
+            hello.token
+        });
+        let err = connect(addr, "private").await.err().unwrap();
+        assert!(err.to_string().contains("host identity not verified"), "{err:#}");
+        assert_eq!(ConnectFailure::of(&err).kind, FailureKind::HostNotVerified);
+        let seen = impostor.await.unwrap();
+        assert!(!seen.contains("private"));
+        // What it saw does not open the real host either.
+        let host = test_host("127.0.0.1:0", "private");
+        assert!(connect(host.local_addr().unwrap(), &seen).await.is_err());
+        host.close();
+    }
+
     #[tokio::test]
     async fn tools_say_when_the_host_is_too_old() {
         let server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "secret".into(),
+            relay_token: String::new(),
             host_name: "old".into(),
             width: 1,
             height: 1,
@@ -1531,13 +2942,14 @@ mod tests {
         let address = server.local_addr().unwrap().to_string();
         let target = ToolTarget {
             relay: "",
+            relay_token: "",
             device: "",
             address: &address,
             token: "secret",
             force_relay: false,
         };
         // No host accepts this as a first message, just as an old one does not know the tools.
-        let err = open_tool(&target, &ControlMessage::RequestKeyFrame).await.err().unwrap();
+        let err = open_tool(&target, |_| ControlMessage::RequestKeyFrame).await.err().unwrap();
         assert!(err.to_string().contains("版本过旧"), "{err:#}");
         server.close();
     }
@@ -1547,6 +2959,7 @@ mod tests {
         let mut server = HostServer::bind(HostServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             token: "clip-secret".into(),
+            relay_token: String::new(),
             host_name: "clip-host".into(),
             width: 1280,
             height: 720,

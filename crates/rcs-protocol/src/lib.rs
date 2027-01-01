@@ -23,6 +23,13 @@ pub const FEATURE_MEDIA_FEEDBACK: u32 = 1;
 /// The client can decode Opus. Other clients get PCM.
 pub const FEATURE_OPUS_AUDIO: u32 = 2;
 pub const FEATURE_DISPLAY_SWITCH: u32 = 4;
+/// The host understands [`ControlMessage::SetMaxHeight`].
+pub const FEATURE_SCALING: u32 = 8;
+/// The client understands [`ControlMessage::Display`]. A host that sends it accepts
+/// [`ControlMessage::SetResolution`].
+pub const FEATURE_RESOLUTION: u32 = 16;
+/// The host understands [`ControlMessage::Power`].
+pub const FEATURE_POWER: u32 = 32;
 const FEATURE_MAGIC: [u8; 4] = *b"RCSF";
 
 /// First byte 0x01 guarantees zero collision with QUIC v1/v2 packets (whose first byte has bit 6 or bit 7 set).
@@ -330,6 +337,33 @@ pub enum InputEvent {
     NextDisplay,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerAction {
+    Sleep,
+    Restart,
+}
+
+/// What size the host's desktop should have while the client is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    Original,
+    /// The shape of the client's screen, given by its width and height.
+    Shape(u32, u32),
+    /// One of [`DisplayInfo::sizes`].
+    Listed(u32, u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub current: (u32, u32),
+    /// The size the desktop goes back to.
+    pub original: (u32, u32),
+    /// The sizes the monitor offers, largest first.
+    pub sizes: Vec<(u32, u32)>,
+    /// Why the last request was not met, or not exactly.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello(Hello),
@@ -357,6 +391,24 @@ pub enum ControlMessage {
     /// Turns the connection into a tool channel. Each further stream carries one request.
     OpenTools { protocol_version: u32, token: String },
     ToolsReady(Result<(), String>),
+    /// The host shrinks the picture to this height before encoding it. 0 keeps the original size.
+    /// Only for hosts with [`FEATURE_SCALING`]; others end the connection.
+    SetMaxHeight(u32),
+    /// Only for hosts that have sent `Display`.
+    SetResolution(Resolution),
+    /// Only for clients with [`FEATURE_RESOLUTION`]. Sent at the start and after every change.
+    Display(DisplayInfo),
+    /// Only for hosts with [`FEATURE_POWER`].
+    Power(PowerAction),
+}
+
+/// The size of the encoded picture: no higher than `max_height`, in the same shape, and even.
+pub fn scaled_size(width: u32, height: u32, max_height: u32) -> (u32, u32) {
+    if max_height == 0 || max_height >= height {
+        return (width & !1, height & !1);
+    }
+    let scaled = (u64::from(width) * u64::from(max_height) + u64::from(height) / 2) / u64::from(height);
+    (((scaled as u32 + 1) & !1).max(2), (max_height & !1).max(2))
 }
 
 impl ControlMessage {
@@ -444,6 +496,78 @@ pub enum RelayMessage {
     Heartbeat {
         device_id: String,
     },
+}
+
+/// The reasons in `RelayMessage`. They are texts, so older apps show them as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayRefusal {
+    WrongToken,
+    /// Contains how long to wait.
+    LockedOut(String),
+    Offline { device: String },
+    Busy,
+    Other(String),
+}
+
+const WRONG_TOKEN: &str = "invalid token";
+const LOCKED_OUT: (&str, &str) = ("中继密码错误次数过多，请在 ", "后再试");
+const OFFLINE: (&str, &str) = ("device '", "' is offline");
+const BUSY: &str = "relay is busy";
+
+impl std::fmt::Display for RelayRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongToken => f.write_str(WRONG_TOKEN),
+            Self::LockedOut(wait) => write!(f, "{}{wait}{}", LOCKED_OUT.0, LOCKED_OUT.1),
+            Self::Offline { device } => write!(f, "{}{device}{}", OFFLINE.0, OFFLINE.1),
+            Self::Busy => f.write_str(BUSY),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<&str> for RelayRefusal {
+    fn from(reason: &str) -> Self {
+        let inner = |(start, end): (&str, &str)| Some(reason.strip_prefix(start)?.strip_suffix(end)?.to_owned());
+        if reason == WRONG_TOKEN {
+            Self::WrongToken
+        } else if reason == BUSY {
+            Self::Busy
+        } else if let Some(wait) = inner(LOCKED_OUT) {
+            Self::LockedOut(wait)
+        } else if let Some(device) = inner(OFFLINE) {
+            Self::Offline { device }
+        } else {
+            Self::Other(reason.into())
+        }
+    }
+}
+
+const CLIENT_IP_MAGIC: [u8; 4] = *b"RCSI";
+
+impl RelayMessage {
+    /// Appends where the relay saw the client. Hosts that do not know this ignore the extra bytes.
+    pub fn to_bytes_with_client_ip(&self, ip: IpAddr) -> Result<Vec<u8>, ProtocolError> {
+        let mut out = bincode::serialize(self)?;
+        out.extend_from_slice(&CLIENT_IP_MAGIC);
+        let ip = match ip {
+            IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            IpAddr::V6(ip) => ip,
+        };
+        out.extend_from_slice(&ip.octets());
+        Ok(out)
+    }
+
+    /// The address is `None` if the relay is older.
+    pub fn from_bytes_with_client_ip(bytes: &[u8]) -> Result<(Self, Option<IpAddr>), ProtocolError> {
+        let msg: Self = bincode::deserialize(bytes)?;
+        let rest = bytes.get(bincode::serialized_size(&msg)? as usize..).unwrap_or_default();
+        let ip = rest
+            .strip_prefix(&CLIENT_IP_MAGIC)
+            .and_then(|rest| rest.first_chunk::<16>())
+            .map(|octets| IpAddr::from(*octets).to_canonical());
+        Ok((msg, ip))
+    }
 }
 
 /// Convert a Windows virtual-key code (VK_*) to USB HID Usage Page 0x07 code.
@@ -551,6 +675,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scaling_keeps_the_shape_and_never_enlarges() {
+        assert_eq!(scaled_size(2560, 1440, 0), (2560, 1440));
+        assert_eq!(scaled_size(2560, 1440, 1080), (1920, 1080));
+        assert_eq!(scaled_size(2560, 1440, 720), (1280, 720));
+        assert_eq!(scaled_size(1920, 1080, 1440), (1920, 1080));
+        assert_eq!(scaled_size(1710, 1107, 720), (1112, 720));
+    }
+
+    #[test]
     fn roundtrip_media_header() {
         let header = MediaPacketHeader {
             kind: MediaKind::Video,
@@ -593,6 +726,43 @@ mod tests {
             ControlMessage::from_bytes_with_features(&extended).unwrap(),
             (msg, FEATURE_MEDIA_FEEDBACK)
         );
+    }
+
+    #[test]
+    fn relay_refusals_survive_as_texts() {
+        for refusal in [
+            RelayRefusal::WrongToken,
+            RelayRefusal::LockedOut("30 秒".into()),
+            RelayRefusal::Offline { device: "WIN-1".into() },
+            RelayRefusal::Busy,
+            RelayRefusal::Other("new".into()),
+        ] {
+            assert_eq!(RelayRefusal::from(&*refusal.to_string()), refusal);
+        }
+        // What relays that are in use send.
+        assert_eq!(RelayRefusal::from("invalid token"), RelayRefusal::WrongToken);
+        assert_eq!(RelayRefusal::from("device 'a' is offline"), RelayRefusal::Offline { device: "a".into() });
+    }
+
+    #[test]
+    fn the_client_ip_is_optional_in_both_directions() {
+        let msg = RelayMessage::IncomingConnect {
+            session_id: 7,
+            client_public_addr: Some("1.2.3.4:5".into()),
+            client_lan_addrs: vec![],
+            relay_udp_port: 29601,
+        };
+        for ip in ["203.0.113.7", "2408:1:2:3::4"] {
+            let ip = ip.parse().unwrap();
+            let extended = msg.to_bytes_with_client_ip(ip).unwrap();
+            // What older hosts do.
+            assert_eq!(bincode::deserialize::<RelayMessage>(&extended).unwrap(), msg);
+            assert_eq!(RelayMessage::from_bytes_with_client_ip(&extended).unwrap(), (msg.clone(), Some(ip)));
+            assert_eq!(RelayMessage::from_bytes_with_client_ip(&extended[..extended.len() - 1]).unwrap().1, None);
+        }
+        // What older relays send.
+        let plain = bincode::serialize(&msg).unwrap();
+        assert_eq!(RelayMessage::from_bytes_with_client_ip(&plain).unwrap(), (msg, None));
     }
 
     #[test]

@@ -2,6 +2,9 @@ pub mod audio;
 pub mod capture;
 pub mod encoder;
 pub mod input;
+mod nvidia;
+mod power;
+pub mod screen;
 
 use crate::clipboard::ClipboardSync;
 use crate::log_store::LogStore;
@@ -22,6 +25,7 @@ pub struct HostStartParams {
     pub monitor: u32,
     pub audio_enabled: bool,
     pub relay_addr: Option<String>,
+    pub relay_token: String,
     pub device_id: String,
 }
 
@@ -37,7 +41,8 @@ pub struct HostStatus {
 pub struct HostController {
     running: Arc<AtomicBool>,
     status: Arc<Mutex<HostStatus>>,
-    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Takes whether the user stopped sharing.
+    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
 }
 
 impl HostController {
@@ -65,6 +70,7 @@ impl HostController {
             return Ok(());
         }
 
+        screen::restore_leftover();
         let capturer =
             capture::DxgiCapturer::new(params.monitor).context("初始化 DXGI 桌面捕获失败")?;
         let width = capturer.width & !1;
@@ -128,12 +134,36 @@ impl HostController {
         Ok(())
     }
 
-    pub fn stop(&self) {
+    /// `by_user` tells the clients not to come back. Without it, they take this for a restart.
+    pub fn stop(&self, by_user: bool) {
         self.running.store(false, Ordering::Release);
         if let Ok(mut guard) = self.stop_tx.lock() {
             if let Some(tx) = guard.take() {
-                let _ = tx.send(());
+                let _ = tx.send(by_user);
             }
+        }
+    }
+
+    /// Gives a host that was told to stop the time to put the desktop back.
+    pub fn wait_stopped(&self, limit: Duration) {
+        let since = Instant::now();
+        while self.status().running && since.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// How long a changed desktop waits for a client to come back.
+const KEEP_RESOLUTION: Duration = Duration::from_secs(10);
+
+/// After a change of size, Windows needs a moment before the screen can be captured again.
+fn recapture(capturer: &mut capture::DxgiCapturer) -> Result<()> {
+    let since = Instant::now();
+    loop {
+        match capturer.recreate() {
+            Ok(()) => return Ok(()),
+            Err(err) if since.elapsed() > Duration::from_secs(5) => return Err(err),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
 }
@@ -162,7 +192,7 @@ async fn run_host_async(
     params: HostStartParams,
     running: Arc<AtomicBool>,
     status: Arc<Mutex<HostStatus>>,
-    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<bool>,
     logs: LogStore,
 ) -> Result<()> {
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Host".into());
@@ -173,6 +203,7 @@ async fn run_host_async(
     let mut server = HostServer::bind(HostServerConfig {
         bind_addr: params.bind_addr,
         token: params.token.clone(),
+        relay_token: params.relay_token.clone(),
         host_name,
         width,
         height,
@@ -243,9 +274,54 @@ async fn run_host_async(
         let mut last_keyframe = Instant::now();
         let mut current_kbps = bitrate_kbps;
         let mut can_adapt = true;
+        let mut max_height = 0;
+        // The size pictures are made from. It follows the desktop only when a client changes it.
+        let mut base = (width, height);
+        let mut desktop = capturer.device_name().ok().map(|name| screen::Screen::new(&name));
+        let mut resolution = rcs_protocol::Resolution::Original;
+        let mut chosen_at = Instant::now();
+        let tell = |desktop: &Option<screen::Screen>, error: Option<String>| {
+            if let Some(Ok(info)) = desktop.as_ref().map(|d| d.info(error)) {
+                vid_rt.block_on(vid_tx.set_display(info));
+            }
+        };
+        tell(&desktop, None);
         let _timer = FineTimer::new();
 
         while vid_running.load(Ordering::Relaxed) {
+            let choice = vid_rt.block_on(vid_tx.resolution());
+            if choice.is_some() {
+                chosen_at = Instant::now();
+            }
+            // A client that lost its connection is soon back, and every change blanks the monitor.
+            let wanted = choice.or((chosen_at.elapsed() > KEEP_RESOLUTION).then_some(rcs_protocol::Resolution::Original));
+            if let (Some(desktop_now), Some(wanted)) = (&mut desktop, wanted.filter(|w| *w != resolution)) {
+                resolution = wanted;
+                let error = match desktop_now.set(wanted) {
+                    Ok(None) => None,
+                    Ok(Some(reason)) => {
+                        vid_logs.warn(format!("不能完全跟随主控端屏幕，已选最接近的分辨率: {reason}"));
+                        Some("显卡不支持完全匹配，已选最接近的分辨率".to_string())
+                    }
+                    Err(err) => {
+                        vid_logs.warn(format!("切换桌面分辨率失败: {err:#}"));
+                        Some(format!("{err:#}"))
+                    }
+                };
+                if let Err(err) = recapture(&mut capturer) {
+                    vid_logs.warn(format!("切换分辨率后无法抓屏，正在恢复: {err:#}"));
+                    let _ = desktop_now.restore();
+                    let _ = recapture(&mut capturer);
+                }
+                *video_bounds.lock().unwrap() = capturer.bounds;
+                let size = (capturer.width & !1, capturer.height & !1);
+                if size != base {
+                    base = size;
+                    max_height = u32::MAX;
+                    vid_logs.info(format!("桌面分辨率 {}×{}", size.0, size.1));
+                }
+                tell(&desktop, error);
+            }
             let active_clients = vid_rt.block_on(vid_tx.client_count());
             if active_clients == 0 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -253,15 +329,38 @@ async fn run_host_async(
             }
 
             if switch_requested.swap(false, Ordering::AcqRel) {
+                if desktop.as_ref().is_some_and(|d| d.is_changed()) {
+                    // Each screen goes back before the next one is changed.
+                    let _ = desktop.as_mut().map(screen::Screen::restore);
+                    let _ = recapture(&mut capturer);
+                }
                 match capturer.next_display() {
                     Ok(Some(next)) => {
                         capturer = next;
                         *video_bounds.lock().unwrap() = capturer.bounds;
+                        desktop = capturer.device_name().ok().map(|name| screen::Screen::new(&name));
                         vid_kf.store(true, Ordering::Release);
                         vid_logs.info(format!("切换显示器 {}×{}", capturer.width, capturer.height));
                     }
                     Ok(None) => vid_logs.info("没有其他可用显示器".to_string()),
                     Err(err) => vid_logs.warn(format!("切换显示器失败 {err:#}")),
+                }
+                // The choice then applies to this screen.
+                resolution = rcs_protocol::Resolution::Original;
+                tell(&desktop, None);
+            }
+            let wanted = vid_rt.block_on(vid_tx.video_max_height());
+            if wanted != max_height {
+                max_height = wanted;
+                let (w, h) = rcs_protocol::scaled_size(base.0, base.1, wanted);
+                match encoder::MfH264Encoder::new(w, h, target_fps, current_kbps) {
+                    Ok(new) => {
+                        encoder = new;
+                        can_adapt = true;
+                        vid_kf.store(true, Ordering::Release);
+                        vid_logs.info(format!("画面大小 {w}×{h}"));
+                    }
+                    Err(err) => vid_logs.warn(format!("调整画面大小失败，保持原来的画面: {err:#}")),
                 }
             }
             if can_adapt {
@@ -332,6 +431,7 @@ async fn run_host_async(
     let mut clipboard_tick = tokio::time::interval(Duration::from_millis(250));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut stopped_by_user = false;
     loop {
         tokio::select! {
             _ = clipboard_tick.tick() => {
@@ -385,20 +485,32 @@ async fn run_host_async(
                             Err(err) => logs.warn(format!("写入本机剪贴板失败: {err:#}")),
                         }
                     }
+                    Some(HostEvent::Power(action)) => {
+                        logs.info(format!("主控端要求电源操作: {action:?}"));
+                        power::run(action, logs.clone());
+                    }
                     Some(HostEvent::UpdateConfig { fps, bitrate_kbps, profile }) => {
                         logs.info(format!("收到画质调整请求: {fps}fps / {bitrate_kbps}kbps / {profile:?}"));
                     }
                     None => break,
                 }
             }
-            _ = &mut stop_rx => {
+            by_user = &mut stop_rx => {
+                stopped_by_user = by_user == Ok(true);
                 break;
             }
         }
     }
 
     running.store(false, Ordering::Release);
-    server.close();
+    for event in server.release_held() {
+        input::inject_input(&event, *bounds.lock().unwrap());
+    }
+    if stopped_by_user {
+        server.stop_sharing().await;
+    } else {
+        server.shutdown().await;
+    }
     let _ = video_thread.join();
     if let Some(h) = audio_thread {
         let _ = h.join();

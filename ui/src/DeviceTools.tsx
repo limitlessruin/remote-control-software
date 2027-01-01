@@ -49,6 +49,7 @@ export function DeviceTools({ device, config, tab, minimized, change, close }: P
             address: device.directAddr || "",
             device: device.deviceId || "",
             relay: config.relayAddr.trim(),
+            relayToken: config.relayToken,
             force: config.forceRelay,
             token: device.token,
           },

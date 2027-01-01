@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Monitor } from "lucide-react";
+import { explain } from "./explain";
 import type { ClientStatus, NativeAction, StreamProfile } from "./types";
 
 export type ConnectPayload = Extract<NativeAction, { type: "connect" }>["payload"];
@@ -10,6 +11,7 @@ export interface Attempt {
   route: string;
   /** 发起时已有的旧错误，用来区分本次失败 */
   staleError?: string | null;
+  staleAttempt?: number;
   /** 原生端是否已经响应过本次连接 */
   started: boolean;
 }
@@ -32,6 +34,7 @@ export function ConnectDialog({
   onRetry: (payload: ConnectPayload) => void;
 }) {
   const error = attempt.started && !client.connecting ? client.lastError : null;
+  const failure = error ? explain(error, client.errorKind) : null;
   const [seconds, setSeconds] = useState(0);
 
   useEffect(() => {
@@ -59,11 +62,17 @@ export function ConnectDialog({
           {error ? <AlertTriangle size={26} /> : <Monitor size={26} />}
         </span>
         <h3 id="connect-title" className="modal-title">
-          {error ? "连接失败" : "正在连接"}
+          {failure ? failure.title : "正在连接"}
         </h3>
         <p className="connect-target">{attempt.title}</p>
-        {error ? (
-          <p className="connect-error selectable">{error}</p>
+        {failure ? (
+          <>
+            <p className="connect-error">{failure.hint}</p>
+            <details className="connect-details">
+              <summary>技术详情</summary>
+              <code className="selectable">{error}</code>
+            </details>
+          </>
         ) : (
           <div className="connect-progress" role="progressbar" aria-label="连接中" />
         )}
@@ -72,7 +81,7 @@ export function ConnectDialog({
           <dt>线路</dt>
           <dd>{attempt.route}</dd>
           <dt>画质</dt>
-          <dd>{PROFILE_NAMES[attempt.payload.profile]}</dd>
+          <dd>{PROFILE_NAMES[attempt.payload.profile]}{attempt.payload.maxHeight ? ` · 最高 ${attempt.payload.maxHeight}p` : ""}</dd>
           {!error && (
             <>
               <dt>已等待</dt>

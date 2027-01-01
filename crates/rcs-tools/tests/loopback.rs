@@ -26,6 +26,7 @@ fn host_with_token(token: &str) -> HostServer {
     HostServer::bind(HostServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         token: token.into(),
+        relay_token: String::new(),
         host_name: "fixture".into(),
         width: 1,
         height: 1,
@@ -40,7 +41,7 @@ fn host_with_token(token: &str) -> HostServer {
 }
 
 fn target<'a>(address: &'a str, token: &'a str) -> ToolTarget<'a> {
-    ToolTarget { relay: "", device: "", address, token, force_relay: false }
+    ToolTarget { relay: "", relay_token: "", device: "", address, token, force_relay: false }
 }
 
 fn wait(tools: &mut Tools, kind: &str, id: u32) -> Value {
@@ -108,7 +109,7 @@ fn files_without_a_login() {
     };
     send(
         &mut tools,
-        json!({"op":"open","target":{"address":address,"token":"test-only","relay":"","device":"","force":false}}),
+        json!({"op":"open","target":{"address":address,"token":"test-only","relayToken":"","relay":"","device":"","force":false}}),
     );
     wait(&mut tools, "ready", 0);
 
@@ -169,6 +170,27 @@ fn files_without_a_login() {
     }
     assert!(!has_part() && !remote.join("big").exists());
 
+    // Closing the workspace mid-transfer also cleans up partial files on both sides.
+    send(&mut tools, json!({"op":"transfer","id":17,"file":file("big", true, 8 << 30)}));
+    let start = Instant::now();
+    while !has_part() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(has_part());
+    send(&mut tools, json!({"op":"close"}));
+    let start = Instant::now();
+    while has_part() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!has_part() && !remote.join("big").exists());
+
+    // Re-open to verify connection loss notification.
+    send(
+        &mut tools,
+        json!({"op":"open","target":{"address":address,"token":"test-only","relayToken":"","relay":"","device":"","force":false}}),
+    );
+    wait(&mut tools, "ready", 0);
+
     runtime.block_on(async { server.close() });
     let lost = loop {
         let batch = tools.dispatch(r#"{"op":"poll"}"#);
@@ -178,6 +200,32 @@ fn files_without_a_login() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(lost.contains("error"), "{lost}");
+}
+
+#[test]
+fn default_password_refusal_reaches_tools_bridge() {
+    let _serial = serial();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(async { host_with_token("dev-secret") });
+    let address = server.local_addr().unwrap().to_string();
+    let mut tools = Tools::default();
+    assert_eq!(
+        tools.dispatch(
+            &json!({"op":"open","target":{"address":address,"token":"dev-secret","relayToken":"","relay":"","device":"","force":false}}).to_string()
+        ),
+        ""
+    );
+    let start = Instant::now();
+    let error = loop {
+        let batch = tools.dispatch(r#"{"op":"poll"}"#);
+        if !batch.is_empty() {
+            break batch;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert!(error.contains("默认连接密码"), "{error}");
+    runtime.block_on(async { server.close() });
 }
 
 fn free_port() -> u16 {
@@ -207,7 +255,7 @@ fn ports_without_a_login() {
     let send = |tools: &mut Tools, v: Value| assert_eq!(tools.dispatch(&v.to_string()), "");
     send(
         &mut tools,
-        json!({"op":"open","target":{"address":address,"token":"test-only","relay":"","device":"","force":false}}),
+        json!({"op":"open","target":{"address":address,"token":"test-only","relayToken":"","relay":"","device":"","force":false}}),
     );
     wait(&mut tools, "ready", 0);
     let local = free_port();
@@ -276,7 +324,7 @@ fn terminal_without_a_login() {
     let address = server.local_addr().unwrap().to_string();
     let mut tools = Tools::default();
     let send = |tools: &mut Tools, v: Value| assert_eq!(tools.dispatch(&v.to_string()), "");
-    let open = json!({"op":"open","target":{"address":address,"token":"test-only","relay":"","device":"","force":false}});
+    let open = json!({"op":"open","target":{"address":address,"token":"test-only","relayToken":"","relay":"","device":"","force":false}});
     send(&mut tools, open.clone());
     wait(&mut tools, "ready", 0);
     assert_eq!(server_connections(1), 1);

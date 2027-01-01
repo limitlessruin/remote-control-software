@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import RcsFFI
 
 /// Bidirectional keyboard mapping between Apple keycodes and USB HID Usage Page 0x07.
 /// Matches `crates/rcs-protocol/src/lib.rs` (`win_vk_to_hid` / `hid_to_win_vk`) 100%.
@@ -12,6 +14,17 @@ public enum HidKeyMapper {
     public static let hidRightShift: UInt16 = 0xE5
     public static let hidRightAlt: UInt16 = 0xE6
     public static let hidRightGUI: UInt16 = 0xE7
+
+    #if os(macOS)
+    /// What a Mac keyboard adds to the event of a function or arrow key.
+    public static func functionFlags(hid: UInt16) -> CGEventFlags {
+        switch hid {
+        case 0x3A...0x45: .maskSecondaryFn
+        case 0x4F...0x52: [.maskSecondaryFn, .maskNumericPad]
+        default: []
+        }
+    }
+    #endif
 
     /// macOS virtual keycode (Carbon kVK_*) -> USB HID Usage Page 0x07.
     private static let macToHidTable: [UInt16: UInt16] = [
@@ -159,5 +172,74 @@ public enum HidKeyMapper {
     public static func hidToMacKeyCode(_ hid: UInt16, swapCommandAndControl: Bool = false) -> UInt16? {
         let mapped = applyModifierSwap(hid: hid, swapCommandAndControl: swapCommandAndControl)
         return hidToMacTable[mapped]
+    }
+}
+
+/// The keys and mouse buttons the remote host currently sees as pressed.
+public struct HeldInputs {
+    private var held: [FfiInputEvent] = []
+
+    public init() {}
+
+    /// Returns whether to send the event. A release is left out if nothing was pressed, for example
+    /// because it was already sent when the window lost focus.
+    public mutating func update(_ event: FfiInputEvent) -> Bool {
+        guard let press = Self.press(of: event) else { return true }
+        if press == event {
+            if !held.contains(press) { held.append(press) }
+            return true
+        }
+        guard let index = held.firstIndex(of: press) else { return false }
+        held.remove(at: index)
+        return true
+    }
+
+    /// Forgets the matching inputs and returns their releases, the last pressed first.
+    public mutating func release(where matches: (FfiInputEvent) -> Bool = { _ in true }) -> [FfiInputEvent] {
+        let due = held.filter(matches)
+        held.removeAll(where: matches)
+        return due.reversed().compactMap { press in
+            switch press {
+            case let .key(hidUsage, _): return .key(hidUsage: hidUsage, pressed: false)
+            case let .mouseButton(button, _): return .mouseButton(button: button, pressed: false)
+            default: return nil
+            }
+        }
+    }
+
+    public static func isOrdinaryKey(_ event: FfiInputEvent) -> Bool {
+        guard case let .key(hidUsage, _) = event else { return false }
+        return !(HidKeyMapper.hidLeftControl...HidKeyMapper.hidRightGUI).contains(hidUsage)
+    }
+
+    private static func press(of event: FfiInputEvent) -> FfiInputEvent? {
+        switch event {
+        case let .key(hidUsage, _): return .key(hidUsage: hidUsage, pressed: true)
+        case let .mouseButton(button, _): return .mouseButton(button: button, pressed: true)
+        default: return nil
+        }
+    }
+}
+
+extension HidKeyMapper {
+    /// Whether a modifier key is down, from `NSEvent.modifierFlags.rawValue` of a change of that
+    /// key. `nil` if the key is no modifier that can be held.
+    public static func isModifierDown(macKeyCode: UInt16, flags: UInt) -> Bool? {
+        // The general flag stays set while the same modifier on the other side is held. The bits
+        // below 0x10000 tell the sides apart (NX_DEVICE… in IOLLEvent.h).
+        let (general, own, other): (UInt, UInt, UInt)
+        switch macKeyCode {
+        case 0x3B: (general, own, other) = (1 << 18, 0x0001, 0x2000)
+        case 0x3E: (general, own, other) = (1 << 18, 0x2000, 0x0001)
+        case 0x38: (general, own, other) = (1 << 17, 0x0002, 0x0004)
+        case 0x3C: (general, own, other) = (1 << 17, 0x0004, 0x0002)
+        case 0x3A: (general, own, other) = (1 << 19, 0x0020, 0x0040)
+        case 0x3D: (general, own, other) = (1 << 19, 0x0040, 0x0020)
+        case 0x37: (general, own, other) = (1 << 20, 0x0008, 0x0010)
+        case 0x36: (general, own, other) = (1 << 20, 0x0010, 0x0008)
+        default: return nil
+        }
+        // Events made by other apps may lack the bits of the sides.
+        return flags & general != 0 && (flags & own != 0 || flags & other == 0)
     }
 }

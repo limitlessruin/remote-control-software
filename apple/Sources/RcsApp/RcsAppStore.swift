@@ -35,6 +35,9 @@ final class RcsAppStore: ObservableObject {
     @Published var relayAddr: String {
         didSet { UserDefaults.standard.set(relayAddr, forKey: "rcs.relayAddr") }
     }
+    @Published var relayToken: String {
+        didSet { UserDefaults.standard.set(relayToken, forKey: "rcs.relayToken") }
+    }
     @Published var token: String {
         didSet {
             UserDefaults.standard.set(token, forKey: "rcs.token")
@@ -115,6 +118,10 @@ final class RcsAppStore: ObservableObject {
 
         self.relayAddr = storedRelay
         self.token = storedToken
+        // Earlier versions had one password for the relay and the devices.
+        let firstRun = d.string(forKey: "rcs.relayToken") == nil
+        self.relayToken = d.string(forKey: "rcs.relayToken") ?? storedToken
+        if firstRun { d.set(storedToken, forKey: "rcs.relayToken") }
         self.clientName = storedClientName
         self.swapCmdCtrl = storedSwap
         self.forceRelay = storedForceRelay
@@ -131,6 +138,11 @@ final class RcsAppStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([SavedDevice].self, from: data)
         {
             self.savedDevices = decoded
+        }
+        if firstRun {
+            // Devices saved with the shared password follow it when it changes.
+            for i in savedDevices.indices { savedDevices[i].token = ownToken(savedDevices[i].token) }
+            persistSavedDevices()
         }
 
         logInfo("RCS 远程启动完成 | 公网服: \(storedRelay.isEmpty ? "未配置" : storedRelay)")
@@ -175,12 +187,31 @@ final class RcsAppStore: ObservableObject {
             address: cleanAddr,
             deviceId: cleanId.isEmpty ? nil : cleanId,
             platform: platform,
-            token: token.isEmpty ? self.token : token,
+            token: ownToken(token),
             profileRaw: profile.rawValue
         )
         savedDevices.append(dev)
         logInfo("已保存设备: \(finalName)")
         return dev
+    }
+
+    func updateSavedDevice(id: UUID, name: String, platform: String, deviceId: String, directAddr: String, token: String) {
+        guard let idx = savedDevices.firstIndex(where: { $0.id == id }) else { return }
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var dev = savedDevices[idx]
+        if !cleanName.isEmpty { dev.name = cleanName }
+        dev.platform = platform
+        dev.deviceId = cleanId.isEmpty ? nil : cleanId
+        dev.address = directAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        dev.token = ownToken(token)
+        savedDevices[idx] = dev
+        logInfo("已修改设备: \(dev.name)")
+    }
+
+    /// Devices that use the shared password keep following it when it changes.
+    private func ownToken(_ token: String) -> String {
+        token == self.token ? "" : token
     }
 
     func removeSavedDevice(id: UUID) {
